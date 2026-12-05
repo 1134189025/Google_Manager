@@ -28,10 +28,14 @@ import {
     splitMultiValueLines,
     UNCATEGORIZED_FILTER_KEY,
 } from '../utils/multiValueField';
-import { describeClearCacheResult } from '../utils/browserUtils';
+import {
+    describeClearCacheResult,
+    describeResetProfilesResult,
+    hasResetProfilesIssue,
+} from '../utils/browserUtils';
 import { ACCOUNT_STATUS_RANK } from '../utils/accountStatus';
 import { isTauriRuntime } from '../utils/tauriRuntime';
-import { messageDialog } from '../utils/dialogs';
+import { confirmDialog, messageDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 
 const REUSABLE_INLINE_FIELDS = ['recovery', 'phone', 'groupName', 'remark', 'regYear', 'country'];
@@ -148,6 +152,8 @@ const AccountListView = ({
     onSearchChange,
     onNotify,
     openBrowserSettings,
+    browserStatusVersion = 0,
+    onBrowserStateChanged,
     pendingAction = null,
     onConsumePendingAction,
 }) => {
@@ -327,6 +333,88 @@ const AccountListView = ({
     });
     const [openingBrowserIds, setOpeningBrowserIds] = useState(() => new Set());
     const openingBrowserIdsRef = useRef(new Set());
+    const [resettingBrowserIds, setResettingBrowserIds] = useState(() => new Set());
+    const resettingBrowserIdsRef = useRef(new Set());
+    const [isBatchProcessing, setIsBatchProcessing] = useState(false);
+    const isBatchProcessingRef = useRef(false);
+    const savingInlineEditCountRef = useRef(new Map());
+    const inlineEditRef = useRef({ editingCell: null, cancelEdit: null });
+    const lastBrowserStatusVersionRef = useRef(browserStatusVersion);
+    const pendingSelfVersionSyncRef = useRef(0);
+
+    const setBatchProcessing = useCallback((processing) => {
+        isBatchProcessingRef.current = processing;
+        setIsBatchProcessing(processing);
+    }, []);
+
+    const isInlineSaving = useCallback(
+        (accountId) => (savingInlineEditCountRef.current.get(accountId) || 0) > 0,
+        [],
+    );
+
+    const hasInlineSavingInIds = useCallback((ids) => {
+        for (const id of ids) {
+            if ((savingInlineEditCountRef.current.get(id) || 0) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }, []);
+
+    const incrementInlineSaving = useCallback((accountId) => {
+        const current = savingInlineEditCountRef.current.get(accountId) || 0;
+        savingInlineEditCountRef.current.set(accountId, current + 1);
+    }, []);
+
+    const decrementInlineSaving = useCallback((accountId) => {
+        const current = savingInlineEditCountRef.current.get(accountId) || 0;
+        if (current <= 1) {
+            savingInlineEditCountRef.current.delete(accountId);
+        } else {
+            savingInlineEditCountRef.current.set(accountId, current - 1);
+        }
+    }, []);
+
+    const isAccountBusy = useCallback((accountId) => (
+        isBatchProcessingRef.current
+        || resettingBrowserIdsRef.current.has(accountId)
+        || openingBrowserIdsRef.current.has(accountId)
+        || isInlineSaving(accountId)
+    ), [isInlineSaving]);
+
+    const hasBusyBrowserInIds = useCallback((ids) => {
+        for (const id of ids) {
+            if (
+                openingBrowserIdsRef.current.has(id)
+                || resettingBrowserIdsRef.current.has(id)
+                || isInlineSaving(id)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }, [isInlineSaving]);
+
+    useEffect(() => {
+        if (browserStatusVersion !== lastBrowserStatusVersionRef.current) {
+            const delta = browserStatusVersion - lastBrowserStatusVersionRef.current;
+            lastBrowserStatusVersionRef.current = browserStatusVersion;
+            if (pendingSelfVersionSyncRef.current > 0 && delta > 0) {
+                const consumed = Math.min(pendingSelfVersionSyncRef.current, delta);
+                pendingSelfVersionSyncRef.current -= consumed;
+                if (delta <= consumed) return;
+            }
+            refreshBrowserStatus();
+        }
+    }, [browserStatusVersion, refreshBrowserStatus]);
+
+    const syncBrowserStatusAfterMutation = useCallback(async () => {
+        await refreshBrowserStatus();
+        if (typeof onBrowserStateChanged === 'function') {
+            pendingSelfVersionSyncRef.current += 1;
+            onBrowserStateChanged();
+        }
+    }, [onBrowserStateChanged, refreshBrowserStatus]);
 
     const setBrowserOpening = useCallback((accountId, opening) => {
         if (opening) openingBrowserIdsRef.current.add(accountId);
@@ -334,8 +422,26 @@ const AccountListView = ({
         setOpeningBrowserIds(new Set(openingBrowserIdsRef.current));
     }, []);
 
+    const setBrowserResetting = useCallback((accountId, resetting) => {
+        if (resetting) resettingBrowserIdsRef.current.add(accountId);
+        else resettingBrowserIdsRef.current.delete(accountId);
+        setResettingBrowserIds(new Set(resettingBrowserIdsRef.current));
+    }, []);
+
     const handleOpenBrowser = useCallback(async (acc) => {
-        if (openingBrowserIdsRef.current.has(acc.id)) return;
+        if (
+            isBatchProcessingRef.current
+            || openingBrowserIdsRef.current.has(acc.id)
+            || resettingBrowserIdsRef.current.has(acc.id)
+        ) return;
+        if (isInlineSaving(acc.id)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (inlineEditRef.current.editingCell?.accountId === acc.id) {
+            notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
         setBrowserOpening(acc.id, true);
         try {
             const settingsResult = await api.getBrowserSettings();
@@ -371,7 +477,65 @@ const AccountListView = ({
         } finally {
             setBrowserOpening(acc.id, false);
         }
-    }, [browserStatuses, copyToClipboard, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+    }, [browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+
+    const handleResetBrowser = useCallback(async (acc) => {
+        if (
+            isBatchProcessingRef.current
+            || resettingBrowserIdsRef.current.has(acc.id)
+            || openingBrowserIdsRef.current.has(acc.id)
+        ) return;
+        if (isInlineSaving(acc.id)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (inlineEditRef.current.editingCell?.accountId === acc.id) {
+            notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+        const isRunning = browserStatuses[acc.email] === 'running';
+        const runningHint = isRunning
+            ? '\n该账号的浏览器当前正在运行，重置前将自动关闭其窗口（不影响其他账号与系统默认浏览器）。'
+            : '';
+
+        setBrowserResetting(acc.id, true);
+        try {
+            const confirmed = await confirmDialog(
+                `确定完全重置账号「${acc.email}」的独立浏览器吗？\n\n此操作将彻底删除其浏览器配置目录（包含登录状态、Cookie、书签、扩展与全部本地数据），恢复为首次打开时的全新状态；账号记录本身不受影响。${runningHint}\n此操作不可撤销。`,
+                {
+                    title: '完全重置账号浏览器',
+                    kind: 'warning',
+                    okLabel: '确认完全重置',
+                    cancelLabel: '取消',
+                },
+            );
+            if (!confirmed) return;
+            if (isBatchProcessingRef.current) {
+                notifyError('批量操作进行中，已取消本次浏览器重置，请稍后再试');
+                return;
+            }
+            if (isInlineSaving(acc.id)) {
+                notifyError('账号正在保存修改，请稍后再执行操作');
+                return;
+            }
+            if (inlineEditRef.current.editingCell?.accountId === acc.id) {
+                notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+                return;
+            }
+
+            const result = await api.resetBrowserProfiles([acc.id], true);
+            if (!result.success) {
+                notifyError(result.message || '完全重置浏览器失败');
+                return;
+            }
+            const data = result.data || {};
+            const hasIssue = hasResetProfilesIssue(data);
+            onNotify?.(describeResetProfilesResult(data), hasIssue ? 'error' : 'success');
+            await syncBrowserStatusAfterMutation();
+        } finally {
+            setBrowserResetting(acc.id, false);
+        }
+    }, [browserStatuses, isInlineSaving, notifyError, onNotify, setBrowserResetting, syncBrowserStatusAfterMutation]);
 
     // 可复用列的最近 5 条值（用于行内编辑自动补全）
     const accountRecentValuesByField = useMemo(() => {
@@ -467,14 +631,81 @@ const AccountListView = ({
         return onInlineEditMany(id, patch);
     }, [onInlineEditMany, trackRecentInlineValue]);
 
+    const handleGuardedInlineEdit = useCallback(async (id, field, value) => {
+        if (isAccountBusy(id)) {
+            notifyError(isInlineSaving(id)
+                ? '账号正在保存修改，请稍后再执行操作'
+                : '该账号正在执行浏览器或批量操作，请稍后再编辑');
+            return false;
+        }
+        incrementInlineSaving(id);
+        try {
+            return await handleInlineEditWithRecent(id, field, value);
+        } finally {
+            decrementInlineSaving(id);
+        }
+    }, [isAccountBusy, isInlineSaving, notifyError, incrementInlineSaving, decrementInlineSaving, handleInlineEditWithRecent]);
+
+    const handleGuardedInlineEditMany = useCallback(async (id, patch) => {
+        if (isAccountBusy(id)) {
+            notifyError(isInlineSaving(id)
+                ? '账号正在保存修改，请稍后再执行操作'
+                : '该账号正在执行浏览器或批量操作，请稍后再编辑');
+            return false;
+        }
+        incrementInlineSaving(id);
+        try {
+            return await handleInlineEditManyWithRecent(id, patch);
+        } finally {
+            decrementInlineSaving(id);
+        }
+    }, [isAccountBusy, isInlineSaving, notifyError, incrementInlineSaving, decrementInlineSaving, handleInlineEditManyWithRecent]);
+
     const inlineEdit = useInlineEdit({
-        onInlineEdit: handleInlineEditWithRecent,
-        onInlineEditMany: handleInlineEditManyWithRecent,
+        onInlineEdit: handleGuardedInlineEdit,
+        onInlineEditMany: handleGuardedInlineEditMany,
         getAccount: (id) => accounts.find(account => account.id === id),
         allGroups: mergedGroups,
         knownCategoryNames,
         recentValuesByField,
     });
+
+    inlineEditRef.current = {
+        editingCell: inlineEdit.editingCell,
+        cancelEdit: inlineEdit.cancelEdit,
+    };
+
+    const handleGuardedCellDoubleClick = useCallback((event, accountId, field, currentValue) => {
+        if (isAccountBusy(accountId)) {
+            event?.stopPropagation?.();
+            event?.preventDefault?.();
+            notifyError(isInlineSaving(accountId)
+                ? '账号正在保存修改，请稍后再执行操作'
+                : '该账号正在执行浏览器或批量操作，请稍后再编辑');
+            return;
+        }
+        inlineEdit.handleCellDoubleClick(event, accountId, field, currentValue);
+    }, [isAccountBusy, isInlineSaving, notifyError, inlineEdit.handleCellDoubleClick]);
+
+    const handleGuardedToggleStatus = useCallback((accountId, ...rest) => {
+        if (
+            isBatchProcessingRef.current
+            || openingBrowserIdsRef.current.has(accountId)
+            || resettingBrowserIdsRef.current.has(accountId)
+        ) {
+            notifyError('该账号正在执行浏览器或批量操作，请稍后再试');
+            return;
+        }
+        if (inlineEditRef.current?.editingCell?.accountId === accountId) {
+            notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+        if (isInlineSaving(accountId)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        return toggleStatus(accountId, ...rest);
+    }, [isInlineSaving, notifyError, toggleStatus]);
 
     const handleSmsRefresh = useCallback((accountId) => {
         return refreshSmsCode(accountId);
@@ -498,9 +729,6 @@ const AccountListView = ({
 
     // 历史抽屉状态
     const [historyDrawer, setHistoryDrawer] = useState({ isOpen: false, account: null });
-
-    // 批量处理状态
-    const [isBatchProcessing, setIsBatchProcessing] = useState(false);
 
     // 导出对话框状态
     const [exportDialog, setExportDialog] = useState({ isOpen: false, mode: 'all' });
@@ -554,6 +782,7 @@ const AccountListView = ({
     }, [selection.keepOnlyCurrentResultIds, currentResultAccountIds]);
 
     const handleSelectAllCurrentResult = useCallback(() => {
+        if (isBatchProcessingRef.current) return;
         selection.selectAllCurrentResult(currentResultAccountIds);
     }, [selection.selectAllCurrentResult, currentResultAccountIds]);
 
@@ -589,15 +818,28 @@ const AccountListView = ({
     };
 
     const handleBatchDelete = async () => {
-        if (selection.selectedIds.size === 0 || isBatchProcessing) return;
-        setIsBatchProcessing(true);
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
+        if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+        if (hasInlineSavingInIds(selection.selectedIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (hasBusyBrowserInIds(selection.selectedIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return;
+        }
+        setBatchProcessing(true);
         try {
             await onBatchDelete(selection.selectedIds);
             selection.clearSelection();
         } catch (error) {
             console.error('批量删除失败:', error);
         } finally {
-            setIsBatchProcessing(false);
+            setBatchProcessing(false);
         }
     };
 
@@ -628,7 +870,20 @@ const AccountListView = ({
     }, [batchCategoryModal]);
 
     const handleBatchEdit = useCallback((field, fieldLabel) => {
-        if (selection.selectedIds.size === 0 || isBatchProcessing) return;
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
+        if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+        if (hasInlineSavingInIds(selection.selectedIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (hasBusyBrowserInIds(selection.selectedIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return;
+        }
         if (field === 'groupName') {
             setBatchSelectedCats([]);
             setBatchCustomTagInput('');
@@ -640,7 +895,7 @@ const AccountListView = ({
             return;
         }
         setBatchEditPrompt({ field, fieldLabel, count: selection.selectedIds.size });
-    }, [selection, isBatchProcessing]);
+    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, notifyError]);
 
     const toggleBatchSelectedCat = (catName) => {
         if (batchCategoryError) setBatchCategoryError('');
@@ -670,7 +925,20 @@ const AccountListView = ({
 
     const applyBatchCategoryAssignment = async (e) => {
         e.preventDefault();
-        if (selection.selectedIds.size === 0 || isBatchProcessing) return;
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
+        if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+        if (hasInlineSavingInIds(selection.selectedIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (hasBusyBrowserInIds(selection.selectedIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return;
+        }
 
         const extraTags = splitDelimitedGroupNames(batchCustomTagInput);
         const chosenTags = [];
@@ -692,7 +960,7 @@ const AccountListView = ({
         setBatchCategoryError('');
         const selectedIds = Array.from(selection.selectedIds);
         setBatchCategoryModal(null);
-        setIsBatchProcessing(true);
+        setBatchProcessing(true);
         try {
             const accountMap = new Map(accounts.map(acc => [acc.id, acc]));
             const updatePromises = selectedIds.map(id => {
@@ -724,21 +992,36 @@ const AccountListView = ({
             }
             selection.clearSelection();
         } finally {
-            setIsBatchProcessing(false);
+            setBatchProcessing(false);
         }
     };
 
     const applyBatchEdit = useCallback(async (field, value) => {
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return undefined;
+        const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
+        if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return undefined;
+        }
+        if (hasInlineSavingInIds(selection.selectedIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return undefined;
+        }
+        if (hasBusyBrowserInIds(selection.selectedIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return undefined;
+        }
         if (field === 'regYear' && value.trim() !== '') {
             if (!/^\d{4}$/.test(value.trim())) {
                 return '注册年份必须是4位数字（如：2021）';
             }
         }
 
+        const selectedIds = Array.from(selection.selectedIds);
         setBatchEditPrompt(null);
-        setIsBatchProcessing(true);
+        setBatchProcessing(true);
         try {
-            const updatePromises = Array.from(selection.selectedIds).map(id =>
+            const updatePromises = selectedIds.map(id =>
                 handleInlineEditWithRecent(id, field, value)
                     .then(success => ({ id, success }))
                     .catch(error => {
@@ -764,10 +1047,10 @@ const AccountListView = ({
             console.error('批量编辑失败:', error);
             notifyError('批量编辑失败');
         } finally {
-            setIsBatchProcessing(false);
+            setBatchProcessing(false);
         }
         return undefined;
-    }, [selection, handleInlineEditWithRecent, notifyError, onNotify]);
+    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, handleInlineEditWithRecent, notifyError, onNotify, setBatchProcessing]);
 
     const handleOpenExportDialog = useCallback(() => {
         setExportDialog({ isOpen: true, mode: getCurrentExportMode() });
@@ -842,17 +1125,109 @@ const AccountListView = ({
     }, [pendingAction, onConsumePendingAction, handleOpenExportDialog]);
 
     const handleBatchClearBrowserCache = async () => {
-        if (selection.selectedIds.size === 0 || isBatchProcessing) return;
-        setIsBatchProcessing(true);
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        const targetIds = Array.from(selection.selectedIds);
+        if (hasInlineSavingInIds(targetIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (hasBusyBrowserInIds(targetIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return;
+        }
+        const editingAccountId = inlineEditRef.current.editingCell?.accountId;
+        if (editingAccountId !== undefined && editingAccountId !== null && targetIds.includes(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+
+        setBatchProcessing(true);
         try {
-            const result = await api.clearBrowserCache(Array.from(selection.selectedIds));
+            const result = await api.clearBrowserCache(targetIds);
             if (!result.success) {
                 notifyError(result.message || '清理浏览器缓存失败');
                 return;
             }
             onNotify?.(describeClearCacheResult(result.data));
         } finally {
-            setIsBatchProcessing(false);
+            setBatchProcessing(false);
+        }
+    };
+
+    const handleBatchResetBrowser = async () => {
+        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        const targetIds = Array.from(selection.selectedIds);
+        if (hasInlineSavingInIds(targetIds)) {
+            notifyError('账号正在保存修改，请稍后再执行操作');
+            return;
+        }
+        if (hasBusyBrowserInIds(targetIds)) {
+            notifyError('部分选中账号正在打开或重置浏览器，请稍后再试');
+            return;
+        }
+        const editingAccountId = inlineEditRef.current.editingCell?.accountId;
+        if (editingAccountId !== undefined && editingAccountId !== null && targetIds.includes(editingAccountId)) {
+            notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
+            return;
+        }
+
+        const accountById = new Map(accounts.map(acc => [acc.id, acc]));
+        const allKnownNone = targetIds.length > 0 && targetIds.every(id => {
+            const acc = accountById.get(id);
+            if (!acc?.email) return false;
+            return Object.prototype.hasOwnProperty.call(browserStatuses, acc.email)
+                && browserStatuses[acc.email] === 'none';
+        });
+        if (allKnownNone) {
+            onNotify?.('选中的账号均未创建浏览器配置，无需重置');
+            return;
+        }
+
+        const addedResetIds = [];
+        for (const id of targetIds) {
+            if (!resettingBrowserIdsRef.current.has(id)) {
+                resettingBrowserIdsRef.current.add(id);
+                addedResetIds.push(id);
+            }
+        }
+        if (addedResetIds.length > 0) {
+            setResettingBrowserIds(new Set(resettingBrowserIdsRef.current));
+        }
+        setBatchProcessing(true);
+
+        try {
+            const count = targetIds.length;
+            const confirmed = await confirmDialog(
+                `确定完全重置选中的 ${count} 个账号的独立浏览器吗？\n\n此操作将彻底删除所选账号的浏览器配置目录（包含登录状态、Cookie、书签、扩展与全部本地数据），恢复为首次打开时的全新状态；正在运行的对应浏览器窗口将被自动关闭（不影响其他账号与系统默认浏览器）。\n账号记录本身不受影响，此操作不可撤销。`,
+                {
+                    title: '批量完全重置浏览器',
+                    kind: 'warning',
+                    okLabel: '确认完全重置',
+                    cancelLabel: '取消',
+                },
+            );
+            if (!confirmed) return;
+
+            const result = await api.resetBrowserProfiles(targetIds, true);
+            if (!result.success) {
+                notifyError(result.message || '批量重置浏览器失败');
+                return;
+            }
+            const data = result.data || {};
+            const hasIssue = hasResetProfilesIssue(data);
+            onNotify?.(
+                describeResetProfilesResult(data, { includeNotFound: true }),
+                hasIssue ? 'error' : 'success',
+            );
+            await syncBrowserStatusAfterMutation();
+        } finally {
+            if (addedResetIds.length > 0) {
+                for (const id of addedResetIds) {
+                    resettingBrowserIdsRef.current.delete(id);
+                }
+                setResettingBrowserIds(new Set(resettingBrowserIdsRef.current));
+            }
+            setBatchProcessing(false);
         }
     };
 
@@ -988,10 +1363,22 @@ const AccountListView = ({
                     sortConfig={sortConfig}
                     onSortChange={handleSortChange}
                     selectedIds={selection.selectedIds}
-                    onToggleSelectAll={selection.toggleSelectAll}
-                    onToggleCheckbox={selection.toggleCheckbox}
-                    onRowMouseDown={(e, accId) => selection.handleRowMouseDown(e, accId, pagination.paginatedData, inlineEdit.editingCell)}
-                    onRowMouseEnter={(accId) => selection.handleRowMouseEnter(accId, pagination.paginatedData)}
+                    onToggleSelectAll={(items) => {
+                        if (!isBatchProcessingRef.current) selection.toggleSelectAll(items);
+                    }}
+                    onToggleCheckbox={(id) => {
+                        if (!isBatchProcessingRef.current) selection.toggleCheckbox(id);
+                    }}
+                    onRowMouseDown={(e, accId) => {
+                        if (!isBatchProcessingRef.current) {
+                            selection.handleRowMouseDown(e, accId, pagination.paginatedData, inlineEdit.editingCell);
+                        }
+                    }}
+                    onRowMouseEnter={(accId) => {
+                        if (!isBatchProcessingRef.current) {
+                            selection.handleRowMouseEnter(accId, pagination.paginatedData);
+                        }
+                    }}
                     editingCell={inlineEdit.editingCell}
                     editValue={inlineEdit.editValue}
                     setEditValue={inlineEdit.setEditValue}
@@ -999,13 +1386,43 @@ const AccountListView = ({
                     showSuggestions={inlineEdit.showSuggestions}
                     filteredSuggestions={inlineEdit.filteredSuggestions}
                     onCellClick={(value, label) => inlineEdit.handleCellClick(value, label, copyToClipboard)}
-                    onCellDoubleClick={inlineEdit.handleCellDoubleClick}
+                    onCellDoubleClick={handleGuardedCellDoubleClick}
                     onEditableInputBlur={inlineEdit.handleEditableInputBlur}
                     onKeyDown={inlineEdit.handleKeyDown}
                     onSelectSuggestion={inlineEdit.selectSuggestion}
-                    toggleStatus={toggleStatus}
-                    onEdit={onEdit}
-                    onDelete={onDelete}
+                    toggleStatus={handleGuardedToggleStatus}
+                    onEdit={(acc) => {
+                        if (
+                            isBatchProcessingRef.current
+                            || openingBrowserIdsRef.current.has(acc.id)
+                            || resettingBrowserIdsRef.current.has(acc.id)
+                        ) return;
+                        if (inlineEditRef.current?.editingCell?.accountId === acc.id) {
+                            notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+                            return;
+                        }
+                        if (isInlineSaving(acc.id)) {
+                            notifyError('账号正在保存修改，请稍后再执行操作');
+                            return;
+                        }
+                        onEdit(acc);
+                    }}
+                    onDelete={(id) => {
+                        if (
+                            isBatchProcessingRef.current
+                            || openingBrowserIdsRef.current.has(id)
+                            || resettingBrowserIdsRef.current.has(id)
+                        ) return;
+                        if (inlineEditRef.current?.editingCell?.accountId === id) {
+                            notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
+                            return;
+                        }
+                        if (isInlineSaving(id)) {
+                            notifyError('账号正在保存修改，请稍后再执行操作');
+                            return;
+                        }
+                        onDelete(id);
+                    }}
                     copyToClipboard={copyToClipboard}
                     copyAllInfo={copyAllInfo}
                     copyPhoneWithSmsUrl={copyPhoneWithSmsUrl}
@@ -1016,7 +1433,10 @@ const AccountListView = ({
                     onSmsCopy={handleSmsCopy}
                     browserStatuses={browserStatuses}
                     openingBrowserIds={openingBrowserIds}
+                    resettingBrowserIds={resettingBrowserIds}
+                    isBatchProcessing={isBatchProcessing}
                     onOpenBrowser={handleOpenBrowser}
+                    onResetBrowser={handleResetBrowser}
                     categoryColorMap={categoryColorMap}
                     knownCategoryNames={knownCategoryNames}
                 />
@@ -1046,7 +1466,10 @@ const AccountListView = ({
                 onBatchEdit={handleBatchEdit}
                 onBatchDelete={handleBatchDelete}
                 onBatchClearBrowserCache={handleBatchClearBrowserCache}
-                onClearSelection={selection.clearSelection}
+                onBatchResetBrowser={handleBatchResetBrowser}
+                onClearSelection={() => {
+                    if (!isBatchProcessingRef.current) selection.clearSelection();
+                }}
             />
 
             {/* 历史记录抽屉 */}

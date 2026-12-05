@@ -572,6 +572,7 @@ pub fn set_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<
 }
 
 /// 是否还有任意账号记录（含回收站）使用该邮箱，比较时忽略大小写与首尾空格
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn email_in_use(conn: &Connection, email: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE lower(trim(email)) = lower(trim(?1)))",
@@ -579,6 +580,18 @@ pub fn email_in_use(conn: &Connection, email: &str) -> Result<bool, String> {
         |row| row.get::<_, bool>(0),
     )
     .map_err(|e| format!("查询邮箱占用失败: {}", e))
+}
+
+/// 返回所有账号记录（含回收站）的邮箱列表，供孤立浏览器配置识别与占用统计使用
+pub fn list_all_account_emails(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT email FROM accounts")
+        .map_err(|e| format!("查询账号邮箱列表失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("查询账号邮箱列表失败: {}", e))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取账号邮箱失败: {}", e))
 }
 
 fn data_dir() -> PathBuf {
@@ -1632,6 +1645,28 @@ mod tests {
         .unwrap();
         assert!(email_in_use(&conn, " user@gmail.com ").unwrap());
         assert!(!email_in_use(&conn, "other@gmail.com").unwrap());
+    }
+
+    #[test]
+    fn test_list_all_account_emails_includes_active_and_deleted() {
+        let conn = setup_test_db();
+        assert!(list_all_account_emails(&conn).unwrap().is_empty());
+        conn.execute(
+            "INSERT INTO accounts (email, password) VALUES ('active@gmail.com', 'pw1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (email, password, deleted_at) VALUES ('deleted@gmail.com', 'pw2', CURRENT_TIMESTAMP)",
+            [],
+        )
+        .unwrap();
+        let mut emails = list_all_account_emails(&conn).unwrap();
+        emails.sort();
+        assert_eq!(
+            emails,
+            vec!["active@gmail.com".to_string(), "deleted@gmail.com".to_string()]
+        );
     }
 
     #[test]

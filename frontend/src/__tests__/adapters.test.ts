@@ -341,12 +341,94 @@ describe('账号独立浏览器命令契约', () => {
     expect(await adapter.deleteBrowserProfiles(['a@gmail.com'])).toEqual({ deleted: 1, skipped: 1 });
     expect(mockedInvoke).toHaveBeenLastCalledWith('delete_browser_profiles', { emails: ['a@gmail.com'] });
 
-    mockedInvoke.mockResolvedValue({ profiles: 3, total_bytes: 1024 } as never);
-    expect(await adapter.getBrowserUsage()).toEqual({ profiles: 3, totalBytes: 1024 });
+    mockedInvoke.mockResolvedValue({
+      profiles: 3,
+      total_bytes: 1024,
+      orphan_profiles: 1,
+      orphan_bytes: 256,
+    } as never);
+    expect(await adapter.getBrowserUsage()).toEqual({
+      profiles: 3,
+      totalBytes: 1024,
+      orphanProfiles: 1,
+      orphanBytes: 256,
+    });
 
     mockedInvoke.mockResolvedValue(undefined as never);
     await adapter.openBrowserProfileDir(9);
     expect(mockedInvoke).toHaveBeenLastCalledWith('open_browser_profile_dir', { accountId: 9 });
+  });
+
+  it('resetBrowserProfiles / cleanOrphanBrowserProfiles / resetBrowserSettings 参数与结果转换', async () => {
+    const adapter = new TauriAdapter();
+
+    mockedInvoke.mockResolvedValue({
+      reset: 2,
+      closed_running: 1,
+      skipped_running: 0,
+      not_found: 1,
+      failed: 0,
+      freed_bytes: 4096,
+      errors: [],
+    } as never);
+
+    expect(await adapter.resetBrowserProfiles([1, 2], true)).toEqual({
+      reset: 2,
+      closedRunning: 1,
+      skippedRunning: 0,
+      notFound: 1,
+      failed: 0,
+      freedBytes: 4096,
+      errors: [],
+    });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('reset_browser_profiles', {
+      accountIds: [1, 2],
+      closeRunning: true,
+    });
+
+    await adapter.resetBrowserProfiles(null, false);
+    expect(mockedInvoke).toHaveBeenLastCalledWith('reset_browser_profiles', {
+      accountIds: null,
+      closeRunning: false,
+    });
+
+    mockedInvoke.mockResolvedValue({
+      reset: 1,
+      closed_running: 0,
+      skipped_running: 0,
+      not_found: 0,
+      failed: 0,
+      freed_bytes: 1024,
+      errors: [],
+    } as never);
+    expect(await adapter.cleanOrphanBrowserProfiles(true)).toEqual({
+      reset: 1,
+      closedRunning: 0,
+      skippedRunning: 0,
+      notFound: 0,
+      failed: 0,
+      freedBytes: 1024,
+      errors: [],
+    });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('clean_orphan_browser_profiles', {
+      closeRunning: true,
+    });
+
+    mockedInvoke.mockResolvedValue({
+      browser_path: null,
+      detected_browser_path: 'C:\\chrome.exe',
+      effective_browser_path: 'C:\\chrome.exe',
+      profiles_root: null,
+      default_profiles_root: 'C:\\Local\\googlemanager\\profiles',
+      effective_profiles_root: 'C:\\Local\\googlemanager\\profiles',
+      configured: false,
+    } as never);
+    expect(await adapter.resetBrowserSettings()).toMatchObject({
+      browserPath: null,
+      profilesRoot: null,
+      configured: false,
+    });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('reset_browser_settings', undefined);
   });
 });
 

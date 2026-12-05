@@ -14,11 +14,16 @@ const BatchToolbar = ({
     onBatchEdit,
     onBatchDelete,
     onBatchClearBrowserCache,
+    onBatchResetBrowser,
     onClearSelection,
 }) => {
     if (selectedCount === 0) return null;
 
     const btnClass = `gbtn ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`;
+    const preventFocusLoss = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+    };
 
     return (
         <div
@@ -35,6 +40,7 @@ const BatchToolbar = ({
                         <button
                             type="button"
                             onClick={onSelectAllCurrentResult}
+                            onMouseDown={preventFocusLoss}
                             disabled={isBatchProcessing}
                             className={btnClass}
                             title={`一键选中当前结果全部 ${totalResultCount} 个账号`}
@@ -49,6 +55,7 @@ const BatchToolbar = ({
                     <button
                         type="button"
                         onClick={onBatchDelete}
+                        onMouseDown={preventFocusLoss}
                         disabled={isBatchProcessing}
                         className={`gbtn danger ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`}
                         title="删除选中的账号"
@@ -60,7 +67,9 @@ const BatchToolbar = ({
                     <button
                         type="button"
                         onClick={onClearSelection}
-                        className="gbtn"
+                        onMouseDown={preventFocusLoss}
+                        disabled={isBatchProcessing}
+                        className={btnClass}
                         title="取消选择"
                     >
                         <FluentIcon name="dismiss" size={14} />
@@ -75,6 +84,7 @@ const BatchToolbar = ({
                 <button
                     type="button"
                     onClick={() => onBatchEdit('groupName', '分类 / 标签')}
+                    onMouseDown={preventFocusLoss}
                     disabled={isBatchProcessing}
                     className={btnClass}
                     title="为选中账号设置标签"
@@ -86,6 +96,7 @@ const BatchToolbar = ({
                 <button
                     type="button"
                     onClick={() => onBatchEdit('phone', '手机号')}
+                    onMouseDown={preventFocusLoss}
                     disabled={isBatchProcessing}
                     className={btnClass}
                     title="为选中账号设置手机号"
@@ -97,6 +108,7 @@ const BatchToolbar = ({
                 <button
                     type="button"
                     onClick={() => onBatchEdit('country', '国家')}
+                    onMouseDown={preventFocusLoss}
                     disabled={isBatchProcessing}
                     className={btnClass}
                     title="为选中账号设置国家"
@@ -108,6 +120,7 @@ const BatchToolbar = ({
                 <button
                     type="button"
                     onClick={() => onBatchEdit('regYear', '注册年份')}
+                    onMouseDown={preventFocusLoss}
                     disabled={isBatchProcessing}
                     className={btnClass}
                     title="为选中账号设置注册年份"
@@ -120,12 +133,27 @@ const BatchToolbar = ({
                     <button
                         type="button"
                         onClick={onBatchClearBrowserCache}
+                        onMouseDown={preventFocusLoss}
                         disabled={isBatchProcessing}
                         className={btnClass}
                         title="清理选中账号的浏览器缓存（不影响登录状态，运行中的会跳过）"
                     >
                         <FluentIcon name="browser" size={15} />
                         <span>清理浏览器缓存</span>
+                    </button>
+                )}
+
+                {onBatchResetBrowser && (
+                    <button
+                        type="button"
+                        onClick={onBatchResetBrowser}
+                        onMouseDown={preventFocusLoss}
+                        disabled={isBatchProcessing}
+                        className={`gbtn danger ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        title="完全重置选中账号的独立浏览器（清空登录态、Cookie、扩展与全部本地数据；运行中的将自动关闭）"
+                    >
+                        <FluentIcon name="refresh" size={15} />
+                        <span>重置浏览器</span>
                     </button>
                 )}
             </div>

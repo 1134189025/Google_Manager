@@ -3,10 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import mockApi from './mocks/api';
 import AccountTable from '../components/AccountTable';
 import AccountListView from '../components/AccountListView';
+import EditModal from '../components/EditModal';
 import RecycleView from '../components/RecycleView';
 import BrowserSettingsDialog from '../components/BrowserSettingsDialog';
 import App from '../App';
-import { formatBytes, describeClearCacheResult } from '../utils/browserUtils';
+import {
+    formatBytes,
+    describeClearCacheResult,
+    describeResetProfilesResult,
+} from '../utils/browserUtils';
 import { open as dialogOpen, ask } from '@tauri-apps/plugin-dialog';
 
 vi.mock('../services/api', () => ({ default: mockApi }));
@@ -47,12 +52,29 @@ const browserButtonOf = (email) => {
     return within(row).getByRole('button', { name: /打开浏览器/ });
 };
 
+const resetBrowserButtonOf = (email) => {
+    const row = screen.getByText(email).closest('tr');
+    return within(row).getByRole('button', { name: /重置浏览器/ });
+};
+
 beforeEach(() => {
     vi.clearAllMocks();
     mockApi.getBrowserStatuses.mockResolvedValue({ success: true, data: {} });
     mockApi.getBrowserSettings.mockResolvedValue({ success: true, data: settingsData() });
     mockApi.openAccountBrowser.mockResolvedValue({ success: true, data: { action: 'launched', firstLaunch: false } });
     mockApi.saveBrowserSettings.mockResolvedValue({ success: true, data: settingsData() });
+    mockApi.resetBrowserProfiles.mockResolvedValue({
+        success: true,
+        data: { reset: 1, closedRunning: 0, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 1048576, errors: [] },
+    });
+    mockApi.cleanOrphanBrowserProfiles.mockResolvedValue({
+        success: true,
+        data: { reset: 1, closedRunning: 0, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 524288, errors: [] },
+    });
+    mockApi.resetBrowserSettings.mockResolvedValue({
+        success: true,
+        data: settingsData({ browserPath: null, profilesRoot: null, configured: false }),
+    });
 });
 
 afterEach(() => {
@@ -105,6 +127,19 @@ describe('AccountTable 浏览器按钮', () => {
         renderTable({ onOpenBrowser: undefined });
         const row = screen.getByText('user1@gmail.com').closest('tr');
         expect(within(row).queryByRole('button', { name: /打开浏览器/ })).toBeNull();
+    });
+
+    it('行内重置按钮：未创建时禁用，已创建/运行中可点击，重置中同时禁用打开按钮', () => {
+        const onResetBrowser = vi.fn();
+        renderTable({ onResetBrowser, resettingBrowserIds: new Set([2]) });
+
+        expect(resetBrowserButtonOf('user1@gmail.com')).not.toBeDisabled();
+        expect(resetBrowserButtonOf('user2@gmail.com')).toBeDisabled();
+        expect(browserButtonOf('user2@gmail.com')).toBeDisabled();
+        expect(resetBrowserButtonOf('user3@gmail.com')).toBeDisabled();
+
+        fireEvent.click(resetBrowserButtonOf('user1@gmail.com'));
+        expect(onResetBrowser).toHaveBeenCalledWith(expect.objectContaining({ id: 1, email: 'user1@gmail.com' }));
     });
 });
 
@@ -217,6 +252,63 @@ describe('AccountListView 打开浏览器与删除配置', () => {
 
         fireEvent.click(browserButtonOf('user1@gmail.com'));
         await waitFor(() => expect(props.onNotify).toHaveBeenCalledWith('未找到 Chrome 或 Edge', 'error'));
+    });
+
+    it('单账号行内完全重置：取消不执行，确认后自动关闭并彻底重置且刷新状态', async () => {
+        mockApi.getBrowserStatuses.mockResolvedValue({
+            success: true,
+            data: { 'user1@gmail.com': 'running', 'user2@gmail.com': 'created' },
+        });
+        mockApi.resetBrowserProfiles.mockResolvedValue({
+            success: true,
+            data: { reset: 1, closedRunning: 1, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 2097152, errors: [] },
+        });
+        const onBrowserStateChanged = vi.fn();
+        const props = { ...baseProps(), onBrowserStateChanged };
+        render(<AccountListView {...props} />);
+        await waitFor(() => expect(resetBrowserButtonOf('user1@gmail.com')).not.toBeDisabled());
+
+        vi.mocked(ask).mockResolvedValueOnce(false);
+        fireEvent.click(resetBrowserButtonOf('user1@gmail.com'));
+        await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+        expect(mockApi.resetBrowserProfiles).not.toHaveBeenCalled();
+
+        vi.mocked(ask).mockResolvedValueOnce(true);
+        fireEvent.click(resetBrowserButtonOf('user1@gmail.com'));
+        await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith([1], true));
+        await waitFor(() => expect(props.onNotify).toHaveBeenCalledWith(
+            '已完全重置 1 个浏览器配置，释放 2.0 MB（已自动关闭 1 个运行中实例）',
+            'success',
+        ));
+        expect(onBrowserStateChanged).toHaveBeenCalled();
+    });
+
+    it('批量操作栏支持完全重置选中账号的浏览器', async () => {
+        mockApi.getBrowserStatuses.mockResolvedValue({
+            success: true,
+            data: { 'user1@gmail.com': 'created', 'user2@gmail.com': 'running' },
+        });
+        mockApi.resetBrowserProfiles.mockResolvedValue({
+            success: true,
+            data: { reset: 2, closedRunning: 1, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 3145728, errors: [] },
+        });
+        vi.mocked(ask).mockResolvedValue(true);
+        const onBrowserStateChanged = vi.fn();
+        const props = { ...baseProps(), onBrowserStateChanged };
+        render(<AccountListView {...props} />);
+        await waitFor(() => expect(browserButtonOf('user1@gmail.com')).toHaveAttribute('data-status', 'created'));
+
+        const checkboxes = screen.getAllByRole('checkbox');
+        fireEvent.click(checkboxes[1]);
+        fireEvent.click(checkboxes[2]);
+
+        fireEvent.click(screen.getByRole('button', { name: '重置浏览器' }));
+        await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith([1, 2], true));
+        await waitFor(() => expect(props.onNotify).toHaveBeenCalledWith(
+            '已完全重置 2 个浏览器配置，释放 3.0 MB（已自动关闭 1 个运行中实例）',
+            'success',
+        ));
+        expect(onBrowserStateChanged).toHaveBeenCalled();
     });
 
     describe('回收站彻底删除', () => {
@@ -354,6 +446,67 @@ describe('BrowserSettingsDialog', () => {
         expect(onNotify).toHaveBeenCalledWith('已清理 2 个配置，释放 2.0 KB，跳过运行中 1 个');
     });
 
+    it('展示孤立配置占用、清理孤立配置、完全重置全部与恢复默认设置', async () => {
+        mockApi.getBrowserUsage.mockResolvedValue({
+            success: true,
+            data: { profiles: 3, totalBytes: 3145728, orphanProfiles: 1, orphanBytes: 524288 },
+        });
+        mockApi.cleanOrphanBrowserProfiles.mockResolvedValue({
+            success: true,
+            data: { reset: 1, closedRunning: 0, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 524288, errors: [] },
+        });
+        mockApi.resetBrowserProfiles.mockResolvedValue({
+            success: true,
+            data: { reset: 2, closedRunning: 1, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 2621440, errors: [] },
+        });
+        vi.mocked(ask).mockResolvedValue(true);
+        const onNotify = vi.fn();
+        const onBrowserStateChanged = vi.fn();
+
+        render(
+            <BrowserSettingsDialog
+                isOpen
+                onClose={vi.fn()}
+                onNotify={onNotify}
+                onBrowserStateChanged={onBrowserStateChanged}
+            />,
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: '计算占用' }));
+        expect(await screen.findByText('3 个配置，共 3.0 MB（含 1 个孤立配置，512 KB）')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: '清理孤立配置' }));
+        await waitFor(() => expect(mockApi.cleanOrphanBrowserProfiles).toHaveBeenCalledWith(true));
+        expect(onNotify).toHaveBeenCalledWith('已清理 1 个孤立配置，释放 512 KB', 'success');
+
+        fireEvent.click(screen.getByRole('button', { name: '完全重置全部浏览器' }));
+        await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith(null, true));
+        expect(onNotify).toHaveBeenCalledWith(
+            '已完全重置 2 个浏览器配置，释放 2.5 MB（已自动关闭 1 个运行中实例）',
+            'success',
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: '恢复默认设置' }));
+        await waitFor(() => expect(mockApi.resetBrowserSettings).toHaveBeenCalled());
+        await waitFor(() => expect(screen.getByLabelText('配置目录')).toHaveValue('C:\\Users\\me\\AppData\\Local\\googlemanager\\profiles'));
+        expect(onNotify).toHaveBeenCalledWith('已恢复默认浏览器设置');
+        expect(onBrowserStateChanged).toHaveBeenCalled();
+    });
+
+    it('完全重置全部浏览器：无可重置配置时直接提示而不弹确认框', async () => {
+        mockApi.getBrowserUsage.mockResolvedValue({
+            success: true,
+            data: { profiles: 0, totalBytes: 0, orphanProfiles: 0, orphanBytes: 0 },
+        });
+        const onNotify = vi.fn();
+        render(<BrowserSettingsDialog isOpen onClose={vi.fn()} onNotify={onNotify} />);
+
+        fireEvent.click(screen.getByRole('button', { name: '完全重置全部浏览器' }));
+        await waitFor(() => expect(onNotify).toHaveBeenCalledWith('当前配置目录下没有可重置的浏览器配置'));
+        expect(ask).not.toHaveBeenCalled();
+        expect(mockApi.resetBrowserProfiles).not.toHaveBeenCalled();
+    });
+
     it('关闭状态不渲染', () => {
         render(<BrowserSettingsDialog isOpen={false} onClose={vi.fn()} />);
         expect(screen.queryByText('账号浏览器设置')).toBeNull();
@@ -426,6 +579,50 @@ describe('App 串联：首次打开浏览器先确认设置', () => {
     });
 });
 
+describe('EditModal 账号独立浏览器面板', () => {
+    it('支持打开配置目录、清理缓存与完全重置浏览器并同步状态', async () => {
+        mockApi.getBrowserStatuses
+            .mockResolvedValueOnce({ success: true, data: { 'user1@gmail.com': 'created' } })
+            .mockResolvedValueOnce({ success: true, data: { 'user1@gmail.com': 'created' } })
+            .mockResolvedValueOnce({ success: true, data: { 'user1@gmail.com': 'none' } });
+        mockApi.clearBrowserCache.mockResolvedValue({
+            success: true,
+            data: { cleared: 1, skippedRunning: 0, freedBytes: 4096 },
+        });
+        mockApi.resetBrowserProfiles.mockResolvedValue({
+            success: true,
+            data: { reset: 1, closedRunning: 0, skippedRunning: 0, notFound: 0, failed: 0, freedBytes: 1048576, errors: [] },
+        });
+        vi.mocked(ask).mockResolvedValue(true);
+        const onNotify = vi.fn();
+        const onBrowserStateChanged = vi.fn();
+
+        render(
+            <EditModal
+                account={buildAccount(1)}
+                onClose={vi.fn()}
+                onSubmit={vi.fn()}
+                onNotify={onNotify}
+                onBrowserStateChanged={onBrowserStateChanged}
+            />,
+        );
+
+        expect(await screen.findByText('已创建')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: '打开配置目录' }));
+        await waitFor(() => expect(mockApi.openBrowserProfileDir).toHaveBeenCalledWith(1));
+
+        fireEvent.click(screen.getByRole('button', { name: '清理缓存' }));
+        await waitFor(() => expect(mockApi.clearBrowserCache).toHaveBeenCalledWith([1]));
+        expect(onNotify).toHaveBeenCalledWith('已清理 1 个配置，释放 4.0 KB');
+
+        fireEvent.click(screen.getByRole('button', { name: '完全重置浏览器' }));
+        await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith([1], true));
+        expect(await screen.findByText('未创建')).toBeInTheDocument();
+        expect(onBrowserStateChanged).toHaveBeenCalled();
+    });
+});
+
 describe('browserUtils', () => {
     it('formatBytes', () => {
         expect(formatBytes(0)).toBe('0 B');
@@ -441,5 +638,16 @@ describe('browserUtils', () => {
         expect(describeClearCacheResult({ cleared: 0, skippedRunning: 0, freedBytes: 0 })).toBe('没有可清理的浏览器配置');
         expect(describeClearCacheResult({ cleared: 3, skippedRunning: 0, freedBytes: 1024 * 1024 })).toBe('已清理 3 个配置，释放 1.0 MB');
         expect(describeClearCacheResult({ cleared: 0, skippedRunning: 2, freedBytes: 0 })).toBe('跳过运行中 2 个');
+    });
+
+    it('describeResetProfilesResult', () => {
+        expect(describeResetProfilesResult({ reset: 0, closedRunning: 0, skippedRunning: 0, failed: 0, freedBytes: 0 }))
+            .toBe('没有可重置的浏览器配置');
+        expect(describeResetProfilesResult({ reset: 0, closedRunning: 0, skippedRunning: 0, failed: 0, freedBytes: 0 }, { mode: 'orphan' }))
+            .toBe('没有可清理的孤立浏览器配置');
+        expect(describeResetProfilesResult({ reset: 2, closedRunning: 1, skippedRunning: 0, failed: 0, freedBytes: 2 * 1024 * 1024 }))
+            .toBe('已完全重置 2 个浏览器配置，释放 2.0 MB（已自动关闭 1 个运行中实例）');
+        expect(describeResetProfilesResult({ reset: 0, closedRunning: 0, skippedRunning: 1, failed: 1, freedBytes: 0, errors: ['目录被占用'] }))
+            .toBe('跳过运行中 1 个，失败 1 个（目录被占用）');
     });
 });

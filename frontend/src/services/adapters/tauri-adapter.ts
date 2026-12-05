@@ -16,6 +16,7 @@ import type {
   BrowserSettingsInput,
   ClearBrowserCacheResult,
   DeleteBrowserProfilesResult,
+  ResetBrowserProfilesResult,
   BrowserUsage,
   ExportFileResult,
   WorkspaceOverview,
@@ -340,11 +341,49 @@ export class TauriAdapter implements ApiAdapter {
     return {
       profiles: Number(data.profiles ?? 0),
       totalBytes: Number(data.totalBytes ?? 0),
+      orphanProfiles: Number(data.orphanProfiles ?? 0),
+      orphanBytes: Number(data.orphanBytes ?? 0),
     };
   }
 
   async openBrowserProfileDir(accountId: number): Promise<void> {
     await this.invokeCommand('open_browser_profile_dir', { accountId });
+  }
+
+  private normalizeResetProfilesResult(result: unknown): ResetBrowserProfilesResult {
+    const data = snakeToCamel<Record<string, unknown>>((result || {}) as Record<string, unknown>);
+    return {
+      reset: Number(data.reset ?? 0),
+      closedRunning: Number(data.closedRunning ?? 0),
+      skippedRunning: Number(data.skippedRunning ?? 0),
+      notFound: Number(data.notFound ?? 0),
+      failed: Number(data.failed ?? 0),
+      freedBytes: Number(data.freedBytes ?? 0),
+      errors: Array.isArray(data.errors) ? data.errors.map(String) : [],
+    };
+  }
+
+  async resetBrowserProfiles(
+    accountIds: number[] | null,
+    closeRunning = true,
+  ): Promise<ResetBrowserProfilesResult> {
+    const result = await this.invokeCommand<any>('reset_browser_profiles', {
+      accountIds: accountIds ?? null,
+      closeRunning: Boolean(closeRunning),
+    });
+    return this.normalizeResetProfilesResult(result);
+  }
+
+  async cleanOrphanBrowserProfiles(closeRunning = true): Promise<ResetBrowserProfilesResult> {
+    const result = await this.invokeCommand<any>('clean_orphan_browser_profiles', {
+      closeRunning: Boolean(closeRunning),
+    });
+    return this.normalizeResetProfilesResult(result);
+  }
+
+  async resetBrowserSettings(): Promise<BrowserSettings> {
+    const result = await this.invokeCommand<any>('reset_browser_settings');
+    return snakeToCamel<BrowserSettings>(result || {});
   }
 
   // ─── 工作区概览 / 续费 / 备忘提醒 ──────────────────────────────

@@ -3,6 +3,7 @@ import {
     ArrowUp,
     ArrowUpDown,
     Loader2,
+    RotateCcw,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { splitPhoneParts, formatCountryDisplay } from '../utils/phoneUtils';
@@ -26,20 +27,60 @@ const BROWSER_STATUS_TITLES = {
 };
 
 /** 账号独立浏览器按钮：颜色表示配置目录状态 */
-const BrowserButton = ({ account, status, opening, onOpen }) => {
+const BrowserButton = ({ account, status, opening, resetting, disabled = false, onOpen }) => {
     const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
+    const busy = Boolean(opening || resetting || disabled);
+    const title = resetting
+        ? '正在重置浏览器…'
+        : opening
+            ? '正在打开浏览器…'
+            : disabled
+                ? '批量操作进行中，请稍候…'
+                : BROWSER_STATUS_TITLES[browserStatus];
     return (
         <button
+            type="button"
             onClick={() => onOpen(account)}
-            onMouseDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="gm-icon-btn gm-row-action-btn gm-browser-btn"
             data-status={browserStatus}
             style={{ width: 25, height: 25 }}
-            title={opening ? '正在打开浏览器…' : BROWSER_STATUS_TITLES[browserStatus]}
+            title={title}
             aria-label={`打开浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
-            disabled={opening}
+            disabled={busy}
         >
             <FluentIcon name="browser" size={15} />
+        </button>
+    );
+};
+
+/** 单账号完全重置独立浏览器按钮 */
+const ResetBrowserButton = ({ account, status, resetting, busy, onReset }) => {
+    const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
+    const hasProfile = browserStatus !== 'none';
+    const disabled = !hasProfile || Boolean(resetting || busy);
+    const title = resetting
+        ? '正在完全重置浏览器…'
+        : !hasProfile
+            ? '尚未创建浏览器配置，无需重置'
+            : busy
+                ? '浏览器或批量操作进行中，请稍候…'
+                : browserStatus === 'running'
+                    ? '完全重置浏览器（将自动关闭运行中的窗口，彻底清空登录态、Cookie 与全部本地数据）'
+                    : '完全重置浏览器（彻底删除配置目录，清空登录态、Cookie 与全部本地数据）';
+    return (
+        <button
+            type="button"
+            onClick={() => onReset(account)}
+            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+            className="gm-icon-btn gm-row-action-btn gm-browser-reset-btn"
+            data-status={browserStatus}
+            style={{ width: 25, height: 25 }}
+            title={title}
+            aria-label={`重置浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
+            disabled={disabled}
+        >
+            {resetting ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
         </button>
     );
 };
@@ -109,7 +150,10 @@ const AccountTable = ({
     // 账号独立浏览器
     browserStatuses,
     openingBrowserIds,
+    resettingBrowserIds,
+    isBatchProcessing = false,
     onOpenBrowser,
+    onResetBrowser,
     // 自定义分类配色与名称列表
     categoryColorMap = {},
     knownCategoryNames = [],
@@ -646,6 +690,7 @@ const AccountTable = ({
                                     ref={selectAllCheckboxRef}
                                     type="checkbox"
                                     checked={allCurrentPageSelected}
+                                    disabled={Boolean(isBatchProcessing)}
                                     onChange={() => onToggleSelectAll(paginatedData)}
                                     className="gm-checkbox"
                                 />
@@ -662,7 +707,7 @@ const AccountTable = ({
                             {renderSortableHeader('状态', 'status', 'px-1.5 py-2.5 !text-center w-[82px]', 'center')}
                             {renderSortableHeader('年份', 'regYear', 'gm-col-year px-1.5 py-2.5 !text-center w-[50px]', 'center')}
                             {renderSortableHeader('国家', 'country', 'gm-col-country px-1.5 py-2.5 !text-center w-[66px]', 'center')}
-                            <th className="px-1.5 py-2.5 !text-center w-[144px]">操作</th>
+                            <th className="px-1.5 py-2.5 !text-center w-[180px]">操作</th>
                             {renderSortableHeader('导入', 'createdAt', 'gm-col-created px-2 py-2.5 w-[84px]')}
                         </tr>
                     </thead>
@@ -678,6 +723,9 @@ const AccountTable = ({
                             </tr>
                         ) : paginatedData.length > 0 ? paginatedData.map((acc, index) => {
                             const statusMeta = getAccountStatusMeta(acc.status);
+                            const isRowOpening = Boolean(openingBrowserIds?.has(acc.id));
+                            const isRowResetting = Boolean(resettingBrowserIds?.has(acc.id));
+                            const isRowActionLocked = Boolean(isBatchProcessing || isRowOpening || isRowResetting);
                             return (
                             <tr
                                 key={acc.id}
@@ -690,6 +738,7 @@ const AccountTable = ({
                                     <input
                                         type="checkbox"
                                         checked={selectedIds.has(acc.id)}
+                                        disabled={Boolean(isBatchProcessing)}
                                         onChange={(e) => {
                                             e.stopPropagation();
                                             onToggleCheckbox(acc.id);
@@ -758,8 +807,10 @@ const AccountTable = ({
                                 {/* 状态（普通 / Pro / Ultra Lite / Ultra） */}
                                 <td className="px-1.5 py-2 text-center">
                                     <button
+                                        type="button"
+                                        disabled={isRowActionLocked}
                                         onClick={() => toggleStatus(acc.id)}
-                                        onMouseDown={(e) => e.stopPropagation()}
+                                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                         title="点击切换状态（普通 → Pro → Ultra Lite → Ultra）"
                                         className={`gm-badge pro-toggle whitespace-nowrap ${statusMeta.badgeClass}`}
                                     >
@@ -781,25 +832,40 @@ const AccountTable = ({
                                             <BrowserButton
                                                 account={acc}
                                                 status={browserStatuses?.[acc.email]}
-                                                opening={openingBrowserIds?.has(acc.id)}
+                                                opening={isRowOpening}
+                                                resetting={isRowResetting}
+                                                disabled={Boolean(isBatchProcessing)}
                                                 onOpen={onOpenBrowser}
                                             />
                                         )}
+                                        {onResetBrowser && (
+                                            <ResetBrowserButton
+                                                account={acc}
+                                                status={browserStatuses?.[acc.email]}
+                                                resetting={isRowResetting}
+                                                busy={Boolean(isBatchProcessing || isRowOpening)}
+                                                onReset={onResetBrowser}
+                                            />
+                                        )}
                                         <button
-                                            onClick={() => onEdit(acc)}
-                                            onMouseDown={(e) => e.stopPropagation()}
+                                            type="button"
+                                            onClick={() => { if (!isRowActionLocked) onEdit(acc); }}
+                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                            disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
                                             style={{ width: 25, height: 25 }}
-                                            title="编辑"
+                                            title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑'}
                                         >
                                             <FluentIcon name="edit" size={14} />
                                         </button>
                                         <button
-                                            onClick={() => onDelete(acc.id)}
-                                            onMouseDown={(e) => e.stopPropagation()}
+                                            type="button"
+                                            onClick={() => { if (!isRowActionLocked) onDelete(acc.id); }}
+                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                            disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
                                             style={{ width: 25, height: 25 }}
-                                            title="删除"
+                                            title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除'}
                                         >
                                             <FluentIcon name="trash" size={14} />
                                         </button>

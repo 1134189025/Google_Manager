@@ -30,16 +30,20 @@ const useBrowserStatus = ({
 
     const emailsRef = useRef([]);
     const fetcherRef = useRef(getBrowserStatuses);
+    const enabledRef = useRef(Boolean(enabled));
     const requestIdRef = useRef(0);
     const inFlightRef = useRef(false);
-    const visibleRef = useRef(true);
+    const visibleRef = useRef(typeof document === 'undefined' ? true : document.visibilityState !== 'hidden');
     const mountedRef = useRef(true);
+    const lastEmailsKeyRef = useRef(emailsKey);
 
     emailsRef.current = emailsKey ? emailsKey.split('\n') : [];
     fetcherRef.current = getBrowserStatuses;
+    enabledRef.current = Boolean(enabled);
 
     /** 立即查询一次；较新的请求会让较早的响应作废 */
     const refresh = useCallback(async () => {
+        if (!enabledRef.current) return null;
         const emails = emailsRef.current;
         const fetcher = fetcherRef.current;
         if (emails.length === 0 || typeof fetcher !== 'function') return null;
@@ -48,7 +52,7 @@ const useBrowserStatus = ({
         inFlightRef.current = true;
         try {
             const result = await fetcher(emails);
-            if (!mountedRef.current || requestId !== requestIdRef.current) return null;
+            if (!mountedRef.current || !enabledRef.current || requestId !== requestIdRef.current) return null;
             if (result?.success && result.data) {
                 setStatuses(prev => (sameStatuses(prev, result.data) ? prev : result.data));
             }
@@ -61,14 +65,25 @@ const useBrowserStatus = ({
         }
     }, []);
 
-    // 当前页变化：丢弃旧状态，立即查询并开始轮询
+    // 当前页或启用状态变化：先作废上一轮在途请求，再按可见性决定立即刷新或清空旧页状态
     useEffect(() => {
+        const emailsChanged = lastEmailsKeyRef.current !== emailsKey;
+        lastEmailsKeyRef.current = emailsKey;
+
+        requestIdRef.current += 1;
+        inFlightRef.current = false;
+
         if (!enabled || !emailsKey) {
             setStatuses(prev => (Object.keys(prev).length === 0 ? prev : {}));
             return undefined;
         }
 
-        if (visibleRef.current) refresh();
+        if (visibleRef.current) {
+            refresh();
+        } else if (emailsChanged) {
+            setStatuses(prev => (Object.keys(prev).length === 0 ? prev : {}));
+        }
+
         const timer = setInterval(() => {
             if (!visibleRef.current || inFlightRef.current) return;
             refresh();
@@ -95,6 +110,7 @@ const useBrowserStatus = ({
         return () => {
             mountedRef.current = false;
             requestIdRef.current += 1;
+            inFlightRef.current = false;
         };
     }, []);
 

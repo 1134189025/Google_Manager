@@ -114,9 +114,21 @@ export interface DeleteBrowserProfilesResult {
   skipped: number;
 }
 
+export interface ResetBrowserProfilesResult {
+  reset: number;
+  closedRunning: number;
+  skippedRunning: number;
+  notFound: number;
+  failed: number;
+  freedBytes: number;
+  errors: string[];
+}
+
 export interface BrowserUsage {
   profiles: number;
   totalBytes: number;
+  orphanProfiles?: number;
+  orphanBytes?: number;
 }
 
 export interface ApiResponse<T> {
@@ -812,6 +824,12 @@ export interface ApiAdapter {
   saveBrowserSettings(settings: BrowserSettingsInput): Promise<BrowserSettings>;
   getBrowserUsage(): Promise<BrowserUsage>;
   openBrowserProfileDir(accountId: number): Promise<void>;
+  resetBrowserProfiles(
+    accountIds: number[] | null,
+    closeRunning?: boolean,
+  ): Promise<ResetBrowserProfilesResult>;
+  cleanOrphanBrowserProfiles(closeRunning?: boolean): Promise<ResetBrowserProfilesResult>;
+  resetBrowserSettings(): Promise<BrowserSettings>;
   getWorkspaceOverview(): Promise<WorkspaceOverview>;
   getUsdCnyRate(forceRefresh?: boolean): Promise<ExchangeRateInfo>;
   getRenewalsSummary(withinDays?: number): Promise<RenewalsSummary>;

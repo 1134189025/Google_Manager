@@ -48,9 +48,45 @@ export const mockApi = {
   }),
   getBrowserUsage: vi.fn().mockResolvedValue({
     success: true,
-    data: { profiles: 0, totalBytes: 0 },
+    data: { profiles: 0, totalBytes: 0, orphanProfiles: 0, orphanBytes: 0 },
   }),
   openBrowserProfileDir: vi.fn().mockResolvedValue({ success: true }),
+  resetBrowserProfiles: vi.fn().mockResolvedValue({
+    success: true,
+    data: {
+      reset: 0,
+      closedRunning: 0,
+      skippedRunning: 0,
+      notFound: 0,
+      failed: 0,
+      freedBytes: 0,
+      errors: [],
+    },
+  }),
+  cleanOrphanBrowserProfiles: vi.fn().mockResolvedValue({
+    success: true,
+    data: {
+      reset: 0,
+      closedRunning: 0,
+      skippedRunning: 0,
+      notFound: 0,
+      failed: 0,
+      freedBytes: 0,
+      errors: [],
+    },
+  }),
+  resetBrowserSettings: vi.fn().mockResolvedValue({
+    success: true,
+    data: {
+      browserPath: null,
+      detectedBrowserPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      effectiveBrowserPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      profilesRoot: null,
+      defaultProfilesRoot: 'C:\\Users\\me\\AppData\\Local\\googlemanager\\profiles',
+      effectiveProfilesRoot: 'C:\\Users\\me\\AppData\\Local\\googlemanager\\profiles',
+      configured: false,
+    },
+  }),
 };
 
 export default mockApi;

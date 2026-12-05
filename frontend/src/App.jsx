@@ -173,6 +173,7 @@ const AppShell = () => {
 
     // 账号浏览器设置弹窗；首次打开浏览器时由列表页/首页等待其结果（是否已保存）
     const [browserSettingsDialog, setBrowserSettingsDialog] = useState({ isOpen: false, firstRun: false });
+    const [browserStatusVersion, setBrowserStatusVersion] = useState(0);
     const [systemSettingsDialog, setSystemSettingsDialog] = useState({ isOpen: false, tab: 'ai' });
     const [closeDialogOpen, setCloseDialogOpen] = useState(false);
     const browserSettingsResolveRef = useRef(null);
@@ -291,8 +292,8 @@ const AppShell = () => {
     }, [view]);
 
     // --- Helpers ---
-    const showNotification = useCallback((msg, type = 'success') => {
-        setNotification({ msg, type, id: Date.now() });
+    const showNotification = useCallback((msg, type = 'success', options = {}) => {
+        setNotification({ msg, type, allowUndo: Boolean(options?.allowUndo), id: Date.now() });
 
         if (notificationTimerRef.current) {
             clearTimeout(notificationTimerRef.current);
@@ -327,6 +328,11 @@ const AppShell = () => {
         getBrowserStatuses: api?.getBrowserStatuses,
         enabled: view === 'home',
     });
+
+    const handleBrowserStateChanged = useCallback(() => {
+        setBrowserStatusVersion(v => v + 1);
+        refreshHomeBrowserStatus();
+    }, [refreshHomeBrowserStatus]);
 
     const knownCategoryNames = useMemo(
         () => accountCategories.map(cat => cat.name).filter(Boolean),
@@ -605,7 +611,7 @@ const AppShell = () => {
                     setDeletedAccounts([accountToDelete]);
                 }
                 setAccounts(prevAccounts => prevAccounts.filter(acc => acc.id !== id));
-                setTimeout(() => showNotification('账号已删除'), 0);
+                setTimeout(() => showNotification('账号已删除', 'success', { allowUndo: Boolean(accountToDelete) }), 0);
             } else {
                 showNotification(result.message || '删除失败', 'error');
             }
@@ -788,7 +794,7 @@ const AppShell = () => {
             setAccounts(prevAccounts =>
                 prevAccounts.filter(acc => !successfulIds.includes(acc.id))
             );
-            setTimeout(() => showNotification(`已删除 ${successfulIds.length} 个账号`), 0);
+            setTimeout(() => showNotification(`已删除 ${successfulIds.length} 个账号`, 'success', { allowUndo: deletedItems.length > 0 }), 0);
         }
 
         const failedCount = results.length - successfulIds.length;
@@ -935,6 +941,8 @@ const AppShell = () => {
                                 loading={loading}
                                 onNotify={showNotification}
                                 openBrowserSettings={openBrowserSettings}
+                                browserStatusVersion={browserStatusVersion}
+                                onBrowserStateChanged={handleBrowserStateChanged}
                                 pendingAction={pendingListAction}
                                 onConsumePendingAction={consumePendingListAction}
                             />
@@ -944,6 +952,7 @@ const AppShell = () => {
                                 onRefreshAccounts={() => loadAccounts()}
                                 onNotify={showNotification}
                                 onNavigateList={() => navigateToView('list')}
+                                onBrowserStateChanged={handleBrowserStateChanged}
                             />
                         ) : view === 'import' ? (
                             <ImportView
@@ -1003,7 +1012,7 @@ const AppShell = () => {
                 >
                     <FluentIcon name={notification.type === 'success' ? 'checkCircle' : 'warning'} filled />
                     <span className="text-[13px] font-medium">{notification.msg}</span>
-                    {deletedAccounts.length > 0 && notification.type === 'success' && (
+                    {notification.allowUndo && deletedAccounts.length > 0 && notification.type === 'success' && (
                         <button type="button" onClick={undoDelete} className="gm-toast-action">
                             撤回
                         </button>
@@ -1019,6 +1028,8 @@ const AppShell = () => {
                 onCreateCategory={handleCreateAccountCategory}
                 onClose={() => setEditingAccount(null)}
                 onSubmit={handleUpdate}
+                onNotify={showNotification}
+                onBrowserStateChanged={handleBrowserStateChanged}
             />
 
             <UpdateDialog updater={updater} />
@@ -1028,6 +1039,7 @@ const AppShell = () => {
                 firstRun={browserSettingsDialog.firstRun}
                 onClose={closeBrowserSettings}
                 onNotify={showNotification}
+                onBrowserStateChanged={handleBrowserStateChanged}
             />
 
             <SystemSettingsDialog

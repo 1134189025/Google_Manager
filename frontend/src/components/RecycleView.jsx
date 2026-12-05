@@ -18,7 +18,13 @@ import { confirmDialog, messageDialog } from '../utils/dialogs';
  * 回收站视图（Windows 11 Liquid Glass 分组列表）
  * - 保留全部软删除恢复、永久删除、清空回收站及独立浏览器配置清理确认流程
  */
-const RecycleView = ({ onRefreshAccounts, onNotify, onNavigateList, accountCategories = [] }) => {
+const RecycleView = ({
+    onRefreshAccounts,
+    onNotify,
+    onNavigateList,
+    onBrowserStateChanged,
+    accountCategories = [],
+}) => {
     const [accounts, setAccounts] = useState([]);
     const [loading, setLoading] = useState(true);
     const [search, setSearch] = useState('');
@@ -95,6 +101,9 @@ const RecycleView = ({ onRefreshAccounts, onNotify, onNavigateList, accountCateg
         onNotify?.(skipped > 0
             ? `已删除 ${deleted} 个浏览器配置，${skipped} 个因正在运行或仍被其他账号使用而保留`
             : `已删除 ${deleted} 个浏览器配置`);
+        if (deleted > 0) {
+            onBrowserStateChanged?.();
+        }
     };
 
     const handleRestore = async (acc) => {

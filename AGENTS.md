@@ -98,7 +98,7 @@
 └── package.json              # 根脚本：dev / build / test
 ```
 
-## 命令清单（`commands.rs`，28 个）
+## 命令清单（`commands.rs`，31 个）
 
 | 命令 | 功能 |
 |------|------|
@@ -128,8 +128,11 @@
 | `delete_browser_profiles` | 按邮箱删除配置目录；仍被账号记录使用或运行中的跳过 |
 | `get_browser_settings` | 读取浏览器程序、配置根目录（含自动检测结果、默认值与运行平台 `platform`） |
 | `save_browser_settings` | 校验并保存浏览器设置 |
-| `get_browser_usage` | 统计配置目录数量与总占用 |
+| `get_browser_usage` | 统计配置目录数量、总占用及孤立配置占用 |
 | `open_browser_profile_dir` | 用系统文件管理器（资源管理器 / 访达）打开账号的配置目录 |
+| `reset_browser_profiles` | 完全重置单个/批量/全部账号浏览器配置（自动关闭运行中实例、原子重命名擦除，含 macOS 缓存镜像） |
+| `clean_orphan_browser_profiles` | 清理不再归属任何账号记录（含回收站）的孤立浏览器配置目录 |
+| `reset_browser_settings` | 恢复默认浏览器设置（清除自定义程序路径与配置根目录，不删除已有配置目录） |
 
 ## 扩展命令清单（`asset_commands.rs`，73 个）
 
@@ -315,7 +318,7 @@ macOS 构建 `universal-apple-darwin` 通用二进制，ad-hoc 签名（`bundle.
 - **macOS 缓存镜像**：配置目录在 `~/Library/Application Support` 下时，Chromium 把 `Cache` / `Code Cache`
   放到 `~/Library/Caches/<相同相对路径>`（`macos_cache_mirror`，已实测）。清理缓存对镜像同样按白名单处理；
   计算占用会计入镜像；彻底删除与改邮箱时整个镜像目录直接删除（只有缓存）
-- **删除**：进回收站保留目录；彻底删除时前端询问，后端跳过仍被任意账号记录（含回收站）使用或运行中的目录
+- **删除与完全重置**：进回收站保留目录；彻底删除账号时前端询问，后端 `delete_browser_profiles` 跳过仍被任意账号记录（含回收站）使用或运行中的目录；在用账号或全局需要彻底清空登录态/Cookie/扩展时走 `reset_browser_profiles`（支持单账号、批量与全部），自动优雅关闭目标配置目录对应的独立实例（超时二次核对 PID 后强杀兜底，不影响其他账号与系统默认浏览器），并通过同级 `.gm-resetting-*` 原子重命名重试与只读清除防止半损坏残留，同时清理 macOS 缓存镜像；孤立目录可由 `clean_orphan_browser_profiles` 单独清理
 - **改邮箱**：运行中拒绝；目标目录已存在拒绝（不自动合并）；数据库失败则回滚目录名
 - 配置目录**不在备份范围**；cookie 由系统加密（Windows DPAPI / macOS 钥匙串）并绑定当前系统用户，换机或重装需重新登录
 - macOS 真机自测（会短暂打开 Chrome 窗口，结束后自动关闭并删除测试目录）：

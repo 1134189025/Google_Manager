@@ -332,6 +332,39 @@ const api = {
         }
     },
 
+    // 完全重置账号独立浏览器配置：accountIds 为 null 表示全部配置
+    async resetBrowserProfiles(accountIds = null, closeRunning = true) {
+        try {
+            const result = await adapter.resetBrowserProfiles(accountIds, closeRunning);
+            return { success: true, data: result };
+        } catch (error) {
+            console.error('Failed to reset browser profiles:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    // 清理不再归属任何账号（含回收站）的孤立浏览器配置目录
+    async cleanOrphanBrowserProfiles(closeRunning = true) {
+        try {
+            const result = await adapter.cleanOrphanBrowserProfiles(closeRunning);
+            return { success: true, data: result };
+        } catch (error) {
+            console.error('Failed to clean orphan browser profiles:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    // 恢复默认浏览器设置（不删除已有配置目录）
+    async resetBrowserSettings() {
+        try {
+            const settings = await adapter.resetBrowserSettings();
+            return { success: true, data: settings };
+        } catch (error) {
+            console.error('Failed to reset browser settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
     // ─── 工作区概览 / 续费 / 备忘提醒 ────────────────────────────
 
     async getWorkspaceOverview() {

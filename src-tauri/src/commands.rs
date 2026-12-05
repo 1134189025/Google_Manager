@@ -427,22 +427,20 @@ pub async fn delete_browser_profiles(
     db: State<'_, Database>,
     emails: Vec<String>,
 ) -> Result<browser::DeleteProfilesResult, String> {
-    let (root, in_use) = {
+    let (root, in_use_keys) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let root = browser::profiles_root(&read_browser_settings(&conn)?);
-        let mut in_use = HashSet::new();
-        for email in &emails {
-            if database::email_in_use(&conn, email)? {
-                in_use.insert(email.clone());
-            }
-        }
-        (root, in_use)
+        let in_use_keys: HashSet<String> = database::list_all_account_emails(&conn)?
+            .iter()
+            .map(|email| browser::profile_key(email))
+            .collect();
+        (root, in_use_keys)
     };
     run_blocking(move || {
         browser::delete_profiles(
             &root,
             &emails,
-            |email| in_use.contains(email),
+            |email| in_use_keys.contains(&browser::profile_key(email)),
             browser::is_running,
         )
     })
@@ -481,11 +479,152 @@ pub fn save_browser_settings(
 
 #[tauri::command]
 pub async fn get_browser_usage(db: State<'_, Database>) -> Result<browser::BrowserUsage, String> {
+    let (root, emails) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let root = browser::profiles_root(&read_browser_settings(&conn)?);
+        let emails = database::list_all_account_emails(&conn)?;
+        (root, emails)
+    };
+    run_blocking(move || browser::usage_with_emails(&root, &emails)).await
+}
+
+/// 完全重置独立浏览器配置目录（清空登录态、Cookie、扩展与全部本地数据，账号记录不受影响）。
+/// - `account_ids = Some(ids)`：重置指定账号（支持单账号或批量）；空数组直接返回空结果，避免误触全量
+/// - `account_ids = None`：重置配置根目录下的全部独立浏览器配置目录
+/// - `close_running`：默认 `true`，重置前自动关闭目标账号对应的运行中浏览器实例
+#[tauri::command]
+pub async fn reset_browser_profiles(
+    db: State<'_, Database>,
+    account_ids: Option<Vec<i64>>,
+    close_running: Option<bool>,
+) -> Result<browser::ResetProfilesResult, String> {
+    if matches!(&account_ids, Some(ids) if ids.is_empty()) {
+        return Ok(browser::ResetProfilesResult::default());
+    }
+
+    let (root, emails) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let root = browser::profiles_root(&read_browser_settings(&conn)?);
+        let emails = match account_ids {
+            Some(ids) => Some(
+                database::query_accounts_by_ids(&conn, &ids)?
+                    .into_iter()
+                    .map(|account| account.email)
+                    .collect::<Vec<_>>(),
+            ),
+            None => None,
+        };
+        (root, emails)
+    };
+
+    let should_close = close_running.unwrap_or(true);
+    run_blocking(move || {
+        let dirs = match emails {
+            Some(emails) => emails
+                .iter()
+                .map(|email| browser::profile_dir(&root, email))
+                .collect(),
+            None => browser::list_resettable_profile_dirs(&root),
+        };
+        browser::reset_profiles(&root, &dirs, should_close)
+    })
+    .await
+}
+
+/// 清理不再归属任何账号记录（含回收站）的孤立浏览器配置目录
+#[tauri::command]
+pub async fn clean_orphan_browser_profiles(
+    db: State<'_, Database>,
+    close_running: Option<bool>,
+) -> Result<browser::ResetProfilesResult, String> {
+    // 先在 DB 锁外拍一次磁盘快照（含 macOS 仅剩缓存镜像的目录），再加短 DB 锁核对根目录与全量邮箱并过滤，
+    // 消除先查库后扫盘窗口期内新建/改名账号目录被误判为孤立的 TOCTOU 风险
     let root = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         browser::profiles_root(&read_browser_settings(&conn)?)
     };
-    run_blocking(move || browser::usage(&root)).await
+
+    let scan_root = root.clone();
+    let disk_dirs =
+        run_blocking(move || browser::list_resettable_profile_dirs(&scan_root)).await?;
+
+    let (root_now, emails) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let root_now = browser::profiles_root(&read_browser_settings(&conn)?);
+        let emails = database::list_all_account_emails(&conn)?;
+        (root_now, emails)
+    };
+
+    if root_now != root {
+        return Ok(browser::ResetProfilesResult::default());
+    }
+
+    let orphans = browser::filter_orphan_profile_dirs(disk_dirs, &emails);
+    let should_close = close_running.unwrap_or(true);
+    let mut total = browser::ResetProfilesResult::default();
+
+    if orphans.is_empty() {
+        let cleanup_root = root.clone();
+        run_blocking(move || browser::cleanup_stale_staging_dirs(&cleanup_root)).await?;
+        return Ok(total);
+    }
+
+    // 逐个候选孤立目录在关闭与删除前短锁复核数据库与根目录，把多目录关闭期间的反向 TOCTOU 窗口收窄到单目录临界点
+    for dir in orphans {
+        let (root_unchanged, still_orphan) = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let current_root = browser::profiles_root(&read_browser_settings(&conn)?);
+            if current_root != root {
+                (false, false)
+            } else {
+                let current_emails = database::list_all_account_emails(&conn)?;
+                let is_still_orphan = dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|key| {
+                        !current_emails
+                            .iter()
+                            .any(|email| browser::profile_key(email) == key)
+                    })
+                    .unwrap_or(false);
+                (true, is_still_orphan)
+            }
+        };
+
+        if !root_unchanged {
+            break;
+        }
+        if !still_orphan {
+            continue;
+        }
+
+        let target_root = root.clone();
+        let single =
+            run_blocking(move || browser::reset_profiles(&target_root, &[dir], should_close))
+                .await?;
+        total.reset += single.reset;
+        total.closed_running += single.closed_running;
+        total.skipped_running += single.skipped_running;
+        total.not_found += single.not_found;
+        total.failed += single.failed;
+        total.freed_bytes += single.freed_bytes;
+        for err in single.errors {
+            if total.errors.len() < 10 {
+                total.errors.push(err);
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+/// 恢复默认浏览器设置（清除手动指定的浏览器程序与配置根目录，不删除已有配置目录）
+#[tauri::command]
+pub fn reset_browser_settings(db: State<Database>) -> Result<browser::BrowserSettingsView, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    database::set_setting(&conn, browser::SETTING_BROWSER_PATH, None)?;
+    database::set_setting(&conn, browser::SETTING_PROFILES_ROOT, None)?;
+    Ok(browser::settings_view(&browser::BrowserSettings::default()))
 }
 
 #[tauri::command]
