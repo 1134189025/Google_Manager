@@ -277,7 +277,7 @@ describe('AccountListView 打开浏览器与删除配置', () => {
         fireEvent.click(resetBrowserButtonOf('user1@gmail.com'));
         await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith([1], true));
         await waitFor(() => expect(props.onNotify).toHaveBeenCalledWith(
-            '已完全重置 1 个浏览器配置，释放 2.0 MB（已自动关闭 1 个运行中实例）',
+            '已完全重置 1 个浏览器配置，释放 2.0 MB，已自动关闭 1 个运行中实例',
             'success',
         ));
         expect(onBrowserStateChanged).toHaveBeenCalled();
@@ -305,7 +305,7 @@ describe('AccountListView 打开浏览器与删除配置', () => {
         fireEvent.click(screen.getByRole('button', { name: '重置浏览器' }));
         await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith([1, 2], true));
         await waitFor(() => expect(props.onNotify).toHaveBeenCalledWith(
-            '已完全重置 2 个浏览器配置，释放 3.0 MB（已自动关闭 1 个运行中实例）',
+            '已完全重置 2 个浏览器配置，释放 3.0 MB，已自动关闭 1 个运行中实例',
             'success',
         ));
         expect(onBrowserStateChanged).toHaveBeenCalled();
@@ -438,9 +438,11 @@ describe('BrowserSettingsDialog', () => {
         const onNotify = vi.fn();
         render(<BrowserSettingsDialog isOpen onClose={vi.fn()} onNotify={onNotify} />);
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '计算占用' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '计算占用' }));
         expect(await screen.findByText('2 个配置，共 1.5 MB')).toBeInTheDocument();
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '清理全部缓存' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '清理全部缓存' }));
         await waitFor(() => expect(mockApi.clearBrowserCache).toHaveBeenCalledWith(null));
         expect(onNotify).toHaveBeenCalledWith('已清理 2 个配置，释放 2.0 KB，跳过运行中 1 个');
@@ -472,20 +474,24 @@ describe('BrowserSettingsDialog', () => {
             />,
         );
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '计算占用' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '计算占用' }));
         expect(await screen.findByText('3 个配置，共 3.0 MB（含 1 个孤立配置，512 KB）')).toBeInTheDocument();
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '清理孤立配置' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '清理孤立配置' }));
         await waitFor(() => expect(mockApi.cleanOrphanBrowserProfiles).toHaveBeenCalledWith(true));
         expect(onNotify).toHaveBeenCalledWith('已清理 1 个孤立配置，释放 512 KB', 'success');
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '完全重置全部浏览器' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '完全重置全部浏览器' }));
         await waitFor(() => expect(mockApi.resetBrowserProfiles).toHaveBeenCalledWith(null, true));
         expect(onNotify).toHaveBeenCalledWith(
-            '已完全重置 2 个浏览器配置，释放 2.5 MB（已自动关闭 1 个运行中实例）',
+            '已完全重置 2 个浏览器配置，释放 2.5 MB，已自动关闭 1 个运行中实例',
             'success',
         );
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '恢复默认设置' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '恢复默认设置' }));
         await waitFor(() => expect(mockApi.resetBrowserSettings).toHaveBeenCalled());
         await waitFor(() => expect(screen.getByLabelText('配置目录')).toHaveValue('C:\\Users\\me\\AppData\\Local\\googlemanager\\profiles'));
@@ -501,6 +507,7 @@ describe('BrowserSettingsDialog', () => {
         const onNotify = vi.fn();
         render(<BrowserSettingsDialog isOpen onClose={vi.fn()} onNotify={onNotify} />);
 
+        await waitFor(() => expect(screen.getByRole('button', { name: '完全重置全部浏览器' })).not.toBeDisabled());
         fireEvent.click(screen.getByRole('button', { name: '完全重置全部浏览器' }));
         await waitFor(() => expect(onNotify).toHaveBeenCalledWith('当前配置目录下没有可重置的浏览器配置'));
         expect(ask).not.toHaveBeenCalled();
@@ -646,8 +653,8 @@ describe('browserUtils', () => {
         expect(describeResetProfilesResult({ reset: 0, closedRunning: 0, skippedRunning: 0, failed: 0, freedBytes: 0 }, { mode: 'orphan' }))
             .toBe('没有可清理的孤立浏览器配置');
         expect(describeResetProfilesResult({ reset: 2, closedRunning: 1, skippedRunning: 0, failed: 0, freedBytes: 2 * 1024 * 1024 }))
-            .toBe('已完全重置 2 个浏览器配置，释放 2.0 MB（已自动关闭 1 个运行中实例）');
+            .toBe('已完全重置 2 个浏览器配置，释放 2.0 MB，已自动关闭 1 个运行中实例');
         expect(describeResetProfilesResult({ reset: 0, closedRunning: 0, skippedRunning: 1, failed: 1, freedBytes: 0, errors: ['目录被占用'] }))
-            .toBe('跳过运行中 1 个，失败 1 个（目录被占用）');
+            .toBe('跳过运行中 1 个，失败 1 个，原因：目录被占用');
     });
 });
