@@ -373,13 +373,26 @@ const AccountListView = ({
 
     const pagination = usePagination(sortedAccounts, 100);
 
-    // 2FA 验证码：只处理当前页可见账号
-    const { twoFACodes: visibleTwoFACodes } = useTwoFA(pagination.paginatedData);
+    const probeDialogAccount = useMemo(
+        () => countSourceAccounts.find(a => a.id === probeDialogAccountId) || null,
+        [countSourceAccounts, probeDialogAccountId],
+    );
+
+    // 弹窗打开期间即使该账号因筛选变化（如「未检测」探测完成）离开当前分页列表，仍保留在 2FA/短信跟踪集合中
+    const smsTrackedAccounts = useMemo(() => {
+        if (!probeDialogAccount || pagination.paginatedData.some(a => a.id === probeDialogAccount.id)) {
+            return pagination.paginatedData;
+        }
+        return [...pagination.paginatedData, probeDialogAccount];
+    }, [pagination.paginatedData, probeDialogAccount]);
+
+    // 2FA 验证码：只处理当前页可见账号（含正在打开详情弹窗的账号）
+    const { twoFACodes: visibleTwoFACodes } = useTwoFA(smsTrackedAccounts);
     const twoFACodes = externalTwoFACodes ?? visibleTwoFACodes;
 
-    // 手机短信验证码：只轮询当前页、且已配置接码地址的账号（默认 5 秒一轮）
+    // 手机短信验证码：只轮询当前页、且已配置接码地址的账号（默认 5 秒一轮；含当前打开详情弹窗的账号）
     const { smsCodes, refresh: refreshSmsCode } = useSmsCodes({
-        accounts: pagination.paginatedData,
+        accounts: smsTrackedAccounts,
         fetchSmsCode: api.fetchSmsCode,
     });
 
@@ -762,7 +775,9 @@ const AccountListView = ({
         return toggleStatus(accountId, ...rest);
     }, [isInlineSaving, notifyError, toggleStatus]);
 
-    const handleSmsRefresh = useCallback((accountId) => {
+    const handleSmsRefresh = useCallback((accountOrId) => {
+        const accountId = (accountOrId && typeof accountOrId === 'object') ? accountOrId.id : accountOrId;
+        if (accountId === undefined || accountId === null) return Promise.resolve(null);
         return refreshSmsCode(accountId);
     }, [refreshSmsCode]);
 
@@ -975,11 +990,6 @@ const AccountListView = ({
         });
         onProbeStateChanged?.();
     }, [accountProbes, onProbeStateChanged, selectedAccountIds]);
-
-    const probeDialogAccount = useMemo(
-        () => countSourceAccounts.find(a => a.id === probeDialogAccountId) || null,
-        [countSourceAccounts, probeDialogAccountId],
-    );
 
     const handleDialogProbeAccount = useCallback(async (id, opts) => {
         const res = await accountProbes.probeAccount(id, opts);
@@ -1405,7 +1415,7 @@ const AccountListView = ({
                 }
             />
 
-            <div className={`list-wrap page-in space-y-3.5 ${selection.selectedIds.size > 0 ? 'has-floatbar' : ''}`}>
+            <div className={`list-wrap page-in space-y-3.5 ${(selection.selectedIds.size > 0 || accountProbes.batchProgress.running) ? 'has-floatbar' : ''}`}>
                 {/* 横向液态玻璃分类筛选条（常驻显示，支持添加/管理自定义分类与未分类筛选） */}
                 <div className="gm-filter-strip" role="group" aria-label="账号分类筛选">
                     <button
@@ -1862,6 +1872,10 @@ const AccountListView = ({
                 account={probeDialogAccount}
                 probe={probeDialogAccount ? accountProbes.probesById[probeDialogAccount.id] : null}
                 probing={probeDialogAccount ? accountProbes.probingIds.has(probeDialogAccount.id) : false}
+                twoFAInfo={probeDialogAccount ? twoFACodes[probeDialogAccount.id] : null}
+                smsEntry={probeDialogAccount ? smsCodes[probeDialogAccount.id] : null}
+                onSmsRefresh={handleSmsRefresh}
+                onCopy={copyToClipboard}
                 onProbeAccount={handleDialogProbeAccount}
                 onProbeUpdated={(updated) => {
                     accountProbes.upsertProbe(updated);

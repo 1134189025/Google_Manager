@@ -1,12 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { generateSync, createGuardrails } from 'otplib';
 import {
     AlertTriangle,
+    Check,
     CheckCircle2,
+    Copy,
     Cpu,
     ExternalLink,
     KeyRound,
     Loader2,
     Lock,
+    MessageSquare,
     RefreshCw,
     Settings,
     ShieldAlert,
@@ -16,9 +20,11 @@ import {
     X,
 } from 'lucide-react';
 import api from '../services/api';
+import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import { getAccountStatusMeta } from '../utils/accountStatus';
 import { formatDbTimestamp } from '../utils/timeUtils';
+import { CountdownBar } from './glass';
 import {
     formatColabTierLabel,
     formatColabUnits,
@@ -26,6 +32,29 @@ import {
     getAntigravityStatusMeta,
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
+
+const TOTP_GUARDRAILS = createGuardrails({ MIN_SECRET_BYTES: 8 });
+
+const normalizeTotpSecret = (secret) => String(secret || '').replace(/[\s-]+/g, '').replace(/=+$/, '').toUpperCase();
+
+const computeLocalTotp = (secret) => {
+    const cleanSecret = normalizeTotpSecret(secret);
+    if (cleanSecret.length < 13 || !/^[A-Z2-7]+$/.test(cleanSecret)) return null;
+    try {
+        const now = Math.floor(Date.now() / 1000);
+        return {
+            secret,
+            code: generateSync({ secret: cleanSecret, epoch: now, guardrails: TOTP_GUARDRAILS }),
+            expiry: 30 - (now % 30),
+        };
+    } catch {
+        return null;
+    }
+};
+
+const isSessionWaiting = (session) => Boolean(
+    session && (session.status === 'pending' || session.status === 'exchanging'),
+);
 
 /**
  * 单账号自动检测与授权详情弹窗
@@ -37,6 +66,10 @@ const AccountProbeDialog = ({
     account,
     probe,
     probing = false,
+    twoFAInfo = null,
+    smsEntry = null,
+    onSmsRefresh,
+    onCopy,
     onProbeAccount,
     onProbeUpdated,
     onAccountSynced,
@@ -45,10 +78,22 @@ const AccountProbeDialog = ({
     onClose,
 }) => {
     const [oauthSession, setOauthSession] = useState(null); // { provider, sessionId, authorizeUrl, manualCallback, status, error }
+    const [startingOauth, setStartingOauth] = useState(false);
     const [callbackInput, setCallbackInput] = useState('');
     const [completingManual, setCompletingManual] = useState(false);
     const [busyAction, setBusyAction] = useState('');
     const [inlineError, setInlineError] = useState('');
+    const [localTotp, setLocalTotp] = useState(null);
+    const [copiedKey, setCopiedKey] = useState('');
+    const [localSmsEntry, setLocalSmsEntry] = useState(null);
+    const [localSmsLoading, setLocalSmsLoading] = useState(false);
+    const copiedTimerRef = useRef(null);
+    const copySeqRef = useRef(0);
+    const smsSeqRef = useRef(0);
+    const modalBodyRef = useRef(null);
+    const closingConfirmingRef = useRef(false);
+    const startingOauthRef = useRef(false);
+    const dialogEpochRef = useRef(0);
 
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
@@ -61,35 +106,106 @@ const AccountProbeDialog = ({
     const completingManualRef = useRef(false);
     const handledSessionIdRef = useRef(null);
 
+    const isOauthBusyNow = () => isSessionWaiting(oauthSessionRef.current) || startingOauthRef.current;
+
+    const showInlineError = useCallback((msg) => {
+        setInlineError(msg);
+        modalBodyRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+    }, []);
+
     useEffect(() => {
+        dialogEpochRef.current += 1;
+        copySeqRef.current += 1;
+        smsSeqRef.current += 1;
+        setCopiedKey('');
+        setLocalSmsEntry(null);
+        setLocalSmsLoading(false);
+        setBusyAction('');
+        setStartingOauth(false);
+        startingOauthRef.current = false;
+        oauthSessionRef.current = null;
+        setOauthSession(null);
+        setCompletingManual(false);
+        completingManualRef.current = false;
+        handledSessionIdRef.current = null;
+        if (copiedTimerRef.current) {
+            clearTimeout(copiedTimerRef.current);
+            copiedTimerRef.current = null;
+        }
         if (!isOpen) return undefined;
         setInlineError('');
         setCallbackInput('');
-        setOauthSession(null);
-        completingManualRef.current = false;
-        handledSessionIdRef.current = null;
         const onKeyDown = (e) => {
             if (e.key === 'Escape') {
                 e.preventDefault();
+                if (isOauthBusyNow()) {
+                    onNotifyRef.current?.('OAuth 授权进行中，请先完成授权或点击「取消」', 'info');
+                    return;
+                }
                 onCloseRef.current?.();
             }
         };
         window.addEventListener('keydown', onKeyDown);
         return () => {
             window.removeEventListener('keydown', onKeyDown);
+            dialogEpochRef.current += 1;
+            copySeqRef.current += 1;
+            smsSeqRef.current += 1;
+            setCopiedKey('');
+            setLocalSmsEntry(null);
+            setLocalSmsLoading(false);
+            setBusyAction('');
+            setStartingOauth(false);
+            startingOauthRef.current = false;
             const active = oauthSessionRef.current;
-            if (active?.sessionId && (active.status === 'pending' || active.status === 'exchanging')) {
-                api.cancelAccountOauth?.(active.sessionId).catch(() => {});
+            oauthSessionRef.current = null;
+            if (copiedTimerRef.current) {
+                clearTimeout(copiedTimerRef.current);
+                copiedTimerRef.current = null;
+            }
+            if (active?.sessionId && isSessionWaiting(active)) {
+                Promise.resolve(api.cancelAccountOauth?.(active.sessionId)).catch(() => {});
             }
         };
     }, [isOpen, account?.id]);
 
-    // 轮询本机 Loopback OAuth 状态（手动提交期间暂停，并防止慢响应重入或与手动回调重复触发探测）
+    // 外部 smsEntry 有效数据字段更新时清空本地兜底缓存，避免 secondsLeft 每秒递减误清
     useEffect(() => {
-        if (!isOpen || !oauthSession?.sessionId || completingManual) return undefined;
-        if (oauthSession.status !== 'pending' && oauthSession.status !== 'exchanging') {
+        setLocalSmsEntry(null);
+    }, [smsEntry?.code, smsEntry?.status, smsEntry?.error, smsEntry?.stale]);
+
+    // 外部未提供 twoFAInfo（例如账号不在当前页或独立调用）时，弹窗内自动本地计算实时 2FA
+    useEffect(() => {
+        if (!isOpen || !account?.secret || twoFAInfo?.code) {
+            setLocalTotp(null);
             return undefined;
         }
+        const refresh = () => setLocalTotp(computeLocalTotp(account.secret));
+        const handleVisibility = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            refresh();
+        };
+        refresh();
+        const timer = setInterval(refresh, 1000);
+        document.addEventListener('visibilitychange', handleVisibility);
+        window.addEventListener('focus', refresh);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            window.removeEventListener('focus', refresh);
+        };
+    }, [isOpen, account?.secret, Boolean(twoFAInfo?.code)]);
+
+    const isPollingEligible = Boolean(
+        isOpen
+        && oauthSession?.sessionId
+        && !completingManual
+        && (oauthSession.status === 'pending' || oauthSession.status === 'exchanging'),
+    );
+
+    // 轮询本机 Loopback OAuth 状态（手动提交期间暂停，pending -> exchanging 切换不重置定时器）
+    useEffect(() => {
+        if (!isPollingEligible || !oauthSession?.sessionId) return undefined;
         const sessionId = oauthSession.sessionId;
         const finishedProvider = oauthSession.provider;
         let cancelled = false;
@@ -119,6 +235,7 @@ const AccountProbeDialog = ({
                 if (st === 'connected') {
                     handledSessionIdRef.current = sessionId;
                     clearInterval(timer);
+                    oauthSessionRef.current = null;
                     setOauthSession(null);
                     setCallbackInput('');
                     onNotifyRef.current?.(`${finishedProvider === 'colab' ? 'Colab' : 'Google / 反重力'} OAuth 授权成功，正在检测…`);
@@ -132,14 +249,26 @@ const AccountProbeDialog = ({
                         );
                     }
                 } else if (st === 'error' || st === 'expired' || st === 'cancelled') {
+                    handledSessionIdRef.current = sessionId;
                     clearInterval(timer);
-                    const msg = res.data.error || (st === 'expired' ? '授权会话已过期，请重试' : '授权已取消');
-                    setOauthSession(prev => (prev ? { ...prev, status: st, error: msg } : null));
-                    if (st === 'error') {
-                        setInlineError(msg.replace(/^[A-Z0-9_]+:/, ''));
+                    oauthSessionRef.current = null;
+                    setOauthSession(null);
+                    setCallbackInput('');
+                    if (st === 'expired') {
+                        showInlineError('授权会话已过期（超过 5 分钟），请重新点击授权');
+                    } else if (st === 'cancelled') {
+                        onNotifyRef.current?.('已取消本次 OAuth 授权');
+                    } else {
+                        const rawErr = res.data.error || 'OAuth 授权失败，请重试';
+                        showInlineError(String(rawErr).replace(/^[A-Z0-9_]+:/, ''));
                     }
-                } else if (st !== oauthSession.status) {
-                    setOauthSession(prev => (prev ? { ...prev, status: st } : null));
+                } else if (st && st !== oauthSessionRef.current?.status) {
+                    setOauthSession(prev => {
+                        if (!prev || prev.status === st) return prev;
+                        const next = { ...prev, status: st };
+                        oauthSessionRef.current = next;
+                        return next;
+                    });
                 }
             } finally {
                 polling = false;
@@ -149,7 +278,7 @@ const AccountProbeDialog = ({
             cancelled = true;
             clearInterval(timer);
         };
-    }, [isOpen, oauthSession?.sessionId, oauthSession?.status, oauthSession?.provider, completingManual, account?.id]);
+    }, [isPollingEligible, oauthSession?.sessionId, oauthSession?.provider, account?.id, showInlineError]);
 
     if (!isOpen || !account) return null;
 
@@ -159,32 +288,321 @@ const AccountProbeDialog = ({
     const mismatch = hasPendingStatusMismatch(account, probe);
     const cuText = formatColabUnits(probe?.colabComputeUnits);
     const colabTierText = formatColabTierLabel(probe?.colabTier);
+    const activeTwoFA = twoFAInfo?.code
+        ? twoFAInfo
+        : (localTotp?.secret === account.secret ? localTotp : computeLocalTotp(account.secret));
+    const hasSecret = Boolean(String(account.secret || '').trim());
+    const hasPassword = Boolean(String(account.password ?? '').length > 0);
+    const recoveryPrimary = String(account.recovery || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .find(Boolean) || '';
+    const hasRecovery = Boolean(recoveryPrimary);
+    const hasSmsUrl = Boolean(String(account.smsUrl || '').trim());
+    const phoneText = String(account.phone || '').trim();
+    const hasPhone = Boolean(phoneText);
+    const effectiveSmsEntry = localSmsEntry || smsEntry;
+    const isSmsLoading = Boolean(
+        effectiveSmsEntry?.loading || effectiveSmsEntry?.status === 'loading' || localSmsLoading,
+    );
+    const smsCode = effectiveSmsEntry?.code ? String(effectiveSmsEntry.code) : '';
+    const isSmsStale = Boolean(effectiveSmsEntry?.stale);
+    const smsStatus = effectiveSmsEntry?.status;
+    const smsDetail = String(effectiveSmsEntry?.error || effectiveSmsEntry?.message || '').trim();
+    const isOauthWaiting = isSessionWaiting(oauthSession);
+    const isOauthBusy = isOauthWaiting || startingOauth;
+
+    const smsButtonText = (() => {
+        if (copiedKey === 'sms') return '已复制短信码';
+        if (smsCode) return isSmsStale ? `上次 ${smsCode}` : `短信 ${smsCode}`;
+        if (isSmsLoading) return '取码中…';
+        if (smsStatus === 'no_config') return '未配置';
+        if (smsStatus === 'invalid_link') return '链接失效';
+        if (smsStatus === 'error') return '取码失败';
+        if (smsStatus === 'unparsable') return '未识别到码';
+        return '暂无短信';
+    })();
+
+    const smsButtonTitle = (() => {
+        if (smsCode && isSmsStale) {
+            return `网络失败，保留上次获取的旧验证码：${smsCode}${smsDetail ? `（${smsDetail}）` : ''}，点击复制`;
+        }
+        if (smsCode) {
+            return `点击复制短信验证码：${smsCode}${smsDetail ? `（${smsDetail}）` : ''}`;
+        }
+        if (isSmsLoading) return '正在获取短信验证码…';
+        if (smsStatus === 'no_config') return '未配置接码地址';
+        if (smsStatus === 'invalid_link') return `接码链接已失效${smsDetail ? `：${smsDetail}` : ''}`;
+        if (smsStatus === 'error') return `获取短信验证码失败${smsDetail ? `：${smsDetail}` : ''}，点击右侧按钮重试`;
+        if (smsStatus === 'unparsable') return `收到短信但未识别到验证码${smsDetail ? `：${smsDetail}` : ''}`;
+        return `${smsDetail ? `${smsDetail}；` : ''}暂无短信验证码，点击右侧按钮刷新获取`;
+    })();
+
+    const handleQuickCopy = async (key, value, label, { preserveWhitespace = false } = {}) => {
+        const text = preserveWhitespace ? String(value ?? '') : String(value ?? '').trim();
+        if (!text) return false;
+        const seq = ++copySeqRef.current;
+        let copied = false;
+        try {
+            if (typeof onCopy === 'function') {
+                const ret = await onCopy(text, label);
+                copied = ret !== false;
+            } else {
+                try {
+                    if (navigator?.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(text);
+                        copied = true;
+                    }
+                } catch {
+                    copied = false;
+                }
+                if (!copied && typeof document !== 'undefined') {
+                    const el = document.createElement('textarea');
+                    el.value = text;
+                    el.style.position = 'fixed';
+                    el.style.opacity = '0';
+                    document.body.appendChild(el);
+                    try {
+                        el.select();
+                        copied = Boolean(document.execCommand?.('copy'));
+                    } catch {
+                        copied = false;
+                    } finally {
+                        document.body.removeChild(el);
+                    }
+                }
+                if (seq !== copySeqRef.current) return false;
+                if (copied) {
+                    onNotifyRef.current?.(`已复制${label}`);
+                } else {
+                    onNotifyRef.current?.(`复制${label}失败`, 'error');
+                }
+            }
+        } catch {
+            copied = false;
+            if (seq === copySeqRef.current) {
+                onNotifyRef.current?.(`复制${label}失败`, 'error');
+            }
+        }
+        if (seq !== copySeqRef.current) return false;
+        if (!copied) {
+            if (copiedTimerRef.current) {
+                clearTimeout(copiedTimerRef.current);
+                copiedTimerRef.current = null;
+            }
+            setCopiedKey('');
+            return false;
+        }
+        setCopiedKey(key);
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(() => {
+            if (seq === copySeqRef.current) {
+                setCopiedKey('');
+            }
+            copiedTimerRef.current = null;
+        }, 1200);
+        return true;
+    };
+
+    const handleSmsRefreshClick = async () => {
+        if (!account?.id || !hasSmsUrl || isSmsLoading) return;
+        const seq = ++smsSeqRef.current;
+        setLocalSmsLoading(true);
+        try {
+            if (typeof onSmsRefresh === 'function') {
+                try {
+                    const ret = await onSmsRefresh(account);
+                    if (ret || smsEntry) return;
+                } catch {
+                    // 外部刷新异常时回退到弹窗内直接取码
+                }
+            }
+            if (seq !== smsSeqRef.current) return;
+            const prevCode = (localSmsEntry || smsEntry)?.code || null;
+            try {
+                const res = await api.fetchSmsCode(account.id);
+                if (seq !== smsSeqRef.current) return;
+                const payload = res && typeof res === 'object' && 'data' in res && res.data
+                    ? res.data
+                    : res;
+                const status = String(payload?.status || 'error');
+                if (status === 'error') {
+                    setLocalSmsEntry({
+                        status: 'error',
+                        code: prevCode,
+                        stale: Boolean(prevCode),
+                        message: payload?.message ? String(payload.message) : null,
+                        error: String(payload?.error || payload?.message || res?.message || '获取失败'),
+                        fetchedAt: payload?.fetchedAt ? String(payload.fetchedAt) : null,
+                        loading: false,
+                    });
+                    return;
+                }
+                setLocalSmsEntry({
+                    status,
+                    code: payload?.code ? String(payload.code) : null,
+                    stale: false,
+                    message: payload?.message ? String(payload.message) : null,
+                    error: payload?.error ? String(payload.error) : null,
+                    fetchedAt: payload?.fetchedAt ? String(payload.fetchedAt) : new Date().toISOString(),
+                    loading: false,
+                });
+            } catch (err) {
+                if (seq !== smsSeqRef.current) return;
+                setLocalSmsEntry({
+                    status: 'error',
+                    code: prevCode,
+                    stale: Boolean(prevCode),
+                    message: null,
+                    error: err instanceof Error ? err.message : String(err || '获取失败'),
+                    fetchedAt: null,
+                    loading: false,
+                });
+            }
+        } finally {
+            if (seq === smsSeqRef.current) {
+                setLocalSmsLoading(false);
+            }
+        }
+    };
+
+    const cancelActiveOauthSession = async () => {
+        const active = oauthSessionRef.current;
+        if (active?.sessionId && isSessionWaiting(active)) {
+            handledSessionIdRef.current = active.sessionId;
+            oauthSessionRef.current = null;
+            setOauthSession(null);
+            setCallbackInput('');
+            await Promise.resolve(api.cancelAccountOauth?.(active.sessionId)).catch(() => {});
+        }
+    };
+
+    const handleRequestClose = async () => {
+        if (isOauthBusyNow()) {
+            if (closingConfirmingRef.current) return;
+            const myEpoch = dialogEpochRef.current;
+            const targetSid = oauthSessionRef.current?.sessionId || null;
+            const wasStarting = startingOauthRef.current;
+            closingConfirmingRef.current = true;
+            try {
+                const confirmed = await confirmDialog(
+                    '当前正在等待 OAuth 授权回调，关闭将取消本次授权会话，确定关闭吗？',
+                    { title: '取消授权并关闭', kind: 'warning' },
+                );
+                if (!confirmed) return;
+            } finally {
+                closingConfirmingRef.current = false;
+            }
+            if (dialogEpochRef.current !== myEpoch) return;
+            if (!wasStarting && targetSid && oauthSessionRef.current?.sessionId !== targetSid) {
+                return;
+            }
+            if (
+                wasStarting
+                && !startingOauthRef.current
+                && !isSessionWaiting(oauthSessionRef.current)
+                && handledSessionIdRef.current
+            ) {
+                return;
+            }
+            if (startingOauthRef.current) {
+                dialogEpochRef.current += 1;
+                startingOauthRef.current = false;
+                setStartingOauth(false);
+                setBusyAction('');
+            }
+            await cancelActiveOauthSession();
+        }
+        onCloseRef.current?.();
+    };
+
+    const handleRequestOpenSettings = async () => {
+        if (isOauthBusyNow()) {
+            if (closingConfirmingRef.current) return;
+            const myEpoch = dialogEpochRef.current;
+            const targetSid = oauthSessionRef.current?.sessionId || null;
+            const wasStarting = startingOauthRef.current;
+            closingConfirmingRef.current = true;
+            try {
+                const confirmed = await confirmDialog(
+                    '当前正在等待 OAuth 授权回调，前往检测设置将取消本次授权会话，确定继续吗？',
+                    { title: '取消授权并打开设置', kind: 'warning' },
+                );
+                if (!confirmed) return;
+            } finally {
+                closingConfirmingRef.current = false;
+            }
+            if (dialogEpochRef.current !== myEpoch) return;
+            if (!wasStarting && targetSid && oauthSessionRef.current?.sessionId !== targetSid) {
+                return;
+            }
+            if (
+                wasStarting
+                && !startingOauthRef.current
+                && !isSessionWaiting(oauthSessionRef.current)
+                && handledSessionIdRef.current
+            ) {
+                return;
+            }
+            if (startingOauthRef.current) {
+                dialogEpochRef.current += 1;
+                startingOauthRef.current = false;
+                setStartingOauth(false);
+                setBusyAction('');
+            }
+            await cancelActiveOauthSession();
+        }
+        onOpenSettings?.();
+    };
 
     const handleStartOauth = async (provider) => {
+        if (startingOauthRef.current || isOauthWaiting || isSessionWaiting(oauthSessionRef.current)) return;
+        const myEpoch = dialogEpochRef.current;
+        const targetAccountId = account.id;
+        startingOauthRef.current = true;
+        setStartingOauth(true);
         setInlineError('');
         setBusyAction(`oauth-${provider}`);
         try {
-            const res = await api.startAccountOauth(account.id, provider);
+            const res = await api.startAccountOauth(targetAccountId, provider);
+            if (myEpoch !== dialogEpochRef.current) {
+                if (res?.data?.sessionId) {
+                    Promise.resolve(api.cancelAccountOauth?.(res.data.sessionId)).catch(() => {});
+                }
+                return;
+            }
             if (res?.success && res.data) {
-                handledSessionIdRef.current = null;
-                setCallbackInput('');
-                setOauthSession({
+                const nextSession = {
                     provider,
                     sessionId: res.data.sessionId,
                     authorizeUrl: res.data.authorizeUrl,
                     manualCallback: Boolean(res.data.manualCallback),
                     status: 'pending',
                     error: '',
-                });
+                };
+                handledSessionIdRef.current = null;
+                oauthSessionRef.current = nextSession;
+                setCallbackInput('');
+                setOauthSession(nextSession);
+                modalBodyRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
             } else {
                 const msg = res?.message || '发起 OAuth 授权失败';
-                setInlineError(msg.replace(/^[A-Z0-9_]+:/, ''));
+                showInlineError(msg.replace(/^[A-Z0-9_]+:/, ''));
                 if (msg.includes('OAUTH_NOT_CONFIGURED')) {
-                    onNotify?.('请先在检测设置中配置 OAuth 客户端凭据', 'error');
+                    onNotifyRef.current?.('请先在检测设置中配置 OAuth 客户端凭据', 'error');
                 }
             }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = err instanceof Error ? err.message : String(err || '发起 OAuth 授权失败');
+                showInlineError(msg.replace(/^[A-Z0-9_]+:/, ''));
+            }
         } finally {
-            setBusyAction('');
+            if (myEpoch === dialogEpochRef.current) {
+                startingOauthRef.current = false;
+                setStartingOauth(false);
+                setBusyAction('');
+            }
         }
     };
 
@@ -201,88 +619,116 @@ const AccountProbeDialog = ({
         ) {
             return;
         }
+        const myEpoch = dialogEpochRef.current;
+        const targetAccountId = account.id;
         completingManualRef.current = true;
         setCompletingManual(true);
         setInlineError('');
         try {
             const res = await api.completeAccountOauth(sessionId, callbackInput.trim());
+            if (myEpoch !== dialogEpochRef.current) return;
             if (res?.success && res.data) {
                 if (handledSessionIdRef.current === sessionId) return;
                 handledSessionIdRef.current = sessionId;
+                oauthSessionRef.current = null;
                 onProbeUpdated?.(res.data);
                 setOauthSession(null);
                 setCallbackInput('');
                 onNotifyRef.current?.('手动回调授权成功，正在检测…');
                 await onProbeAccountRef.current?.(
-                    account.id,
+                    targetAccountId,
                     {
                         scope: finishedProvider === 'colab' ? 'colab' : 'antigravity',
                         allowBrowserFallback: false,
                     },
                 );
             } else {
-                setInlineError((res?.message || '完成授权失败').replace(/^[A-Z0-9_]+:/, ''));
+                showInlineError((res?.message || '完成授权失败').replace(/^[A-Z0-9_]+:/, ''));
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = err instanceof Error ? err.message : String(err || '完成授权失败');
+                showInlineError(msg.replace(/^[A-Z0-9_]+:/, ''));
             }
         } finally {
-            completingManualRef.current = false;
-            setCompletingManual(false);
+            if (myEpoch === dialogEpochRef.current) {
+                completingManualRef.current = false;
+                setCompletingManual(false);
+            }
         }
     };
 
     const handleCancelOauth = async () => {
-        if (oauthSession?.sessionId) {
-            await api.cancelAccountOauth(oauthSession.sessionId);
-        }
+        if (completingManualRef.current) return;
+        const sessionId = oauthSession?.sessionId || oauthSessionRef.current?.sessionId;
+        oauthSessionRef.current = null;
         setOauthSession(null);
         setCallbackInput('');
+        if (sessionId) {
+            handledSessionIdRef.current = sessionId;
+            await Promise.resolve(api.cancelAccountOauth?.(sessionId)).catch(() => {});
+        }
     };
 
     const handleDisconnectOauth = async (provider) => {
+        if (isOauthBusyNow()) return;
+        const myEpoch = dialogEpochRef.current;
         setBusyAction(`disconnect-${provider}`);
         setInlineError('');
         try {
             const res = await api.disconnectAccountOauth(account.id, provider);
+            if (myEpoch !== dialogEpochRef.current) return;
             if (res?.success && res.data) {
                 onProbeUpdated?.(res.data);
                 onNotify?.(`已断开 ${provider === 'colab' ? 'Colab' : 'Google / 反重力'} OAuth`);
             } else {
-                setInlineError(res?.message || '断开授权失败');
+                showInlineError(res?.message || '断开授权失败');
             }
         } finally {
-            setBusyAction('');
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
         }
     };
 
     const handleToggleLock = async () => {
+        const myEpoch = dialogEpochRef.current;
         const nextLocked = !probe?.manualStatusLocked;
         setBusyAction('lock');
         try {
             const res = await api.setAccountManualStatusLock(account.id, nextLocked);
+            if (myEpoch !== dialogEpochRef.current) return;
             if (res?.success && res.data) {
                 onProbeUpdated?.(res.data);
                 onNotify?.(nextLocked ? '已锁定手动状态（检测将不自动覆写）' : '已解除手动状态锁定');
             } else {
-                setInlineError(res?.message || '更新状态锁失败');
+                showInlineError(res?.message || '更新状态锁失败');
             }
         } finally {
-            setBusyAction('');
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
         }
     };
 
     const handleApplyDetected = async () => {
+        const myEpoch = dialogEpochRef.current;
         setBusyAction('apply-status');
         setInlineError('');
         try {
             const res = await api.applyDetectedAccountStatus(account.id);
+            if (myEpoch !== dialogEpochRef.current) return;
             if (res?.success && res.data) {
                 if (res.data.probe) onProbeUpdated?.(res.data.probe);
                 if (res.data.account) onAccountSynced?.(res.data.account);
                 onNotify?.('已应用识别到的账号权益档位');
             } else {
-                setInlineError(res?.message || '应用档位失败');
+                showInlineError(res?.message || '应用档位失败');
             }
         } finally {
-            setBusyAction('');
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
         }
     };
 
@@ -301,7 +747,12 @@ const AccountProbeDialog = ({
             aria-modal="true"
             aria-label="账号权益与状态检测"
             onClick={(e) => {
-                if (e.target === e.currentTarget) onClose?.();
+                if (e.target !== e.currentTarget) return;
+                if (isOauthBusyNow()) {
+                    onNotifyRef.current?.('OAuth 授权进行中，请先完成授权或点击「取消」', 'info');
+                    return;
+                }
+                onCloseRef.current?.();
             }}
         >
             <div className="gm-modal w-full max-w-[600px] max-h-[88vh] flex flex-col">
@@ -311,14 +762,22 @@ const AccountProbeDialog = ({
                         <div className="min-w-0">
                             <h3 className="gm-title text-base truncate">账号检测与授权</h3>
                             <div className="flex items-center gap-2 mt-0.5">
-                                <span className="font-mono text-xs gm-text-2 truncate">{account.email}</span>
-                                <span className={`gm-badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
+                                <button
+                                    type="button"
+                                    onClick={() => handleQuickCopy('email', account.email, '邮箱')}
+                                    className="font-mono text-xs gm-text-2 truncate hover:text-[color:var(--primary)] transition-colors inline-flex items-center gap-1 min-w-0"
+                                    title="点击复制邮箱"
+                                >
+                                    <span className="truncate">{account.email}</span>
+                                    {copiedKey === 'email' ? <Check size={11} className="text-emerald-400 shrink-0" /> : <Copy size={11} className="opacity-60 shrink-0" />}
+                                </button>
+                                <span className={`gm-badge shrink-0 ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
                             </div>
                         </div>
                     </div>
                     <button
                         type="button"
-                        onClick={onClose}
+                        onClick={handleRequestClose}
                         className="gm-icon-btn shrink-0"
                         style={{ width: 30, height: 30 }}
                         aria-label="关闭检测详情"
@@ -327,7 +786,115 @@ const AccountProbeDialog = ({
                     </button>
                 </div>
 
-                <div className="gm-modal-body space-y-3.5 overflow-y-auto">
+                {/* 登录 / 二次验证凭据速取条（固定置顶于弹窗头部正下方，滚动各检测模块时始终一键触达） */}
+                {(hasSecret || hasPassword || hasRecovery || hasSmsUrl || hasPhone) && (
+                    <div
+                        className="shrink-0 px-6 py-2.5 border-b border-[var(--border-light)] bg-[var(--bg-elevated)] flex items-center justify-between gap-2.5 flex-wrap"
+                        aria-label="登录验证凭据速取"
+                    >
+                        {hasSecret ? (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    if (twoFAInfo?.code) {
+                                        handleQuickCopy('totp', twoFAInfo.code, '2FA 验证码');
+                                        return;
+                                    }
+                                    const fresh = computeLocalTotp(account.secret);
+                                    if (fresh) setLocalTotp(fresh);
+                                    const latestCode = fresh?.code || activeTwoFA?.code;
+                                    if (latestCode) handleQuickCopy('totp', latestCode, '2FA 验证码');
+                                }}
+                                disabled={!activeTwoFA?.code}
+                                className="px-2.5 py-1.5 rounded-lg border border-[color:var(--primary)]/35 bg-[var(--bg-surface)] hover:border-[color:var(--primary)] transition-colors flex flex-col gap-1 min-w-[148px] text-left cursor-pointer disabled:opacity-60"
+                                title={activeTwoFA?.code ? '点击复制 6 位 2FA 验证码' : '2FA 密钥格式无效或生成中'}
+                            >
+                                <span className="flex items-center justify-between gap-2 w-full">
+                                    <span className="text-[10.5px] gm-text-3 font-medium">2FA 验证码</span>
+                                    <span className="text-[10.5px] font-mono tabular-nums gm-text-3">
+                                        {copiedKey === 'totp'
+                                            ? <span className="text-emerald-400">已复制</span>
+                                            : activeTwoFA ? `${activeTwoFA.expiry}s` : '无效'}
+                                    </span>
+                                </span>
+                                <span className="flex items-center justify-between gap-2 w-full">
+                                    <span className="font-mono text-sm font-bold tracking-wider tabular-nums" style={{ color: 'var(--primary)' }}>
+                                        {activeTwoFA?.code
+                                            ? `${activeTwoFA.code.slice(0, 3)} ${activeTwoFA.code.slice(3)}`
+                                            : '------'}
+                                    </span>
+                                    {copiedKey === 'totp'
+                                        ? <Check size={13} className="text-emerald-400 shrink-0" />
+                                        : <Copy size={12} className="gm-text-3 shrink-0" />}
+                                </span>
+                                {activeTwoFA && <CountdownBar remaining={activeTwoFA.expiry} period={30} />}
+                            </button>
+                        ) : (
+                            <span className="text-[11px] gm-text-3 px-1">未配置 2FA 密钥</span>
+                        )}
+
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end flex-1">
+                            {hasPassword && (
+                                <button
+                                    type="button"
+                                    onClick={() => handleQuickCopy('password', account.password, '密码', { preserveWhitespace: true })}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                    title="点击复制账号密码"
+                                >
+                                    {copiedKey === 'password' ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                    <span>{copiedKey === 'password' ? '已复制密码' : '复制密码'}</span>
+                                </button>
+                            )}
+                            {hasRecovery && (
+                                <button
+                                    type="button"
+                                    onClick={() => handleQuickCopy('recovery', recoveryPrimary, '辅助邮箱')}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                    title={`点击复制辅助邮箱：${recoveryPrimary}`}
+                                >
+                                    {copiedKey === 'recovery' ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                    <span>{copiedKey === 'recovery' ? '已复制辅助邮箱' : '辅助邮箱'}</span>
+                                </button>
+                            )}
+                            {hasSmsUrl ? (
+                                <div className="inline-flex items-center gap-1">
+                                    <button
+                                        type="button"
+                                        disabled={!smsCode}
+                                        onClick={() => smsCode && handleQuickCopy('sms', smsCode, isSmsStale ? '手机验证码（上次获取）' : '手机验证码')}
+                                        className="gm-btn gm-btn-secondary text-xs py-1 px-2 font-mono"
+                                        title={smsButtonTitle}
+                                    >
+                                        <MessageSquare size={12} />
+                                        <span>{smsButtonText}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={isSmsLoading}
+                                        onClick={handleSmsRefreshClick}
+                                        className="gm-btn gm-btn-secondary text-xs py-1 px-1.5"
+                                        title={isSmsLoading ? '正在获取手机短信验证码' : '立即刷新手机短信验证码'}
+                                        aria-label="刷新短信验证码"
+                                    >
+                                        <RefreshCw size={12} className={isSmsLoading ? 'animate-spin' : ''} />
+                                    </button>
+                                </div>
+                            ) : hasPhone ? (
+                                <button
+                                    type="button"
+                                    onClick={() => handleQuickCopy('phone', phoneText, '手机号')}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2 font-mono"
+                                    title={`点击复制手机号：${phoneText}`}
+                                >
+                                    {copiedKey === 'phone' ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                    <span>{copiedKey === 'phone' ? '已复制手机号' : '复制手机号'}</span>
+                                </button>
+                            ) : null}
+                        </div>
+                    </div>
+                )}
+
+                <div ref={modalBodyRef} className="gm-modal-body space-y-3.5 overflow-y-auto">
                     {inlineError && (
                         <div className="p-2.5 rounded-lg text-xs flex items-start gap-2 border border-red-500/30 bg-red-500/10 text-red-400">
                             <AlertTriangle size={14} className="shrink-0 mt-0.5" />
@@ -336,7 +903,7 @@ const AccountProbeDialog = ({
                                 {inlineError.includes('OAuth') && onOpenSettings && (
                                     <button
                                         type="button"
-                                        onClick={() => onOpenSettings()}
+                                        onClick={handleRequestOpenSettings}
                                         className="ml-2 underline font-medium hover:opacity-80"
                                     >
                                         打开检测设置
@@ -358,6 +925,7 @@ const AccountProbeDialog = ({
                                 </div>
                                 <button
                                     type="button"
+                                    disabled={completingManual}
                                     onClick={handleCancelOauth}
                                     className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                 >
@@ -414,7 +982,7 @@ const AccountProbeDialog = ({
                                 <div className="flex items-center gap-1.5">
                                     <button
                                         type="button"
-                                        disabled={Boolean(busyAction) || probing}
+                                        disabled={Boolean(busyAction) || probing || isOauthBusy}
                                         onClick={() => handleStartOauth('gemini')}
                                         className="gm-btn gm-btn-primary text-xs py-1 px-2.5 flex-1 justify-center"
                                     >
@@ -423,7 +991,7 @@ const AccountProbeDialog = ({
                                     {probe?.hasGeminiOauth && !probe.geminiOauthInherited && (
                                         <button
                                             type="button"
-                                            disabled={Boolean(busyAction)}
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy}
                                             onClick={() => handleDisconnectOauth('gemini')}
                                             className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                             title="断开该账号的 Google/反重力 OAuth"
@@ -450,7 +1018,7 @@ const AccountProbeDialog = ({
                                 <div className="flex items-center gap-1.5">
                                     <button
                                         type="button"
-                                        disabled={Boolean(busyAction) || probing}
+                                        disabled={Boolean(busyAction) || probing || isOauthBusy}
                                         onClick={() => handleStartOauth('colab')}
                                         className="gm-btn gm-btn-secondary text-xs py-1 px-2.5 flex-1 justify-center"
                                     >
@@ -459,7 +1027,7 @@ const AccountProbeDialog = ({
                                     {probe?.hasColabOauth && (
                                         <button
                                             type="button"
-                                            disabled={Boolean(busyAction)}
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy}
                                             onClick={() => handleDisconnectOauth('colab')}
                                             className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                             title="断开该账号的 Colab OAuth"
@@ -485,7 +1053,7 @@ const AccountProbeDialog = ({
                             </span>
                             <button
                                 type="button"
-                                disabled={probing}
+                                disabled={probing || isOauthBusy}
                                 onClick={() => onProbeAccount?.(account.id, { scope: 'antigravity', allowBrowserFallback: false })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                             >
@@ -586,7 +1154,7 @@ const AccountProbeDialog = ({
                             </span>
                             <button
                                 type="button"
-                                disabled={probing}
+                                disabled={probing || isOauthBusy}
                                 onClick={() => onProbeAccount?.(account.id, { scope: 'colab', allowBrowserFallback: true })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                 title="优先使用 Colab OAuth；未授权时自动使用该账号已登录的独立浏览器轻量无头探测"
@@ -627,7 +1195,7 @@ const AccountProbeDialog = ({
                 <div className="gm-modal-footer justify-between">
                     <button
                         type="button"
-                        onClick={() => onOpenSettings?.()}
+                        onClick={handleRequestOpenSettings}
                         className="gm-btn gm-btn-secondary text-xs"
                     >
                         <Settings size={13} />
@@ -636,14 +1204,14 @@ const AccountProbeDialog = ({
                     <div className="flex items-center gap-2">
                         <button
                             type="button"
-                            onClick={onClose}
+                            onClick={handleRequestClose}
                             className="gm-btn gm-btn-secondary text-xs"
                         >
                             关闭
                         </button>
                         <button
                             type="button"
-                            disabled={probing}
+                            disabled={probing || isOauthBusy}
                             onClick={() => onProbeAccount?.(account.id, { scope: 'all', allowBrowserFallback: true })}
                             className="gm-btn gm-btn-primary text-xs"
                         >

@@ -391,19 +391,36 @@ const AppShell = () => {
     }, [accounts, knownCategoryNames]);
 
     const copyToClipboard = useCallback(async (text, label) => {
+        let copied = false;
         try {
-            await navigator.clipboard.writeText(text);
+            if (navigator?.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                copied = true;
+            }
         } catch {
+            copied = false;
+        }
+        if (!copied) {
             const el = document.createElement('textarea');
             el.value = text;
             el.style.position = 'fixed';
             el.style.opacity = '0';
             document.body.appendChild(el);
-            el.select();
-            document.execCommand('copy');
-            document.body.removeChild(el);
+            try {
+                el.select();
+                copied = Boolean(document.execCommand?.('copy'));
+            } catch {
+                copied = false;
+            } finally {
+                document.body.removeChild(el);
+            }
+        }
+        if (!copied) {
+            showNotification(`复制 ${label} 失败`, 'error');
+            return false;
         }
         showNotification(`已复制 ${label} 到剪切板`);
+        return true;
     }, [showNotification]);
 
     // 跨视图动作分发：写入一次性动作并在 AccountListView 消费后清除，避免重新挂载时重放旧动作
@@ -503,6 +520,7 @@ const AppShell = () => {
     // 全局快捷键：Ctrl/Cmd+K 搜索、Alt+N 导入、Alt+E 导出
     useEffect(() => {
         const handleGlobalKeyDown = (event) => {
+            if (typeof document !== 'undefined' && document.querySelector('.gm-overlay')) return;
             const key = String(event.key || '').toLowerCase();
             if ((event.ctrlKey || event.metaKey) && key === 'k') {
                 event.preventDefault();
@@ -1056,11 +1074,21 @@ const AppShell = () => {
             {notification && (
                 <div
                     key={notification.id}
-                    className={`gm-toast toast glass ${notification.type === 'success' ? 'gm-toast-success' : 'gm-toast-error is-error'}`}
+                    className={`gm-toast toast glass ${
+                        notification.type === 'error'
+                            ? 'gm-toast-error is-error'
+                            : notification.type === 'info'
+                                ? 'gm-toast-info'
+                                : 'gm-toast-success'
+                    }`}
                     data-lens="cap"
                     role="status"
                 >
-                    <FluentIcon name={notification.type === 'success' ? 'checkCircle' : 'warning'} filled />
+                    <FluentIcon
+                        name={notification.type === 'error' ? 'warning' : notification.type === 'info' ? 'alert' : 'checkCircle'}
+                        filled
+                        style={notification.type === 'info' ? { color: 'var(--accent)' } : undefined}
+                    />
                     <span className="text-[13px] font-medium">{notification.msg}</span>
                     {notification.allowUndo && deletedAccounts.length > 0 && notification.type === 'success' && (
                         <button type="button" onClick={undoDelete} className="gm-toast-action">

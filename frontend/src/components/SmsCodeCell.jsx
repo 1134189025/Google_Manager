@@ -60,27 +60,30 @@ const SmsCodeCell = ({
     titleParts.push('双击配置接码地址');
 
     return (
-        <div className="flex flex-col gap-0.5">
+        <div className="flex flex-col gap-0.5 min-w-0">
             <button
                 type="button"
-                onClick={() => onCopy?.(code, '手机验证码', { stale: isStale })}
+                onClick={() => {
+                    if (!code) return;
+                    onCopy?.(code, '手机验证码', { stale: isStale });
+                }}
                 onDoubleClick={(e) => onEdit?.(e, account)}
                 onMouseDown={(e) => e.stopPropagation()}
-                disabled={!code}
-                className={`gm-cell h-7 select-none flex items-center gap-1.5 ${code ? 'gm-code-text' : 'gm-text-3 text-xs'}`}
+                aria-disabled={!code}
+                className={`gm-cell h-7 min-w-0 max-w-full overflow-hidden select-none flex items-center gap-1 ${code ? 'gm-code-text' : 'gm-text-3 text-xs cursor-default'}`}
                 title={titleParts.join('\n')}
             >
                 {code ? (
                     <>
-                        <span>{code}</span>
-                        {isStale && <span className="text-[10px] font-normal opacity-75">上次</span>}
+                        <span className="truncate">{code}</span>
+                        {isStale && <span className="text-[9.5px] font-normal opacity-75 shrink-0">上次</span>}
                     </>
                 ) : (
                     <span className="text-xs font-normal truncate">{isLoading ? '获取中…' : statusText}</span>
                 )}
             </button>
 
-            <div className="flex items-center gap-1 min-h-[18px]">
+            <div className="flex items-center gap-1 min-h-[18px] min-w-0">
                 <button
                     type="button"
                     onClick={() => onRefresh?.(account?.id)}

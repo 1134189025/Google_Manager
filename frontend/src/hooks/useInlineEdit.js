@@ -205,8 +205,17 @@ const useInlineEdit = ({
                 });
         }
         if (error) {
-            messageDialog(error, { kind: 'warning' });
-            return undefined;
+            confirmingRef.current = true;
+            return (async () => {
+                try {
+                    await messageDialog(error, { title: '格式有误', kind: 'warning' });
+                } finally {
+                    confirmingRef.current = false;
+                    queueMicrotask(() => {
+                        inputRef.current?.focus();
+                    });
+                }
+            })();
         }
         if (!patch || Object.keys(patch).length === 0) {
             cancelEdit();

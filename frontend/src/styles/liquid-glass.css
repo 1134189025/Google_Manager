@@ -540,7 +540,7 @@
   height: 40px;
   padding: 0 14px;
   border-radius: var(--r-pill);
-  width: 280px;
+  width: clamp(180px, 20vw, 280px);
   max-width: 100%;
 }
 
@@ -1269,11 +1269,11 @@ button.row {
 .floatbar {
   position: fixed;
   z-index: 35;
-  left: calc(50% + var(--sidebar-w) / 2);
+  left: calc(50% + var(--sidebar-w) / 2 + var(--inset));
   bottom: 18px;
   transform: translateX(-50%);
   width: max-content;
-  max-width: calc(100vw - var(--sidebar-w) - 40px);
+  max-width: calc(100vw - var(--sidebar-w) - var(--inset) * 2 - 36px);
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -1358,7 +1358,7 @@ button.row {
 .floatbar .gbtn.danger:hover:not(:disabled) { background: var(--danger-soft); }
 
 .list-wrap.has-floatbar {
-  padding-bottom: 132px;
+  padding-bottom: 164px;
 }
 
 /* ================= Inspector (floating glass panel) ================= */
@@ -1618,8 +1618,13 @@ button.row {
 }
 
 /* ================= Responsive ================= */
+@media (max-width: 1360px) {
+  .list-wrap { padding: 0 var(--s4) 120px var(--s4); }
+  .toolbar { padding: var(--s3) var(--s5) var(--s4) var(--s5); }
+}
+
 @media (max-width: 1240px) {
-  :root { --sidebar-w: 220px; }
+  :root { --sidebar-w: 192px; }
   .srow { grid-template-columns: 36px minmax(0, 1.4fr) minmax(0, 1fr) 68px auto; }
   .srow .meters { display: none; }
 }

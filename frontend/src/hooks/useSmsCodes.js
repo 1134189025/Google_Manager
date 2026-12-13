@@ -389,19 +389,22 @@ const useSmsCodes = ({
     }, []);
 
     /** 手动刷新单个账号：解除暂停并立即取码 */
-    const refresh = useCallback((accountId) => {
+    const refresh = useCallback(async (accountId) => {
         const account = (accountsRef.current || []).find(item => Number(item.id) === Number(accountId));
-        if (!account || !getSmsUrl(account)) return Promise.resolve(null);
+        if (!account || !getSmsUrl(account) || typeof fetcherRef.current !== 'function') return null;
 
-        scheduleRef.current.set(accountId, {
-            configKey: buildConfigKey(account),
-            failureStreak: 0,
-            loading: false,
-            autoPaused: false,
-            nextRefreshAt: 0,
-        });
+        if (!inFlightRef.current.has(account.id)) {
+            scheduleRef.current.set(account.id, {
+                configKey: buildConfigKey(account),
+                failureStreak: 0,
+                loading: false,
+                autoPaused: false,
+                nextRefreshAt: 0,
+            });
+        }
 
-        return requestFetch(account);
+        const result = await requestFetch(account);
+        return result || { handled: true };
     }, [requestFetch]);
 
     /** 清空某个账号的运行时状态 */

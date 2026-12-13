@@ -38,7 +38,7 @@
   --r-ctl: 8px;
   --r-pill: 999px;
   --inset: 10px;
-  --sidebar-w: 248px;
+  --sidebar-w: clamp(192px, 15.5vw, 228px);
 
   --spring: cubic-bezier(.32, 1.4, .46, 1);
   --ease-out: cubic-bezier(.2, .8, .2, 1);

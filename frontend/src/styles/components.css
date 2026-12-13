@@ -583,39 +583,48 @@
 }
 
 .gm-table {
+  --col-check: 32px;
+  --col-id: 42px;
+  --col-account: 180px;
+  --col-recovery: 112px;
+  --col-2fa: 108px;
+  --col-phone: 94px;
+  --col-sms: 104px;
+  --col-tags: 92px;
+  --col-status: 82px;
+  --col-probe: 112px;
+  --col-year: 50px;
+  --col-country: 62px;
+  --col-actions: 194px;
+  --col-created: 90px;
+  --action-btn-size: 24px;
+  --action-gap: 2px;
   width: 100%;
+  min-width: 740px;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--fs-s);
 }
 
-@container gm-table (max-width: 1260px) {
-  .gm-col-created { display: none; }
-}
+.gm-table thead th.gm-col-check { width: var(--col-check); }
+.gm-table thead th.gm-col-id { width: var(--col-id); }
+.gm-table thead th.gm-col-account { width: var(--col-account); }
+.gm-table thead th.gm-col-recovery { width: var(--col-recovery); }
+.gm-table thead th.gm-col-2fa { width: var(--col-2fa); }
+.gm-table thead th.gm-col-phone { width: var(--col-phone); }
+.gm-table thead th.gm-col-sms { width: var(--col-sms); }
+.gm-table thead th.gm-col-tags { width: var(--col-tags); }
+.gm-table thead th.gm-col-status { width: var(--col-status); }
+.gm-table thead th.gm-col-probe { width: var(--col-probe); }
+.gm-table thead th.gm-col-year { width: var(--col-year); }
+.gm-table thead th.gm-col-country { width: var(--col-country); }
+.gm-table thead th.gm-col-actions { width: var(--col-actions); }
+.gm-table thead th.gm-col-created { width: var(--col-created); }
 
-@container gm-table (max-width: 1150px) {
-  .gm-col-year,
-  .gm-col-country { display: none; }
-}
-
-@container gm-table (max-width: 1030px) {
-  .gm-col-recovery { display: none; }
-}
-
-@container gm-table (max-width: 920px) {
-  .gm-col-id { display: none; }
-}
-
-@container gm-table (max-width: 870px) {
-  .gm-col-tags { display: none; }
-}
-
-.gm-table th.gm-col-year,
-.gm-table td.gm-col-year,
-.gm-table th.gm-col-country,
-.gm-table td.gm-col-country,
-.gm-table td.gm-col-actions {
-  padding-inline: 5px;
+.gm-table .gm-col-actions .gm-row-action-btn {
+  width: var(--action-btn-size);
+  height: var(--action-btn-size);
+  flex-shrink: 0;
 }
 
 .gm-table thead th {
@@ -627,15 +636,19 @@
   text-align: left;
   border-bottom: 1px solid var(--sep);
   white-space: nowrap;
+  overflow: hidden;
 }
 
 .gm-sort-icon-idle {
+  width: 0;
   opacity: 0;
-  transition: opacity var(--t-fast);
+  overflow: hidden;
+  transition: width var(--t-fast), opacity var(--t-fast);
 }
 
 .gm-table thead th button:hover .gm-sort-icon-idle,
 .gm-table thead th button:focus-visible .gm-sort-icon-idle {
+  width: 12px;
   opacity: .85;
 }
 
@@ -659,6 +672,58 @@
   color: var(--text);
   vertical-align: top;
   transition: background var(--t-fast);
+}
+
+/* 默认各列水平内边距（置于基础 th/td 规则之后、@container 断点规则之前） */
+.gm-table thead th.gm-col-check,
+.gm-table tbody tr td.gm-col-check {
+  padding-inline: 4px;
+}
+
+.gm-table thead th.gm-col-id,
+.gm-table tbody tr td.gm-col-id {
+  padding-inline: 2px;
+}
+
+.gm-table thead th.gm-col-year,
+.gm-table tbody tr td.gm-col-year {
+  padding-inline: 3px;
+}
+
+.gm-table thead th.gm-col-country,
+.gm-table tbody tr td.gm-col-country {
+  padding-inline: 4px;
+}
+
+.gm-table thead th.gm-col-2fa,
+.gm-table tbody tr td.gm-col-2fa,
+.gm-table thead th.gm-col-sms,
+.gm-table tbody tr td.gm-col-sms,
+.gm-table thead th.gm-col-tags,
+.gm-table tbody tr td.gm-col-tags,
+.gm-table thead th.gm-col-status,
+.gm-table tbody tr td.gm-col-status,
+.gm-table thead th.gm-col-probe,
+.gm-table tbody tr td.gm-col-probe,
+.gm-table thead th.gm-col-actions,
+.gm-table tbody tr td.gm-col-actions {
+  padding-inline: 5px;
+}
+
+.gm-table thead th.gm-col-recovery,
+.gm-table tbody tr td.gm-col-recovery,
+.gm-table thead th.gm-col-phone,
+.gm-table tbody tr td.gm-col-phone,
+.gm-table thead th.gm-col-created,
+.gm-table tbody tr td.gm-col-created {
+  padding-inline: 6px;
+}
+
+.gm-table thead th.gm-col-account,
+.gm-table tbody tr td.gm-col-account,
+.gm-table thead th.gm-col-remark,
+.gm-table tbody tr td.gm-col-remark {
+  padding-inline: 8px;
 }
 
 .gm-table tbody tr td:first-child {
@@ -733,12 +798,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px;
+  gap: var(--action-gap, 2px);
   padding: 2px;
   border-radius: var(--r-pill);
+  max-width: 100%;
 }
 
-.gm-code-pill { padding: 3px 6px; }
 .gm-pagination-bar { padding: 14px 4px 4px; }
 
 .gm-cell {
@@ -755,6 +820,11 @@
 
 @media (hover: hover) {
   .gm-cell:hover { background: var(--fill-2); }
+}
+
+.gm-cell.gm-code-pill {
+  padding: 3px 5px;
+  overflow: hidden;
 }
 
 .gm-code-text {
@@ -789,6 +859,12 @@
 .gm-badge-ultra { background: rgba(245, 158, 11, .16); color: #b45309; }
 .gm-badge-off { background: var(--fill-2); color: var(--text-2); }
 .gm-badge:hover { box-shadow: inset 0 0 0 1px currentColor; }
+
+.gm-table .gm-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 :root[data-scheme="dark"] .gm-badge-ultra-lite,
 :root[data-theme="dark"] .gm-badge-ultra-lite {
@@ -887,6 +963,9 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 10.5px;
   line-height: 1.2;
   color: var(--text-2);
@@ -895,6 +974,11 @@
   padding: 0;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.gm-probe-cu > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .gm-probe-cu.is-empty {
@@ -916,6 +1000,122 @@
   border-radius: 999px;
   background: #f59e0b;
   flex-shrink: 0;
+}
+
+/* 响应式比例自适应与分级列收敛：覆盖 1024px 最小窗口（含 17px 滚动条）至 2560px 宽屏，
+   严格置于全部基础表格、列内边距、.gm-cell / .gm-code-pill / .gm-badge / .gm-probe 规则之后 */
+@container gm-table (max-width: 1460px) {
+  .gm-col-created { display: none; }
+  .gm-table tbody tr td.gm-col-actions {
+    border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+  }
+}
+
+@container gm-table (max-width: 1360px) {
+  .gm-col-year,
+  .gm-col-country { display: none; }
+  .gm-table {
+    --col-id: 40px;
+    --col-account: 158px;
+    --col-recovery: 98px;
+    --col-2fa: 98px;
+    --col-phone: 84px;
+    --col-sms: 94px;
+    --col-tags: 82px;
+    --col-status: 78px;
+    --col-probe: 106px;
+    --col-actions: 188px;
+    --action-btn-size: 23px;
+  }
+  .gm-table .gm-code-text {
+    font-size: 12.5px;
+    letter-spacing: .02em;
+  }
+  .gm-table .gm-badge {
+    padding-inline: 7px;
+    font-size: 11.5px;
+  }
+}
+
+@container gm-table (max-width: 1138px) {
+  .gm-col-recovery { display: none; }
+}
+
+@container gm-table (max-width: 1048px) {
+  .gm-col-id { display: none; }
+  .gm-table {
+    --col-check: 28px;
+    --col-account: 148px;
+    --col-2fa: 92px;
+    --col-phone: 78px;
+    --col-sms: 88px;
+    --col-tags: 76px;
+    --col-status: 76px;
+    --col-probe: 100px;
+    --col-actions: 174px;
+    --action-btn-size: 22px;
+    --action-gap: 1px;
+  }
+  .gm-table .gm-code-text {
+    font-size: 11.5px;
+    letter-spacing: 0;
+  }
+  .gm-table .gm-probe-cu {
+    font-size: 9.5px;
+  }
+}
+
+@container gm-table (max-width: 946px) {
+  .gm-col-tags { display: none; }
+}
+
+@container gm-table (max-width: 866px) {
+  .gm-col-phone { display: none; }
+  .gm-table {
+    --col-check: 26px;
+    --col-account: 146px;
+    --col-2fa: 88px;
+    --col-sms: 86px;
+    --col-status: 74px;
+    --col-probe: 98px;
+    --col-actions: 162px;
+    --action-btn-size: 21px;
+    --action-gap: 1px;
+    font-size: 12px;
+  }
+  .gm-table thead th.gm-col-actions,
+  .gm-table tbody tr td.gm-col-actions {
+    padding-inline: 2px;
+  }
+  .gm-table thead th.gm-col-2fa,
+  .gm-table tbody tr td.gm-col-2fa,
+  .gm-table thead th.gm-col-sms,
+  .gm-table tbody tr td.gm-col-sms,
+  .gm-table thead th.gm-col-status,
+  .gm-table tbody tr td.gm-col-status,
+  .gm-table thead th.gm-col-probe,
+  .gm-table tbody tr td.gm-col-probe {
+    padding-inline: 4px;
+  }
+  .gm-table thead th.gm-col-account,
+  .gm-table tbody tr td.gm-col-account {
+    padding-inline: 6px;
+  }
+  .gm-table .gm-code-text {
+    font-size: 11px;
+    letter-spacing: 0;
+  }
+  .gm-table .gm-probe-pill {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .gm-table .gm-probe-cu {
+    font-size: 9.5px;
+  }
+  .gm-table .gm-badge {
+    padding-inline: 5px;
+    font-size: 11px;
+  }
 }
 
 .gm-chip {

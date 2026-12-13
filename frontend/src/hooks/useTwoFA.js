@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { generateSync } from 'otplib';
+import { generateSync, createGuardrails } from 'otplib';
+
+const TOTP_GUARDRAILS = createGuardrails({ MIN_SECRET_BYTES: 8 });
+const normalizeTotpSecret = (secret) => String(secret || '').replace(/[\s-]+/g, '').replace(/=+$/, '').toUpperCase();
 
 /**
  * 2FA 验证码管理 Hook
@@ -28,16 +31,16 @@ const useTwoFA = (accounts, visibleAccountIds = null) => {
         const newCodes = {};
         accountsList.forEach(acc => {
             if (!acc.secret) return;
-            const cleanSecret = acc.secret.replace(/\s/g, '').toUpperCase();
-            // 过滤明显无效的 secret，避免重复报错阻塞
-            if (cleanSecret.length < 16 || !/^[A-Z2-7]+$/.test(cleanSecret)) return;
+            const cleanSecret = normalizeTotpSecret(acc.secret);
+            // 过滤明显无效的 secret，避免重复报错阻塞（8 字节 = 至少 13 个 Base32 字符，与后端 totp.rs 对齐）
+            if (cleanSecret.length < 13 || !/^[A-Z2-7]+$/.test(cleanSecret)) return;
 
             const cacheKey = `${acc.id}_${cleanSecret}_${period}`; // 30 秒一个缓存周期
 
             let code = codeCache.current.get(cacheKey);
             if (code === undefined) {
                 try {
-                    code = generateSync({ secret: cleanSecret });
+                    code = generateSync({ secret: cleanSecret, epoch: now, guardrails: TOTP_GUARDRAILS });
                 } catch {
                     // secret 解析失败时静默跳过，避免每次循环打印错误日志
                     return;
@@ -108,16 +111,18 @@ const useTwoFA = (accounts, visibleAccountIds = null) => {
             });
         }, 1000);
 
-        // 窗口恢复可见时立即重算，不等下一次定时器
+        // 窗口恢复可见或重新获得焦点时立即重算，不等下一次定时器
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') return;
             generateAll2FACodes(getAccountsToProcess(accounts).filter(acc => Boolean(acc.secret)));
         };
         document.addEventListener('visibilitychange', handleVisibilityChange);
+        window.addEventListener('focus', handleVisibilityChange);
 
         return () => {
             clearInterval(timer);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
+            window.removeEventListener('focus', handleVisibilityChange);
         };
     }, [accounts, generateAll2FACodes, generate2FACodes, getAccountsToProcess]);
 

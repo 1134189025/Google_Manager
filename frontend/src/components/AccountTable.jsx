@@ -6,7 +6,7 @@ import {
     RotateCcw,
     ShieldCheck,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { splitPhoneParts, formatCountryDisplay } from '../utils/phoneUtils';
 import { isMultilineField, splitMultiValueLines, getCategoryColorMeta } from '../utils/multiValueField';
 import { describeSmsUrl } from '../utils/smsUtils';
@@ -18,6 +18,7 @@ import {
     getAntigravityStatusMeta,
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
+import { renderInBody } from '../utils/portal';
 import SmsCodeCell from './SmsCodeCell';
 import { CountdownBar, EmptyState, FluentIcon } from './glass';
 
@@ -51,7 +52,6 @@ const BrowserButton = ({ account, status, opening, resetting, disabled = false, 
             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="gm-icon-btn gm-row-action-btn gm-browser-btn"
             data-status={browserStatus}
-            style={{ width: 25, height: 25 }}
             title={title}
             aria-label={`打开浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
             disabled={busy}
@@ -82,7 +82,6 @@ const ResetBrowserButton = ({ account, status, resetting, busy, onReset }) => {
             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="gm-icon-btn gm-row-action-btn gm-browser-reset-btn"
             data-status={browserStatus}
-            style={{ width: 25, height: 25 }}
             title={title}
             aria-label={`重置浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
             disabled={disabled}
@@ -112,6 +111,341 @@ const splitDateTime = (value) => {
         date: date.toISOString().slice(0, 10),
         time: date.toTimeString().slice(0, 8),
     };
+};
+
+const SINGLE_LINE_EDITOR_CONFIG = {
+    default: { minWidth: 220, maxWidth: 520, minChars: 18, align: 'left' },
+    email: { minWidth: 280, maxWidth: 680, minChars: 28, align: 'left' },
+    password: { minWidth: 240, maxWidth: 560, minChars: 22, align: 'left' },
+    recovery: { minWidth: 280, maxWidth: 680, minChars: 28, align: 'left' },
+    secret: { minWidth: 260, maxWidth: 620, minChars: 24, align: 'right' },
+    phone: { minWidth: 280, maxWidth: 620, minChars: 24, align: 'right' },
+    smsUrl: { minWidth: 280, maxWidth: 560, minChars: 24, align: 'right' },
+    regYear: { minWidth: 120, maxWidth: 180, minChars: 10, align: 'right' },
+    country: { minWidth: 160, maxWidth: 320, minChars: 12, align: 'right' },
+};
+
+const getSingleLineEditorWidth = (field, currentValue, placeholder = '') => {
+    const config = SINGLE_LINE_EDITOR_CONFIG[field] || SINGLE_LINE_EDITOR_CONFIG.default;
+    const placeholderLength = Math.min(String(placeholder || '').trim().length, 24);
+    const contentLength = Math.max(
+        String(currentValue || '').trim().length,
+        placeholderLength,
+        config.minChars,
+    );
+    return Math.min(Math.max(contentLength * 9 + 44, config.minWidth), config.maxWidth);
+};
+
+/** 行内编辑浮层（Portal 挂载到 document.body，按真实面板高度与主工作区安全边界智能定位） */
+const InlineCellEditorPortal = ({
+    field,
+    multiline,
+    placeholder,
+    editValue,
+    setEditValue,
+    inputRef,
+    onKeyDown,
+    onBlur,
+    onAppendLine,
+    showSuggestions,
+    filteredSuggestions,
+    onSelectSuggestion,
+}) => {
+    const anchorRef = useRef(null);
+    const panelRef = useRef(null);
+    const lockedWidthRef = useRef(null);
+    const lockedSessionKeyRef = useRef('');
+
+    const sessionKey = `${field}:${multiline ? 'multiline' : 'single'}`;
+    if (lockedSessionKeyRef.current !== sessionKey) {
+        lockedSessionKeyRef.current = sessionKey;
+        lockedWidthRef.current = multiline
+            ? null
+            : getSingleLineEditorWidth(field, editValue, placeholder);
+    }
+
+    const computePosition = useCallback(() => {
+        const viewportWidth = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1024;
+        const viewportHeight = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 768;
+        const anchorEl = anchorRef.current;
+        const rect = anchorEl?.getBoundingClientRect?.() || {
+            top: 12,
+            left: 12,
+            right: 12,
+            bottom: 46,
+            width: 0,
+            height: 34,
+        };
+        const hasLayoutRect = Boolean(anchorEl && (rect.width > 0 || rect.height > 0));
+
+        const scrollerEl = anchorEl?.closest?.('.scroller') || null;
+        const mainEl = anchorEl?.closest?.('.main') || scrollerEl?.closest?.('.main') || null;
+        const scrollerRect = scrollerEl?.getBoundingClientRect?.() || null;
+        const mainRect = mainEl?.getBoundingClientRect?.() || scrollerRect || null;
+        const hasMainRect = Boolean(mainRect && mainRect.width > 0);
+        const hasScrollerRect = Boolean(scrollerRect && scrollerRect.height > 0);
+
+        const toolbarEl = mainEl?.querySelector?.('.toolbar') || null;
+        const toolbarRect = toolbarEl?.getBoundingClientRect?.() || null;
+        const hasToolbarRect = Boolean(toolbarRect && toolbarRect.height > 0);
+
+        const minLeft = Math.max(12, Math.round((hasMainRect ? mainRect.left : 4) + 8));
+        const maxRight = Math.min(viewportWidth - 12, Math.round((hasMainRect ? mainRect.right : viewportWidth) - 12));
+        const minTop = Math.max(
+            12,
+            Math.round(
+                hasToolbarRect
+                    ? Math.max(toolbarRect.bottom, hasScrollerRect ? scrollerRect.top : 0) + 4
+                    : (hasScrollerRect ? scrollerRect.top : 8) + 4,
+            ),
+        );
+
+        const baseMaxBottom = Math.min(
+            viewportHeight - 12,
+            Math.round((hasScrollerRect ? scrollerRect.bottom : viewportHeight) - 12),
+        );
+        const floatbarEl = typeof document !== 'undefined' ? document.querySelector('.floatbar') : null;
+        const floatbarRect = floatbarEl?.getBoundingClientRect?.() || null;
+        const hasFloatbar = Boolean(floatbarRect && floatbarRect.height > 0 && floatbarRect.top > minTop + 120);
+        const maxBottom = hasFloatbar
+            ? Math.min(baseMaxBottom, Math.round(floatbarRect.top - 8))
+            : baseMaxBottom;
+
+        const outOfView = hasLayoutRect && (
+            rect.bottom < minTop - 8
+            || rect.top > maxBottom + 8
+            || (hasMainRect && (rect.right < mainRect.left - 8 || rect.left > mainRect.right + 8))
+        );
+
+        const config = SINGLE_LINE_EDITOR_CONFIG[field] || SINGLE_LINE_EDITOR_CONFIG.default;
+        const availableWidth = Math.max(120, maxRight - minLeft);
+        const lockedWidth = multiline
+            ? Math.max(
+                Math.min(320, availableWidth),
+                Math.min(Math.round(viewportWidth * 0.42), 520),
+            )
+            : (lockedWidthRef.current ?? getSingleLineEditorWidth(field, '', placeholder));
+        const width = Math.min(lockedWidth, availableWidth);
+
+        const rawLeft = !multiline && config.align === 'right'
+            ? rect.right - width
+            : rect.left;
+        const maxLeft = Math.max(minLeft, maxRight - width);
+        const left = Math.max(minLeft, Math.min(Math.round(rawLeft), maxLeft));
+
+        const measuredHeight = panelRef.current?.offsetHeight || 0;
+        const actualEditorHeight = measuredHeight > 0 ? measuredHeight : (multiline ? 176 : 56);
+        const maxTop = Math.max(minTop, maxBottom - actualEditorHeight);
+        const top = Math.max(minTop, Math.min(Math.round(rect.top - 4), maxTop));
+
+        const spaceBelow = Math.max(0, maxBottom - (top + actualEditorHeight) - 4);
+        const spaceAbove = Math.max(0, top - minTop - 4);
+        const openUpward = spaceBelow < 130 && spaceAbove > spaceBelow;
+        const availableSuggestionSpace = openUpward ? spaceAbove : spaceBelow;
+        const suggestionsMaxHeight = Math.min(180, Math.max(0, Math.floor(availableSuggestionSpace)));
+
+        return {
+            top,
+            left,
+            width,
+            openUpward,
+            suggestionsMaxHeight,
+            outOfView,
+        };
+    }, [field, multiline, placeholder]);
+
+    const computePosRef = useRef(computePosition);
+    computePosRef.current = computePosition;
+
+    const [pos, setPos] = useState(() => computePosition());
+
+    const applyPosition = useCallback(() => {
+        const next = computePosRef.current();
+        setPos((prev) => (
+            prev.top === next.top
+            && prev.left === next.left
+            && prev.width === next.width
+            && prev.openUpward === next.openUpward
+            && prev.suggestionsMaxHeight === next.suggestionsMaxHeight
+            && prev.outOfView === next.outOfView
+                ? prev
+                : next
+        ));
+    }, []);
+
+    const revealFrameRef = useRef(null);
+
+    useEffect(() => () => {
+        if (
+            revealFrameRef.current !== null
+            && typeof window !== 'undefined'
+            && typeof window.cancelAnimationFrame === 'function'
+        ) {
+            window.cancelAnimationFrame(revealFrameRef.current);
+            revealFrameRef.current = null;
+        }
+    }, []);
+
+    const revealAnchorIntoView = useCallback(() => {
+        anchorRef.current?.scrollIntoView?.({ block: 'nearest' });
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            if (revealFrameRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
+                window.cancelAnimationFrame(revealFrameRef.current);
+            }
+            revealFrameRef.current = window.requestAnimationFrame(() => {
+                revealFrameRef.current = null;
+                applyPosition();
+            });
+            return;
+        }
+        applyPosition();
+    }, [applyPosition]);
+
+    const handleEditorKeyDown = (e) => {
+        if (pos.outOfView && e?.key !== 'Escape') {
+            revealAnchorIntoView();
+        }
+        onKeyDown?.(e);
+    };
+
+    const handleEditorFocus = () => {
+        if (pos.outOfView) {
+            revealAnchorIntoView();
+        }
+    };
+
+    useLayoutEffect(() => {
+        applyPosition();
+        if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+            return undefined;
+        }
+        const frameId = window.requestAnimationFrame(() => {
+            applyPosition();
+        });
+        return () => window.cancelAnimationFrame(frameId);
+    }, [applyPosition, editValue, showSuggestions, filteredSuggestions?.length, multiline]);
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return undefined;
+        const updatePos = () => applyPosition();
+        window.addEventListener('resize', updatePos);
+        window.addEventListener('scroll', updatePos, true);
+
+        let observer = null;
+        if (typeof ResizeObserver !== 'undefined' && panelRef.current) {
+            observer = new ResizeObserver(updatePos);
+            observer.observe(panelRef.current);
+        }
+
+        return () => {
+            window.removeEventListener('resize', updatePos);
+            window.removeEventListener('scroll', updatePos, true);
+            observer?.disconnect();
+        };
+    }, [applyPosition, multiline]);
+
+    const popover = (
+        <div
+            data-inline-editor-field={field}
+            onMouseDown={(e) => {
+                const tag = e.target?.tagName;
+                if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+                    e.preventDefault();
+                }
+                e.stopPropagation();
+            }}
+            style={{
+                position: 'fixed',
+                zIndex: 60,
+                top: `${pos.top}px`,
+                left: `${pos.left}px`,
+                width: `${pos.width}px`,
+                opacity: pos.outOfView ? 0 : 1,
+                pointerEvents: pos.outOfView ? 'none' : 'auto',
+            }}
+        >
+            <div className="relative w-full">
+                {multiline ? (
+                    <div ref={panelRef} className="gm-panel w-full px-2.5 py-2 shadow-xl">
+                        <textarea
+                            ref={inputRef}
+                            value={editValue}
+                            onChange={(e) => setEditValue(e.target.value)}
+                            onKeyDown={handleEditorKeyDown}
+                            onFocus={handleEditorFocus}
+                            onBlur={onBlur}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            rows={4}
+                            className="gm-input w-full min-h-[96px] resize-none overflow-y-auto text-sm leading-6"
+                            placeholder={placeholder}
+                        />
+                        <div className="mt-2 flex items-center justify-between gap-3">
+                            <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    onAppendLine();
+                                }}
+                                className="gm-btn gm-btn-ghost gm-btn-sm text-xs font-medium"
+                            >
+                                + 添加一行
+                            </button>
+                            <span className="text-[11px] gm-text-3">
+                                {field === 'groupName' ? '每行一个标签' : '每行一条备注'}，`Ctrl/Cmd + Enter` 保存
+                            </span>
+                        </div>
+                    </div>
+                ) : (
+                    <div ref={panelRef} className="gm-panel w-full px-2 py-2 shadow-xl">
+                        <input
+                            ref={inputRef}
+                            type="text"
+                            value={editValue}
+                            onChange={(e) => setEditValue(e.target.value)}
+                            onKeyDown={handleEditorKeyDown}
+                            onFocus={handleEditorFocus}
+                            onBlur={onBlur}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            className="gm-input block h-9 w-full text-sm leading-5"
+                            placeholder={placeholder}
+                        />
+                    </div>
+                )}
+                {showSuggestions && filteredSuggestions?.length > 0 && pos.suggestionsMaxHeight > 0 && (
+                    <div
+                        className="gm-panel absolute left-0 z-20 w-full overflow-y-auto p-1"
+                        style={pos.openUpward
+                            ? { bottom: '100%', marginBottom: '4px', maxHeight: `${pos.suggestionsMaxHeight}px` }
+                            : { top: '100%', marginTop: '4px', maxHeight: `${pos.suggestionsMaxHeight}px` }}
+                    >
+                        {filteredSuggestions.map((item) => (
+                            <button
+                                key={item}
+                                type="button"
+                                onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    onSelectSuggestion?.(item);
+                                }}
+                                className="gm-cell text-xs truncate"
+                                title={item}
+                            >
+                                {item}
+                            </button>
+                        ))}
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+
+    return (
+        <>
+            <div ref={anchorRef} className="min-h-[34px] w-full" />
+            {renderInBody(popover)}
+        </>
+    );
 };
 
 /**
@@ -210,12 +544,12 @@ const AccountTable = ({
 
     const renderSortIcon = (key) => {
         if (!sortConfig || sortConfig.key !== key) {
-            return <ArrowUpDown size={12} className="gm-text-3 gm-sort-icon-idle" />;
+            return <ArrowUpDown size={12} className="shrink-0 gm-text-3 gm-sort-icon-idle" />;
         }
         if (sortConfig.direction === 'asc') {
-            return <ArrowUp size={12} style={primaryColorStyle} />;
+            return <ArrowUp size={12} className="shrink-0" style={primaryColorStyle} />;
         }
-        return <ArrowDown size={12} style={primaryColorStyle} />;
+        return <ArrowDown size={12} className="shrink-0" style={primaryColorStyle} />;
     };
 
     const renderSortableHeader = (label, key, className, align = 'left') => (
@@ -223,36 +557,14 @@ const AccountTable = ({
             <button
                 type="button"
                 onClick={() => onSortChange?.(key)}
-                className={`w-full flex items-center gap-1 font-semibold transition-colors gm-text-2 hover:text-[color:var(--primary)] ${align === 'center' ? 'justify-center' : 'justify-start'}`}
+                className={`w-full min-w-0 flex items-center gap-0.5 font-semibold transition-colors gm-text-2 hover:text-[color:var(--primary)] ${align === 'center' ? 'justify-center' : 'justify-start'}`}
                 title={`按${label}排序`}
             >
-                <span>{label}</span>
+                <span className="truncate">{label}</span>
                 {renderSortIcon(key)}
             </button>
         </th>
     );
-
-    const renderSuggestionPanel = () => {
-        if (!showSuggestions || !filteredSuggestions?.length) return null;
-        return (
-            <div className="gm-panel absolute z-20 mt-1 w-full max-h-40 overflow-y-auto p-1">
-                {filteredSuggestions.map((item) => (
-                    <button
-                        key={item}
-                        type="button"
-                        onMouseDown={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onSelectSuggestion?.(item);
-                        }}
-                        className="gm-cell text-xs"
-                    >
-                        {item}
-                    </button>
-                ))}
-            </div>
-        );
-    };
 
     const wrappedPreviewStyle = {
         display: '-webkit-box',
@@ -281,102 +593,22 @@ const AccountTable = ({
         focusEditorToEnd();
     };
 
-    const singleLineEditorConfig = {
-        default: { minWidth: 220, maxWidth: 520, minChars: 18, align: 'left' },
-        email: { minWidth: 280, maxWidth: 680, minChars: 28, align: 'left' },
-        password: { minWidth: 240, maxWidth: 560, minChars: 22, align: 'left' },
-        recovery: { minWidth: 280, maxWidth: 680, minChars: 28, align: 'left' },
-        secret: { minWidth: 260, maxWidth: 620, minChars: 24, align: 'right' },
-        phone: { minWidth: 280, maxWidth: 620, minChars: 24, align: 'right' },
-        regYear: { minWidth: 120, maxWidth: 180, minChars: 10, align: 'right' },
-        country: { minWidth: 160, maxWidth: 320, minChars: 12, align: 'right' },
-    };
-
-    const getSingleLineEditorStyle = (field, currentValue, placeholder = '') => {
-        const config = singleLineEditorConfig[field] || singleLineEditorConfig.default;
-        const contentLength = Math.max(
-            String(currentValue || '').trim().length,
-            String(placeholder || '').trim().length,
-            config.minChars,
-        );
-        const widthPx = Math.min(Math.max(contentLength * 9 + 44, config.minWidth), config.maxWidth);
-
-        return {
-            top: '-4px',
-            ...(config.align === 'right' ? { right: 0 } : { left: 0 }),
-            width: `${widthPx}px`,
-            minWidth: `${config.minWidth}px`,
-            maxWidth: `min(calc(100vw - 32px), ${config.maxWidth}px)`,
-        };
-    };
-
-    const renderEditingInput = (field, placeholder = '') => {
-        const multiline = isMultilineField(field);
-
-        if (multiline) {
-            return (
-                <div className="relative z-20">
-                    <div className="gm-panel min-w-full w-[min(42vw,520px)] px-2.5 py-2 shadow-xl">
-                        <textarea
-                            ref={inputRef}
-                            value={editValue}
-                            onChange={(e) => setEditValue(e.target.value)}
-                            onKeyDown={onKeyDown}
-                            onBlur={onEditableInputBlur}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            rows={4}
-                            className="gm-input w-full min-h-[96px] resize-none overflow-hidden text-sm leading-6"
-                            placeholder={placeholder}
-                        />
-                        <div className="mt-2 flex items-center justify-between gap-3">
-                            <button
-                                type="button"
-                                onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    appendLineForEditing();
-                                }}
-                                className="gm-btn gm-btn-ghost gm-btn-sm text-xs font-medium"
-                            >
-                                + 添加一行
-                            </button>
-                            <span className="text-[11px] gm-text-3">
-                                {field === 'groupName' ? '每行一个标签' : '每行一条备注'}，`Ctrl/Cmd + Enter` 保存
-                            </span>
-                        </div>
-                    </div>
-                    {renderSuggestionPanel()}
-                </div>
-            );
-        }
-
-        const editorStyle = getSingleLineEditorStyle(field, editValue, placeholder);
-
-        return (
-            <div className="relative z-30 min-h-[52px] overflow-visible">
-                <div
-                    className="absolute"
-                    style={editorStyle}
-                    data-inline-editor-field={field}
-                >
-                    <div className="gm-panel px-2 py-2 shadow-xl">
-                        <input
-                            ref={inputRef}
-                            type="text"
-                            value={editValue}
-                            onChange={(e) => setEditValue(e.target.value)}
-                            onKeyDown={onKeyDown}
-                            onBlur={onEditableInputBlur}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            className="gm-input block h-9 w-full text-sm leading-5"
-                            placeholder={placeholder}
-                        />
-                    </div>
-                    {renderSuggestionPanel()}
-                </div>
-            </div>
-        );
-    };
+    const renderEditingInput = (field, placeholder = '') => (
+        <InlineCellEditorPortal
+            field={field}
+            multiline={isMultilineField(field)}
+            placeholder={placeholder}
+            editValue={editValue}
+            setEditValue={setEditValue}
+            inputRef={inputRef}
+            onKeyDown={onKeyDown}
+            onBlur={onEditableInputBlur}
+            onAppendLine={appendLineForEditing}
+            showSuggestions={showSuggestions}
+            filteredSuggestions={filteredSuggestions}
+            onSelectSuggestion={onSelectSuggestion}
+        />
+    );
 
     const renderEditableCell = (acc, field, value, label, maxWidth = '200px', placeholder = '') => {
         const isEditing = editingCell?.accountId === acc.id && editingCell?.field === field;
@@ -598,7 +830,7 @@ const AccountTable = ({
         const codeKey = `${acc.id}-totp`;
 
         return (
-            <div className="flex flex-col gap-0.5">
+            <div className="flex flex-col gap-0.5 min-w-0">
                 <button
                     type="button"
                     onClick={() => handleCopyCell(secretKey, acc.secret, '2FA密钥')}
@@ -619,9 +851,9 @@ const AccountTable = ({
                         className={`gm-cell gm-code-pill select-none flex flex-col items-stretch gap-1 ${flashedCellKey === codeKey ? 'gm-copy-flash' : ''}`}
                         title="单击复制2FA验证码，双击编辑密钥"
                     >
-                        <span className="flex items-baseline justify-between gap-1.5 w-full">
-                            <span className="gm-code-text otp">{codeInfo.code}</span>
-                            <span className="text-[10px] font-mono gm-text-3 tabular-nums">{codeInfo.expiry}s</span>
+                        <span className="flex items-baseline justify-between gap-1 w-full min-w-0">
+                            <span className="gm-code-text otp truncate min-w-0">{codeInfo.code}</span>
+                            <span className="text-[10px] font-mono gm-text-3 tabular-nums shrink-0">{codeInfo.expiry}s</span>
                         </span>
                         <CountdownBar remaining={codeInfo.expiry} period={30} />
                     </button>
@@ -698,7 +930,7 @@ const AccountTable = ({
                 <table className="gm-table w-full text-left table-fixed">
                     <thead>
                         <tr>
-                            <th className="px-2 py-2.5 !text-center w-[34px]">
+                            <th className="gm-col-check px-1 py-2.5 !text-center">
                                 <input
                                     ref={selectAllCheckboxRef}
                                     type="checkbox"
@@ -708,34 +940,25 @@ const AccountTable = ({
                                     className="gm-checkbox"
                                 />
                             </th>
-                            {renderSortableHeader('序号', 'id', 'gm-col-id px-2 py-2.5 !text-center w-[40px]', 'center')}
-                            {renderSortableHeader('账号', 'email', 'px-2.5 py-2.5 w-[184px]')}
-                            {renderSortableHeader('恢复', 'recovery', 'gm-col-recovery px-2 py-2.5 w-[114px]')}
-                            {renderSortableHeader('2FA', 'secret', 'px-2 py-2.5 w-[104px]')}
-                            {renderSortableHeader('手机', 'phone', 'px-2 py-2.5 w-[98px]')}
-                            <th className="px-2 py-2.5 w-[108px]" title="短信验证码：双击配置接码地址">手机验证码</th>
-                            {renderSortableHeader('标签', 'groupName', 'gm-col-tags px-2 py-2.5 w-[96px]')}
-                            {/* 备注不设宽度：占用其余全部空间 */}
-                            {renderSortableHeader('备注', 'remark', 'px-2.5 py-2.5')}
-                            {renderSortableHeader('状态', 'status', 'px-1.5 py-2.5 !text-center w-[82px]', 'center')}
-                            {renderSortableHeader('反重力 / Colab', 'probe', 'gm-col-probe px-1.5 py-2.5 !text-center w-[126px]', 'center')}
-                            {renderSortableHeader('年份', 'regYear', 'gm-col-year px-1.5 py-2.5 !text-center w-[50px]', 'center')}
-                            {renderSortableHeader('国家', 'country', 'gm-col-country px-1.5 py-2.5 !text-center w-[66px]', 'center')}
-                            <th className="px-1.5 py-2.5 !text-center w-[204px]">操作</th>
-                            {renderSortableHeader('导入', 'createdAt', 'gm-col-created px-2 py-2.5 w-[84px]')}
+                            {renderSortableHeader('序号', 'id', 'gm-col-id px-1 py-2.5 !text-center', 'center')}
+                            {renderSortableHeader('账号', 'email', 'gm-col-account px-2.5 py-2.5')}
+                            {renderSortableHeader('恢复', 'recovery', 'gm-col-recovery px-2 py-2.5')}
+                            {renderSortableHeader('2FA', 'secret', 'gm-col-2fa px-2 py-2.5')}
+                            {renderSortableHeader('手机', 'phone', 'gm-col-phone px-2 py-2.5')}
+                            <th className="gm-col-sms px-2 py-2.5" title="短信验证码：双击配置接码地址"><span className="block truncate">手机验证码</span></th>
+                            {renderSortableHeader('标签', 'groupName', 'gm-col-tags px-1.5 py-2.5')}
+                            {/* 备注不设宽度：占用其余全部空间（各比例档位与 min-width 保证始终充足，绝不压瘪重叠） */}
+                            {renderSortableHeader('备注', 'remark', 'gm-col-remark px-2 py-2.5')}
+                            {renderSortableHeader('状态', 'status', 'gm-col-status px-1.5 py-2.5 !text-center', 'center')}
+                            {renderSortableHeader('反重力 / Colab', 'probe', 'gm-col-probe px-1.5 py-2.5 !text-center', 'center')}
+                            {renderSortableHeader('年份', 'regYear', 'gm-col-year px-1 py-2.5 !text-center', 'center')}
+                            {renderSortableHeader('国家', 'country', 'gm-col-country px-1.5 py-2.5 !text-center', 'center')}
+                            <th className="gm-col-actions px-1.5 py-2.5 !text-center">操作</th>
+                            {renderSortableHeader('导入', 'createdAt', 'gm-col-created px-2 py-2.5')}
                         </tr>
                     </thead>
                     <tbody>
-                        {loading ? (
-                            <tr>
-                                <td colSpan="15">
-                                    <div className="gm-empty flex flex-col items-center gap-2">
-                                        <Loader2 size={20} className="animate-spin gm-text-3" />
-                                        <span className="text-xs gm-text-3">加载中...</span>
-                                    </div>
-                                </td>
-                            </tr>
-                        ) : paginatedData.length > 0 ? paginatedData.map((acc, index) => {
+                        {!loading && paginatedData.length > 0 ? paginatedData.map((acc, index) => {
                             const statusMeta = getAccountStatusMeta(acc.status);
                             const probe = accountProbes?.[acc.id] || null;
                             const agyMeta = getAntigravityStatusMeta(probe?.antigravityStatus);
@@ -754,7 +977,7 @@ const AccountTable = ({
                                 onMouseEnter={() => onRowMouseEnter(acc.id)}
                             >
                                 {/* 复选框 */}
-                                <td className="px-2 py-2.5 text-center">
+                                <td className="gm-col-check px-1 py-2.5 text-center">
                                     <input
                                         type="checkbox"
                                         checked={selectedIds.has(acc.id)}
@@ -774,7 +997,7 @@ const AccountTable = ({
                                     </span>
                                 </td>
                                 {/* 账号 */}
-                                <td className="px-2.5 py-2.5 align-top">
+                                <td className="gm-col-account px-2.5 py-2.5 align-top">
                                     <div className="flex flex-col gap-0.5">
                                         <div className="flex items-center gap-1.5">
                                             <span
@@ -783,7 +1006,7 @@ const AccountTable = ({
                                                 aria-hidden="true"
                                             />
                                             <div className="flex-1 min-w-0">
-                                                {renderAccountLine(acc, 'email', acc.email, '邮箱', '156px', 'example@gmail.com', 'email')}
+                                                {renderAccountLine(acc, 'email', acc.email, '邮箱', '100%', 'example@gmail.com', 'email')}
                                             </div>
                                             <button
                                                 onClick={() => openHistoryDrawer(acc)}
@@ -796,7 +1019,7 @@ const AccountTable = ({
                                             </button>
                                         </div>
                                         <div className="pl-3">
-                                            {renderAccountLine(acc, 'password', acc.password, '密码', '160px', 'password123', 'password')}
+                                            {renderAccountLine(acc, 'password', acc.password, '密码', '100%', 'password123', 'password')}
                                         </div>
                                     </div>
                                 </td>
@@ -805,27 +1028,27 @@ const AccountTable = ({
                                     {renderEditableCell(acc, 'recovery', acc.recovery, '恢复邮箱', '100%', 'recovery@example.com')}
                                 </td>
                                 {/* 2FA密钥 */}
-                                <td className="px-2 py-2 align-top">
+                                <td className="gm-col-2fa px-2 py-2 align-top">
                                     {renderTwoFACell(acc)}
                                 </td>
                                 {/* 手机号 */}
-                                <td className="px-2 py-2 align-top">
+                                <td className="gm-col-phone px-2 py-2 align-top">
                                     {renderPhoneCell(acc)}
                                 </td>
                                 {/* 手机验证码（短信） */}
-                                <td className="px-2 py-2 align-top">
+                                <td className="gm-col-sms px-2 py-2 align-top">
                                     {renderSmsCell(acc)}
                                 </td>
                                 {/* 标签 */}
-                                <td className="gm-col-tags px-2 py-2 align-top">
+                                <td className="gm-col-tags px-1.5 py-2 align-top">
                                     {renderGroupNameCell(acc)}
                                 </td>
                                 {/* 备注 */}
-                                <td className="px-2.5 py-2 align-top">
+                                <td className="gm-col-remark px-2 py-2 align-top">
                                     {renderRemarkCell(acc)}
                                 </td>
                                 {/* 状态（普通 / Pro / Ultra Lite / Ultra） */}
-                                <td className="px-1.5 py-2 text-center">
+                                <td className="gm-col-status px-1.5 py-2 text-center">
                                     <button
                                         type="button"
                                         disabled={isRowActionLocked}
@@ -883,7 +1106,7 @@ const AccountTable = ({
                                                         : '点击配置或检测 Colab 剩余计算单元'
                                             }
                                         >
-                                            <span>Colab {cuText || (probe?.colabError ? '异常' : '-')}</span>
+                                            <span className="truncate max-w-full">Colab {cuText || (probe?.colabError ? '异常' : '-')}</span>
                                         </button>
                                     </div>
                                 </td>
@@ -924,7 +1147,6 @@ const AccountTable = ({
                                                 onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                                 disabled={isRowActionLocked || isRowProbing}
                                                 className="gm-icon-btn gm-row-action-btn"
-                                                style={{ width: 25, height: 25 }}
                                                 title={isRowProbing ? '正在检测权益 / 反重力 / Colab…' : '自动检测账号权益、反重力与 Colab 计算单元'}
                                                 aria-label="自动检测账号"
                                             >
@@ -939,7 +1161,6 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            style={{ width: 25, height: 25 }}
                                             title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑'}
                                         >
                                             <FluentIcon name="edit" size={14} />
@@ -950,7 +1171,6 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            style={{ width: 25, height: 25 }}
                                             title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除'}
                                         >
                                             <FluentIcon name="trash" size={14} />
@@ -959,7 +1179,6 @@ const AccountTable = ({
                                             onClick={() => copyAllInfo(acc)}
                                             onMouseDown={(e) => e.stopPropagation()}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            style={{ width: 25, height: 25 }}
                                             title="复制全部信息"
                                         >
                                             <FluentIcon name="copy" size={14} />
@@ -968,7 +1187,6 @@ const AccountTable = ({
                                             onClick={() => copyPhoneWithSmsUrl(acc)}
                                             onMouseDown={(e) => e.stopPropagation()}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            style={{ width: 25, height: 25 }}
                                             title="复制号码与接码地址"
                                             disabled={!acc.smsUrl}
                                         >
@@ -982,20 +1200,26 @@ const AccountTable = ({
                                 </td>
                             </tr>
                             );
-                        }) : (
-                            <tr>
-                                <td colSpan="15">
-                                    <EmptyState
-                                        icon="people"
-                                        title="未找到相关账号"
-                                        description="尝试更换关键词或导入新账号"
-                                    />
-                                </td>
-                            </tr>
-                        )}
+                        }) : null}
                     </tbody>
                 </table>
             </div>
+            {loading ? (
+                <div className="w-full py-2">
+                    <div className="gm-empty flex flex-col items-center gap-2">
+                        <Loader2 size={20} className="animate-spin gm-text-3" />
+                        <span className="text-xs gm-text-3">加载中...</span>
+                    </div>
+                </div>
+            ) : paginatedData.length === 0 ? (
+                <div className="w-full py-2">
+                    <EmptyState
+                        icon="people"
+                        title="未找到相关账号"
+                        description="尝试更换关键词或导入新账号"
+                    />
+                </div>
+            ) : null}
         </div>
     );
 };
