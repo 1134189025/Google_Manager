@@ -303,11 +303,12 @@ pub fn save_colab_oauth_config(
     Ok(get_colab_oauth_config(conn))
 }
 
-/// 剥离 Google 内部接口返回的 XSSI 防护前缀 `)]}'\n`
+/// 剥离 Google 内部接口返回的 XSSI 防护前缀（兼容 `)]}'\n` 与 `)]}',\n`）
 pub fn strip_xssi_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if let Some(rest) = trimmed.strip_prefix(")]}'") {
-        rest.trim_start_matches(|c| c == '\r' || c == '\n' || c == ' ' || c == '\t')
+        let rest = rest.strip_prefix(',').unwrap_or(rest);
+        rest.trim_start_matches(|c| matches!(c, '\r' | '\n' | ' ' | '\t' | '\u{feff}'))
     } else {
         trimmed
     }
@@ -325,10 +326,127 @@ fn parse_f64_field(val: Option<&serde_json::Value>) -> Option<f64> {
     None
 }
 
+fn round_cu_2dp(n: f64) -> Option<f64> {
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let scaled = n * 100.0;
+    if !scaled.is_finite() {
+        return None;
+    }
+    let rounded = scaled.round() / 100.0;
+    if !rounded.is_finite() {
+        return None;
+    }
+    Some(if rounded == 0.0 { 0.0 } else { rounded })
+}
+
+fn parse_optional_non_neg_cu_field(
+    val: Option<&serde_json::Value>,
+    field_label: &str,
+) -> Result<Option<f64>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = parse_f64_field(Some(v)) else {
+        return Err(format!("Colab 响应中的{}字段无效", field_label));
+    };
+    if n < 0.0 {
+        return Err(format!("Colab 响应中的{}不能为负数", field_label));
+    }
+    let Some(rounded) = round_cu_2dp(n) else {
+        return Err(format!("Colab 响应中的{}超出有效范围", field_label));
+    };
+    Ok(Some(rounded))
+}
+
+fn parse_jspb_non_neg_f64(val: &serde_json::Value, field: &str) -> Result<Option<f64>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = parse_f64_field(Some(val)) else {
+        return Err(format!("Colab JSPB 响应字段类型无效（{}）", field));
+    };
+    if n < 0.0 {
+        return Err(format!("Colab JSPB 响应包含非法负数（{}）", field));
+    }
+    let Some(rounded) = round_cu_2dp(n) else {
+        return Err(format!("Colab JSPB 响应数值超出有效范围（{}）", field));
+    };
+    Ok(Some(rounded))
+}
+
+fn validate_jspb_assignments_count(val: &serde_json::Value) -> Result<(), String> {
+    let valid = if val.is_null() {
+        true
+    } else if val.as_u64().is_some() {
+        true
+    } else if let Some(n) = val.as_i64() {
+        n >= 0
+    } else if let Some(n) = val.as_f64() {
+        n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_991.0
+    } else if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && trimmed.parse::<u64>().is_ok()
+    } else {
+        false
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("Colab JSPB 响应字段类型无效（assignmentsCount）".to_string())
+    }
+}
+
+fn validate_jspb_string_list(val: &serde_json::Value, field: &str) -> Result<bool, String> {
+    if val.is_null() {
+        return Ok(false);
+    }
+    let Some(items) = val.as_array() else {
+        return Err(format!("Colab JSPB 响应字段类型无效（{}）", field));
+    };
+    if !items.iter().all(|el| {
+        el.as_str().is_some_and(|s| {
+            !s.is_empty()
+                && s.len() <= 24
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && s.bytes().any(|b| b.is_ascii_alphabetic())
+                && s.bytes().any(|b| b.is_ascii_digit())
+        })
+    }) {
+        return Err(format!("Colab JSPB 响应字段类型无效（{}）", field));
+    }
+    Ok(!items.is_empty())
+}
+
 fn normalize_colab_tier(val: Option<&serde_json::Value>) -> Option<String> {
     let v = val?;
-    if let Some(n) = v.as_i64() {
-        return Some(match n {
+    if v.is_number() {
+        let code: u64 = if let Some(n) = v.as_u64() {
+            if n > 100 {
+                return None;
+            }
+            n
+        } else if let Some(n) = v.as_i64() {
+            if !(0..=100).contains(&n) {
+                return None;
+            }
+            n as u64
+        } else if let Some(n) = v.as_f64() {
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > 100.0 {
+                return None;
+            }
+            n as u64
+        } else {
+            return None;
+        };
+        return Some(match code {
             0 => "FREE".to_string(),
             1 => "PRO".to_string(),
             2 => "PRO_PLUS".to_string(),
@@ -348,44 +466,113 @@ fn normalize_colab_tier(val: Option<&serde_json::Value>) -> Option<String> {
     })
 }
 
-/// 解析 Colab `v1/user-info` 与 `/tun/m/ccu-info` 响应 JSON
+/// 解析 Colab `/tun/m/ccu-info?authuser=0` 浏览器导航返回的 JSPB 位置数组：
+/// `[currentBalance, consumptionRateHourly, assignmentsCount, eligibleGpus, ineligibleGpus, ..., eligibleTpus, ineligibleTpus]`
+fn parse_colab_jspb_array(
+    arr: &[serde_json::Value],
+    source: &str,
+    checked_at: &str,
+) -> Result<ColabProbeResult, String> {
+    if arr.len() < 4 || arr.len() > 16 {
+        return Err("Colab JSPB 响应数组格式无效".to_string());
+    }
+
+    let compute_units = parse_jspb_non_neg_f64(&arr[0], "currentBalance")?;
+    let consumption_rate = parse_jspb_non_neg_f64(&arr[1], "consumptionRateHourly")?;
+    validate_jspb_assignments_count(&arr[2])?;
+
+    let mut has_non_empty_accelerator = validate_jspb_string_list(&arr[3], "eligibleGpus")?;
+    if let Some(val) = arr.get(4) {
+        has_non_empty_accelerator |= validate_jspb_string_list(val, "ineligibleGpus")?;
+    }
+    if arr.get(5).is_some_and(|val| val.is_object()) {
+        return Err("Colab JSPB 响应字段类型无效（slot5）".to_string());
+    }
+    if let Some(val) = arr.get(6) {
+        has_non_empty_accelerator |= validate_jspb_string_list(val, "eligibleTpus")?;
+    }
+    if let Some(val) = arr.get(7) {
+        has_non_empty_accelerator |= validate_jspb_string_list(val, "ineligibleTpus")?;
+    }
+    if arr.iter().skip(8).any(|v| v.is_object()) {
+        return Err("Colab JSPB 响应包含非法尾部对象字段".to_string());
+    }
+
+    let has_disabled_accel_anchor = compute_units.is_some()
+        && consumption_rate.is_some()
+        && !arr[2].is_null()
+        && arr[3].is_array()
+        && arr.get(4).is_some_and(|v| v.is_array());
+
+    if !has_non_empty_accelerator && !has_disabled_accel_anchor {
+        return Err("Colab JSPB 响应缺少有效的加速卡列表特征".to_string());
+    }
+
+    Ok(ColabProbeResult {
+        compute_units: compute_units.or(Some(0.0)),
+        consumption_rate,
+        subscription_tier: None,
+        source: source.to_string(),
+        checked_at: checked_at.to_string(),
+    })
+}
+
+/// 解析 Colab `v1/user-info` 与 `/tun/m/ccu-info` 响应 JSON（支持 JSON 对象与 JSPB 位置数组）
 pub fn parse_colab_user_info(
     val: &serde_json::Value,
     source: &str,
     checked_at: &str,
 ) -> Result<ColabProbeResult, String> {
+    if let Some(arr) = val.as_array() {
+        return parse_colab_jspb_array(arr, source, checked_at);
+    }
     if !val.is_object() {
-        return Err("Colab 响应格式无效（非 JSON 对象）".to_string());
+        return Err("Colab 响应格式无效（非 JSON 对象或 JSPB 数组）".to_string());
     }
 
-    let raw_balance = parse_f64_field(val.get("paidComputeUnitsBalance"))
-        .or_else(|| parse_f64_field(val.get("currentBalance")))
-        .or_else(|| parse_f64_field(val.get("computeUnitsBalance")));
+    let balance_val = val
+        .get("paidComputeUnitsBalance")
+        .filter(|v| !v.is_null())
+        .or_else(|| val.get("currentBalance").filter(|v| !v.is_null()))
+        .or_else(|| val.get("computeUnitsBalance").filter(|v| !v.is_null()));
+    let compute_units = parse_optional_non_neg_cu_field(balance_val, "计算单元")?;
 
-    let compute_units = raw_balance.map(|n| (n.max(0.0) * 100.0).round() / 100.0);
-
-    let consumption_rate = parse_f64_field(val.get("consumptionRateHourly"))
+    let rate_val = val
+        .get("consumptionRateHourly")
+        .filter(|v| !v.is_null())
         .or_else(|| {
-            parse_f64_field(
-                val.get("freeCcuQuotaInfo")
-                    .and_then(|q| q.get("consumptionRateHourly")),
-            )
-        })
-        .map(|n| (n.max(0.0) * 100.0).round() / 100.0);
+            val.get("freeCcuQuotaInfo")
+                .and_then(|q| q.as_object())
+                .and_then(|q| q.get("consumptionRateHourly"))
+                .filter(|v| !v.is_null())
+        });
+    let consumption_rate = parse_optional_non_neg_cu_field(rate_val, "消耗速率")?;
 
     let subscription_tier = normalize_colab_tier(val.get("subscriptionTier"))
         .or_else(|| normalize_colab_tier(val.get("subscription_tier")));
 
-    if compute_units.is_none()
-        && subscription_tier.is_none()
-        && consumption_rate.is_none()
-        && val.get("freeCcuQuotaInfo").is_none()
-        && val.get("eligibleAccelerators").is_none()
+    let has_valid_free_quota = val.get("freeCcuQuotaInfo").is_some_and(|v| v.is_object());
+    let has_valid_accel = val
+        .get("eligibleAccelerators")
+        .is_some_and(|v| v.is_array());
+    let has_valid_gpus = val
+        .get("eligibleGpus")
+        .is_some_and(|v| v.as_array().is_some_and(|a| a.iter().all(|e| e.is_string())))
+        || val
+            .get("ineligibleGpus")
+            .is_some_and(|v| v.as_array().is_some_and(|a| a.iter().all(|e| e.is_string())));
+
+    if !(compute_units.is_some()
+        || subscription_tier.is_some()
+        || consumption_rate.is_some()
+        || has_valid_free_quota
+        || has_valid_accel
+        || has_valid_gpus)
     {
         return Err("Colab 接口未返回可识别的计算单元或订阅字段".to_string());
     }
 
-    // 免费号有时不返回 paidComputeUnitsBalance，但明确返回了 subscriptionTier / freeCcuQuotaInfo，按 0.0 归一
+    // 免费号有时不返回 paidComputeUnitsBalance / currentBalance，但明确返回了订阅、配额或加速卡字段，按 0.0 归一
     let final_cu = compute_units.or(Some(0.0));
 
     Ok(ColabProbeResult {
