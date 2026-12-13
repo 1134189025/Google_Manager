@@ -58,6 +58,15 @@ import type {
   AgentMemorySnapshot,
   AgentConnectionTestResult,
   AgentMessageItem,
+  AccountProbe,
+  AccountProbeSettings,
+  AccountProbeSettingsInput,
+  AccountProbeOptions,
+  AccountProbeRunResult,
+  ApplyDetectedStatusResult,
+  AccountOAuthProviderId,
+  ColabOAuthConfigView,
+  ColabOAuthConfigInput,
 } from '../types';
 import { snakeToCamel, camelToSnake } from '../utils';
 
@@ -273,6 +282,17 @@ export class TauriAdapter implements ApiAdapter {
 
   async openAccountBrowser(accountId: number): Promise<OpenBrowserResult> {
     const result = await this.invokeCommand<any>('open_account_browser', { accountId });
+    const data = snakeToCamel<Record<string, unknown>>((result || {}) as Record<string, unknown>);
+    const allowed = ['launched', 'focused', 'new_window'];
+    const action = String(data.action ?? 'launched');
+    return {
+      action: (allowed.includes(action) ? action : 'launched') as OpenBrowserResult['action'],
+      firstLaunch: data.firstLaunch === true,
+    };
+  }
+
+  async openAccountBrowserUrl(accountId: number, url: string): Promise<OpenBrowserResult> {
+    const result = await this.invokeCommand<any>('open_account_browser_url', { accountId, url });
     const data = snakeToCamel<Record<string, unknown>>((result || {}) as Record<string, unknown>);
     const allowed = ['launched', 'focused', 'new_window'];
     const action = String(data.action ?? 'launched');
@@ -853,6 +873,102 @@ export class TauriAdapter implements ApiAdapter {
 
   async deleteAccountCategory(id: number): Promise<void> {
     await this.invokeCommand('delete_account_category', { id });
+  }
+
+  // ─── 谷歌账号权益 / 反重力 / Colab 自动探测与账号级 OAuth ─────────
+
+  async getAccountProbes(accountIds?: number[] | null): Promise<AccountProbe[]> {
+    const list = await this.invokeCommand<any[]>('get_account_probes', {
+      accountIds: accountIds ?? null,
+    });
+    return (Array.isArray(list) ? list : []).map(item => snakeToCamel<AccountProbe>(item));
+  }
+
+  async getAccountProbeSettings(): Promise<AccountProbeSettings> {
+    const result = await this.invokeCommand<any>('get_account_probe_settings');
+    return snakeToCamel<AccountProbeSettings>(result || {});
+  }
+
+  async saveAccountProbeSettings(
+    settings: AccountProbeSettingsInput,
+  ): Promise<AccountProbeSettings> {
+    const result = await this.invokeCommand<any>('save_account_probe_settings', { settings });
+    return snakeToCamel<AccountProbeSettings>(result || {});
+  }
+
+  async getColabOauthConfig(): Promise<ColabOAuthConfigView> {
+    const result = await this.invokeCommand<any>('get_colab_oauth_config');
+    return snakeToCamel<ColabOAuthConfigView>(result || {});
+  }
+
+  async saveColabOauthConfig(config: ColabOAuthConfigInput): Promise<ColabOAuthConfigView> {
+    const result = await this.invokeCommand<any>('save_colab_oauth_config', { config });
+    return snakeToCamel<ColabOAuthConfigView>(result || {});
+  }
+
+  async startAccountOauth(
+    accountId: number,
+    provider: AccountOAuthProviderId,
+    useAccountBrowser?: boolean,
+  ): Promise<OAuthStartInfo> {
+    const result = await this.invokeCommand<any>('start_account_oauth', {
+      accountId,
+      provider,
+      useAccountBrowser: useAccountBrowser ?? null,
+    });
+    return snakeToCamel<OAuthStartInfo>(result);
+  }
+
+  async getAccountOauthStatus(sessionId: string): Promise<OAuthStatusInfo> {
+    const result = await this.invokeCommand<any>('get_account_oauth_status', { sessionId });
+    return snakeToCamel<OAuthStatusInfo>(result);
+  }
+
+  async completeAccountOauth(sessionId: string, callbackInput: string): Promise<AccountProbe> {
+    const result = await this.invokeCommand<any>('complete_account_oauth', {
+      sessionId,
+      callbackInput,
+    });
+    return snakeToCamel<AccountProbe>(result);
+  }
+
+  async cancelAccountOauth(sessionId: string): Promise<void> {
+    await this.invokeCommand('cancel_account_oauth', { sessionId });
+  }
+
+  async disconnectAccountOauth(
+    accountId: number,
+    provider: AccountOAuthProviderId | 'all',
+  ): Promise<AccountProbe> {
+    const result = await this.invokeCommand<any>('disconnect_account_oauth', {
+      accountId,
+      provider,
+    });
+    return snakeToCamel<AccountProbe>(result);
+  }
+
+  async probeAccount(
+    accountId: number,
+    options?: AccountProbeOptions,
+  ): Promise<AccountProbeRunResult> {
+    const result = await this.invokeCommand<any>('probe_account', {
+      accountId,
+      options: options ?? null,
+    });
+    return snakeToCamel<AccountProbeRunResult>(result);
+  }
+
+  async applyDetectedAccountStatus(accountId: number): Promise<ApplyDetectedStatusResult> {
+    const result = await this.invokeCommand<any>('apply_detected_account_status', { accountId });
+    return snakeToCamel<ApplyDetectedStatusResult>(result);
+  }
+
+  async setAccountManualStatusLock(accountId: number, locked: boolean): Promise<AccountProbe> {
+    const result = await this.invokeCommand<any>('set_account_manual_status_lock', {
+      accountId,
+      locked,
+    });
+    return snakeToCamel<AccountProbe>(result);
   }
 }
 

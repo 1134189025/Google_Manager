@@ -1,3 +1,6 @@
+use crate::account_probe::{
+    self, AccountProbeInFlight, AccountProbeOptions, AccountProbeRunResult,
+};
 use crate::agent::{
     self, AgentCompactionResult, AgentConnectionTestResult, AgentContextStatus, AgentMemorySnapshot,
     AgentMessageItem, AgentModelListResult, AgentSettingsInput, AgentSettingsView,
@@ -8,13 +11,17 @@ use crate::ai_quota::{
     OAuthStartInfo, OAuthStatusInfo,
 };
 use crate::assets_db::{
-    self, AccountCategory, AccountCategoryInput, AiSubscription, AiSubscriptionInput,
-    AppMonitorSettings, CloudflareConnectionInput, CloudflareConnectionView, DomainInput,
-    DomainItem, PaymentCard, PaymentCardInput, Reminder, ReminderInput, RenewalsSummary,
-    ServerInput, ServerItem, ServerProbeUpdate, WorkspaceOverview,
+    self, AccountCategory, AccountCategoryInput, AccountProbeSettings, AccountProbeSettingsInput,
+    AccountProbeView, AiSubscription, AiSubscriptionInput, AppMonitorSettings,
+    CloudflareConnectionInput, CloudflareConnectionView, DomainInput, DomainItem, PaymentCard,
+    PaymentCardInput, Reminder, ReminderInput, RenewalsSummary, ServerInput, ServerItem,
+    ServerProbeUpdate, WorkspaceOverview,
 };
+use crate::browser;
+use crate::browser_probe::BrowserProbeCoordinator;
 use crate::cloudflare::{CloudflareDnsRecord, CloudflareZone, DnsRecordInput};
-use crate::database::Database;
+use crate::colab_probe::{self, ColabOAuthConfigInput, ColabOAuthConfigView};
+use crate::database::{self, Account, Database};
 use crate::fx::{self, ExchangeRateInfo};
 use crate::ssh_client::{self, SftpDirListing, SshSessionInfo, SshSessionManager};
 use crate::tray::{self, WindowCloseSettings};
@@ -491,8 +498,20 @@ pub async fn complete_ai_oauth(
 ) -> Result<AiSubscription, String> {
     let (sub_id, provider, tokens) =
         ai_quota::complete_oauth_manual(&oauth, &session_id, &callback_input).await?;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    assets_db::save_ai_oauth_tokens(&conn, sub_id, &provider, &tokens)
+    let save_res = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        assets_db::save_ai_oauth_tokens(&conn, sub_id, &provider, &tokens)
+    };
+    match save_res {
+        Ok(sub) => {
+            oauth.mark_session_connected(&session_id);
+            Ok(sub)
+        }
+        Err(err) => {
+            oauth.mark_session_error(&session_id, err.clone());
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -522,6 +541,31 @@ pub async fn refresh_ai_subscription_quota(
         };
         (provider, tokens, ov)
     };
+    if provider == "gemini" {
+        let (updated_tokens, outcome) =
+            ai_quota::fetch_gemini_cloud_code_with_outcome(tokens, gemini_override.as_ref()).await;
+        let patch =
+            account_probe::build_antigravity_patch_from_outcome(&outcome, "ai_subscription_sync");
+        let err_opt = outcome.usage.as_ref().err().map(String::as_str);
+
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let updated_sub = match outcome.usage {
+            Ok(ref usage) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Ok(usage))?,
+            Err(ref err) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Err(err))?,
+        };
+        // 双向联动：将识别出的四档权益与反重力健康状态自动回写关联的谷歌账号
+        if let Err(e) = assets_db::sync_account_probe_from_ai_subscription(
+            &conn,
+            id,
+            &updated_tokens,
+            &patch,
+            err_opt,
+        ) {
+            log::warn!("AI 订阅刷新同步谷歌账号探针失败 (sub_id={}): {}", id, e);
+        }
+        return Ok(updated_sub);
+    }
+
     let (updated_tokens, usage_res) =
         ai_quota::fetch_provider_usage(&provider, tokens, gemini_override.as_ref()).await;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -1233,6 +1277,212 @@ pub fn update_account_category(
 pub fn delete_account_category(db: State<Database>, id: i64) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     assets_db::delete_account_category(&conn, id)
+}
+
+// ─── 谷歌账号权益 / 反重力 / Colab 自动探测与账号级 OAuth ─────────
+
+#[derive(Debug, serde::Serialize, Clone)]
+pub struct ApplyDetectedStatusResult {
+    pub account: Account,
+    pub probe: AccountProbeView,
+}
+
+#[tauri::command]
+pub fn get_account_probes(
+    db: State<Database>,
+    account_ids: Option<Vec<i64>>,
+) -> Result<Vec<AccountProbeView>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::query_account_probes(&conn, account_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn get_account_probe_settings(db: State<Database>) -> Result<AccountProbeSettings, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::get_account_probe_settings(&conn)
+}
+
+#[tauri::command]
+pub fn save_account_probe_settings(
+    db: State<Database>,
+    settings: AccountProbeSettingsInput,
+) -> Result<AccountProbeSettings, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::save_account_probe_settings(&conn, &settings)
+}
+
+#[tauri::command]
+pub fn get_colab_oauth_config(db: State<Database>) -> Result<ColabOAuthConfigView, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    Ok(colab_probe::get_colab_oauth_config(&conn))
+}
+
+#[tauri::command]
+pub fn save_colab_oauth_config(
+    db: State<Database>,
+    config: ColabOAuthConfigInput,
+) -> Result<ColabOAuthConfigView, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    colab_probe::save_colab_oauth_config(&conn, &config)
+}
+
+#[tauri::command]
+pub async fn start_account_oauth(
+    db: State<'_, Database>,
+    oauth: State<'_, AiOAuthManager>,
+    browser_coord: State<'_, BrowserProbeCoordinator>,
+    account_id: i64,
+    provider: String,
+    use_account_browser: Option<bool>,
+) -> Result<OAuthStartInfo, String> {
+    let (email, provider_override, prefer_account_browser, browser_settings) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let probe_settings = assets_db::get_account_probe_settings(&conn)?;
+        let ov = match provider.as_str() {
+            "gemini" => ai_quota::load_gemini_oauth_override(&conn),
+            "colab" => colab_probe::load_colab_oauth_override(&conn),
+            _ => None,
+        };
+        let b_settings = browser::BrowserSettings {
+            browser_path: database::get_setting(&conn, browser::SETTING_BROWSER_PATH)?,
+            profiles_root: database::get_setting(&conn, browser::SETTING_PROFILES_ROOT)?,
+        };
+        (
+            account.email,
+            ov,
+            use_account_browser.unwrap_or(probe_settings.open_oauth_in_account_browser),
+            b_settings,
+        )
+    };
+
+    let info = ai_quota::start_account_oauth_session(
+        &oauth,
+        &provider,
+        account_id,
+        &email,
+        provider_override.as_ref(),
+    )
+    .await?;
+
+    let mut opened_in_profile = false;
+    if prefer_account_browser && !browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+        let auth_url = info.authorize_url.clone();
+        let email_clone = email.clone();
+        let open_res = tauri::async_runtime::spawn_blocking(move || {
+            let browser_path = browser::effective_browser(&browser_settings);
+            browser::open_profile_with_url(
+                browser_path.as_deref(),
+                &browser::profiles_root(&browser_settings),
+                &email_clone,
+                &auth_url,
+            )
+        })
+        .await;
+        if matches!(open_res, Ok(Ok(_))) {
+            opened_in_profile = true;
+        }
+    }
+
+    if !opened_in_profile {
+        open_external_url(info.authorize_url.clone())?;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn get_account_oauth_status(
+    db: State<Database>,
+    oauth: State<AiOAuthManager>,
+    session_id: String,
+) -> Result<OAuthStatusInfo, String> {
+    let status = oauth.get_status(&session_id);
+    if status.status == "connected" {
+        if let Some((account_id, provider, tokens)) = oauth.take_account_tokens(&session_id) {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            assets_db::save_account_oauth_tokens(&conn, account_id, &provider, &tokens)?;
+        }
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn complete_account_oauth(
+    db: State<'_, Database>,
+    oauth: State<'_, AiOAuthManager>,
+    session_id: String,
+    callback_input: String,
+) -> Result<AccountProbeView, String> {
+    let (account_id, provider, tokens) =
+        ai_quota::complete_account_oauth_manual(&oauth, &session_id, &callback_input).await?;
+    let save_res = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        assets_db::save_account_oauth_tokens(&conn, account_id, &provider, &tokens)
+    };
+    match save_res {
+        Ok(view) => {
+            oauth.mark_session_connected(&session_id);
+            Ok(view)
+        }
+        Err(err) => {
+            oauth.mark_session_error(&session_id, err.clone());
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_account_oauth(oauth: State<AiOAuthManager>, session_id: String) -> Result<(), String> {
+    oauth.cancel(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn disconnect_account_oauth(
+    db: State<Database>,
+    account_id: i64,
+    provider: String,
+) -> Result<AccountProbeView, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::disconnect_account_oauth(&conn, account_id, &provider)
+}
+
+#[tauri::command]
+pub async fn probe_account(
+    db: State<'_, Database>,
+    in_flight: State<'_, AccountProbeInFlight>,
+    browser_coord: State<'_, BrowserProbeCoordinator>,
+    account_id: i64,
+    options: Option<AccountProbeOptions>,
+) -> Result<AccountProbeRunResult, String> {
+    account_probe::probe_single_account(
+        &db,
+        &in_flight,
+        &browser_coord,
+        account_id,
+        options.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn apply_detected_account_status(
+    db: State<Database>,
+    account_id: i64,
+) -> Result<ApplyDetectedStatusResult, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let (account, probe) = assets_db::apply_detected_account_status_manual(&conn, account_id)?;
+    Ok(ApplyDetectedStatusResult { account, probe })
+}
+
+#[tauri::command]
+pub fn set_account_manual_status_lock(
+    db: State<Database>,
+    account_id: i64,
+    locked: bool,
+) -> Result<AccountProbeView, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::set_account_manual_status_lock(&conn, account_id, locked)
 }
 
 #[cfg(test)]

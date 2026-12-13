@@ -358,6 +358,7 @@ async fn run_blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn open_account_browser(
     db: State<'_, Database>,
+    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_id: i64,
 ) -> Result<browser::OpenBrowserResult, String> {
     let (email, settings) = {
@@ -365,6 +366,9 @@ pub async fn open_account_browser(
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
+    if browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+        return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
+    }
     run_blocking(move || {
         let browser_path = browser::effective_browser(&settings);
         browser::open_profile(
@@ -377,21 +381,56 @@ pub async fn open_account_browser(
 }
 
 #[tauri::command]
+pub async fn open_account_browser_url(
+    db: State<'_, Database>,
+    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
+    account_id: i64,
+    url: String,
+) -> Result<browser::OpenBrowserResult, String> {
+    let valid_url = browser::validate_allowed_google_url(&url)?;
+    let (email, settings) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        (account.email, read_browser_settings(&conn)?)
+    };
+    if browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+        return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
+    }
+    run_blocking(move || {
+        let browser_path = browser::effective_browser(&settings);
+        browser::open_profile_with_url(
+            browser_path.as_deref(),
+            &browser::profiles_root(&settings),
+            &email,
+            &valid_url,
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
 pub fn get_browser_statuses(
     db: State<Database>,
+    browser_coord: State<crate::browser_probe::BrowserProbeCoordinator>,
     emails: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
     let settings = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         read_browser_settings(&conn)?
     };
-    Ok(browser::statuses(&browser::profiles_root(&settings), &emails))
+    let hidden = browser_coord.active_profile_keys();
+    Ok(browser::statuses_excluding(
+        &browser::profiles_root(&settings),
+        &emails,
+        &hidden,
+    ))
 }
 
 /// account_ids 为空时清理配置根目录下的全部配置
 #[tauri::command]
 pub async fn clear_browser_cache(
     db: State<'_, Database>,
+    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
 ) -> Result<browser::ClearCacheResult, String> {
     let (root, emails) = {
@@ -408,6 +447,7 @@ pub async fn clear_browser_cache(
         };
         (root, emails)
     };
+    let probing_keys = browser_coord.active_profile_keys();
     run_blocking(move || {
         let dirs = match emails {
             Some(emails) => emails
@@ -416,7 +456,13 @@ pub async fn clear_browser_cache(
                 .collect(),
             None => browser::list_profile_dirs(&root),
         };
-        browser::clear_profiles_cache(&dirs, browser::is_running)
+        browser::clear_profiles_cache(&dirs, |dir| {
+            let key_probing = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|k| probing_keys.contains(k));
+            key_probing || browser::is_running(dir)
+        })
     })
     .await
 }
@@ -495,6 +541,7 @@ pub async fn get_browser_usage(db: State<'_, Database>) -> Result<browser::Brows
 #[tauri::command]
 pub async fn reset_browser_profiles(
     db: State<'_, Database>,
+    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
     close_running: Option<bool>,
 ) -> Result<browser::ResetProfilesResult, String> {
@@ -516,6 +563,19 @@ pub async fn reset_browser_profiles(
         };
         (root, emails)
     };
+
+    let probing_keys = browser_coord.active_profile_keys();
+    if !probing_keys.is_empty() {
+        let conflict = match &emails {
+            Some(list) => list
+                .iter()
+                .any(|em| probing_keys.contains(&browser::profile_key(em))),
+            None => true,
+        };
+        if conflict {
+            return Err("目标账号正在进行后台无头浏览器检测，请等待检测完成后再重置".to_string());
+        }
+    }
 
     let should_close = close_running.unwrap_or(true);
     run_blocking(move || {

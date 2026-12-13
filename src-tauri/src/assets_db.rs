@@ -1,5 +1,5 @@
 use chrono::{Datelike, Local, NaiveDate};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -178,6 +178,32 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS account_probes (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            gemini_oauth_json TEXT,
+            colab_oauth_json TEXT,
+            detected_status TEXT,
+            detected_tier_id TEXT,
+            detected_tier_name TEXT,
+            detected_credits REAL,
+            entitlement_source TEXT,
+            antigravity_status TEXT NOT NULL DEFAULT 'unknown',
+            antigravity_reason_code TEXT,
+            antigravity_message TEXT,
+            antigravity_action_url TEXT,
+            antigravity_checked_at TEXT,
+            colab_compute_units REAL,
+            colab_consumption_rate REAL,
+            colab_tier TEXT,
+            colab_source TEXT,
+            colab_error TEXT,
+            colab_checked_at TEXT,
+            manual_status_locked INTEGER NOT NULL DEFAULT 0,
+            last_checked_at TEXT,
+            last_error TEXT,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE INDEX IF NOT EXISTS idx_ai_subscriptions_google ON ai_subscriptions(google_account_id);
         CREATE INDEX IF NOT EXISTS idx_ai_subscriptions_card ON ai_subscriptions(payment_card_id);
         CREATE INDEX IF NOT EXISTS idx_domains_cf ON domains(cf_connection_id);
@@ -186,6 +212,7 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id, id);
         CREATE INDEX IF NOT EXISTS idx_agent_compactions_session ON agent_compactions(session_id, id);
         CREATE INDEX IF NOT EXISTS idx_agent_memory_target ON agent_memory_entries(target, id);
+        CREATE INDEX IF NOT EXISTS idx_account_probes_antigravity ON account_probes(antigravity_status);
         ",
     )
 }
@@ -193,6 +220,7 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// 所有扩展表定义（按外键依赖拓扑序排列，删除时倒序，恢复时正序）
 const ASSET_TABLE_NAMES: &[&str] = &[
     "account_categories",
+    "account_probes",
     "payment_cards",
     "ai_subscriptions",
     "servers",
@@ -258,11 +286,20 @@ pub fn restore_asset_tables_in_tx(
             continue;
         }
         let cols_sql = common.join(", ");
-        let sql = format!(
-            "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM backup_db.{table}",
-            table = table,
-            cols = cols_sql
-        );
+        let sql = if *table == "account_probes" {
+            // 过滤旧备份中可能残留的孤儿探针记录，避免触发外键约束导致整体恢复失败
+            format!(
+                "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM backup_db.{table} WHERE account_id IN (SELECT id FROM main.accounts)",
+                table = table,
+                cols = cols_sql
+            )
+        } else {
+            format!(
+                "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM backup_db.{table}",
+                table = table,
+                cols = cols_sql
+            )
+        };
         tx.execute_batch(&sql)
             .map_err(|e| format!("恢复 {} 失败: {}", table, e))?;
     }
@@ -2886,6 +2923,876 @@ pub fn save_app_monitor_settings(
     get_app_monitor_settings(conn)
 }
 
+// ─── 谷歌账号权益 / 反重力 / Colab 探针 (account_probes) ──────────
+
+pub const SETTING_PROBE_AUTO_SYNC_STATUS: &str = "account_probe.auto_sync_status";
+pub const SETTING_PROBE_RESPECT_MANUAL_STATUS: &str = "account_probe.respect_manual_status";
+pub const SETTING_PROBE_OPEN_OAUTH_IN_ACCOUNT_BROWSER: &str =
+    "account_probe.open_oauth_in_account_browser";
+pub const SETTING_PROBE_BATCH_DELAY_MS: &str = "account_probe.batch_delay_ms";
+pub const SETTING_PROBE_AUTO_REFRESH_HOURS: &str = "account_probe.auto_refresh_hours";
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AccountProbeView {
+    pub account_id: i64,
+    pub has_gemini_oauth: bool,
+    pub gemini_oauth_email: Option<String>,
+    pub gemini_oauth_inherited: bool,
+    pub has_colab_oauth: bool,
+    pub colab_oauth_email: Option<String>,
+    pub detected_status: Option<String>,
+    pub detected_tier_id: Option<String>,
+    pub detected_tier_name: Option<String>,
+    pub detected_credits: Option<f64>,
+    pub entitlement_source: Option<String>,
+    pub antigravity_status: String,
+    pub antigravity_reason_code: Option<String>,
+    pub antigravity_message: Option<String>,
+    pub antigravity_action_url: Option<String>,
+    pub antigravity_checked_at: Option<String>,
+    pub colab_compute_units: Option<f64>,
+    pub colab_consumption_rate: Option<f64>,
+    pub colab_tier: Option<String>,
+    pub colab_source: Option<String>,
+    pub colab_error: Option<String>,
+    pub colab_checked_at: Option<String>,
+    pub manual_status_locked: bool,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl AccountProbeView {
+    #[allow(dead_code)]
+    pub fn empty(account_id: i64) -> Self {
+        Self {
+            account_id,
+            has_gemini_oauth: false,
+            gemini_oauth_email: None,
+            gemini_oauth_inherited: false,
+            has_colab_oauth: false,
+            colab_oauth_email: None,
+            detected_status: None,
+            detected_tier_id: None,
+            detected_tier_name: None,
+            detected_credits: None,
+            entitlement_source: None,
+            antigravity_status: "unknown".to_string(),
+            antigravity_reason_code: None,
+            antigravity_message: None,
+            antigravity_action_url: None,
+            antigravity_checked_at: None,
+            colab_compute_units: None,
+            colab_consumption_rate: None,
+            colab_tier: None,
+            colab_source: None,
+            colab_error: None,
+            colab_checked_at: None,
+            manual_status_locked: false,
+            last_checked_at: None,
+            last_error: None,
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AccountProbeSettings {
+    pub auto_sync_status: bool,
+    pub respect_manual_status: bool,
+    pub open_oauth_in_account_browser: bool,
+    pub batch_delay_ms: u64,
+    pub auto_refresh_hours: u64,
+}
+
+impl Default for AccountProbeSettings {
+    fn default() -> Self {
+        Self {
+            auto_sync_status: true,
+            respect_manual_status: false,
+            open_oauth_in_account_browser: true,
+            batch_delay_ms: 2000,
+            auto_refresh_hours: 0,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct AccountProbeSettingsInput {
+    #[serde(default)]
+    pub auto_sync_status: Option<bool>,
+    #[serde(default)]
+    pub respect_manual_status: Option<bool>,
+    #[serde(default)]
+    pub open_oauth_in_account_browser: Option<bool>,
+    #[serde(default)]
+    pub batch_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub auto_refresh_hours: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountAntigravityPatch {
+    pub detected_status: Option<String>,
+    pub detected_tier_id: Option<String>,
+    pub detected_tier_name: Option<String>,
+    pub detected_credits: Option<f64>,
+    pub entitlement_source: Option<String>,
+    pub antigravity_status: String,
+    pub antigravity_reason_code: Option<String>,
+    pub antigravity_message: Option<String>,
+    pub antigravity_action_url: Option<String>,
+    pub antigravity_checked_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountColabPatch {
+    pub colab_compute_units: Option<f64>,
+    pub colab_consumption_rate: Option<f64>,
+    pub colab_tier: Option<String>,
+    pub colab_source: Option<String>,
+    pub colab_error: Option<String>,
+    pub colab_checked_at: String,
+    pub clear_balance_on_error: bool,
+}
+
+fn parse_bool_setting(raw: Option<String>, default_val: bool) -> bool {
+    match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("true" | "1" | "yes" | "on") => true,
+        Some("false" | "0" | "no" | "off") => false,
+        _ => default_val,
+    }
+}
+
+pub fn get_account_probe_settings(conn: &Connection) -> Result<AccountProbeSettings, String> {
+    let defaults = AccountProbeSettings::default();
+    let auto_sync_status = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_PROBE_AUTO_SYNC_STATUS)?,
+        defaults.auto_sync_status,
+    );
+    let respect_manual_status = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_PROBE_RESPECT_MANUAL_STATUS)?,
+        defaults.respect_manual_status,
+    );
+    let open_oauth_in_account_browser = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_PROBE_OPEN_OAUTH_IN_ACCOUNT_BROWSER)?,
+        defaults.open_oauth_in_account_browser,
+    );
+    let batch_delay_ms = crate::database::get_setting(conn, SETTING_PROBE_BATCH_DELAY_MS)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(500, 10000))
+        .unwrap_or(defaults.batch_delay_ms);
+    let auto_refresh_hours = crate::database::get_setting(conn, SETTING_PROBE_AUTO_REFRESH_HOURS)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|h| matches!(h, 0 | 12 | 24 | 48))
+        .unwrap_or(defaults.auto_refresh_hours);
+
+    Ok(AccountProbeSettings {
+        auto_sync_status,
+        respect_manual_status,
+        open_oauth_in_account_browser,
+        batch_delay_ms,
+        auto_refresh_hours,
+    })
+}
+
+pub fn save_account_probe_settings(
+    conn: &Connection,
+    input: &AccountProbeSettingsInput,
+) -> Result<AccountProbeSettings, String> {
+    if let Some(v) = input.auto_sync_status {
+        crate::database::set_setting(
+            conn,
+            SETTING_PROBE_AUTO_SYNC_STATUS,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.respect_manual_status {
+        crate::database::set_setting(
+            conn,
+            SETTING_PROBE_RESPECT_MANUAL_STATUS,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.open_oauth_in_account_browser {
+        crate::database::set_setting(
+            conn,
+            SETTING_PROBE_OPEN_OAUTH_IN_ACCOUNT_BROWSER,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(ms) = input.batch_delay_ms {
+        if !(500..=10000).contains(&ms) {
+            return Err("批量防风控间隔必须在 500 ~ 10000 毫秒之间".to_string());
+        }
+        crate::database::set_setting(conn, SETTING_PROBE_BATCH_DELAY_MS, Some(&ms.to_string()))?;
+    }
+    if let Some(hours) = input.auto_refresh_hours {
+        if !matches!(hours, 0 | 12 | 24 | 48) {
+            return Err("自动静默刷新周期只允许设为 0（关闭）/ 12 / 24 / 48 小时".to_string());
+        }
+        crate::database::set_setting(
+            conn,
+            SETTING_PROBE_AUTO_REFRESH_HOURS,
+            Some(&hours.to_string()),
+        )?;
+    }
+    get_account_probe_settings(conn)
+}
+
+fn parse_stored_oauth_email(raw: Option<&str>) -> (bool, Option<String>) {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, None);
+    };
+    match serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(text) {
+        Ok(tok) => (true, tok.email),
+        Err(_) => (false, None),
+    }
+}
+
+fn token_email_matches_account(token_email: Option<&str>, account_email: &str) -> bool {
+    let target = account_email.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return true;
+    }
+    let Some(tok_em) = token_email.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    tok_em.to_ascii_lowercase() == target
+}
+
+fn find_inherited_gemini_token_for_account(
+    conn: &Connection,
+    account_id: i64,
+    account_email: &str,
+) -> Option<(i64, crate::ai_quota::StoredOAuthTokens)> {
+    // 1. 优先匹配显式绑定 google_account_id 的 Gemini 订阅（校验令牌邮箱一致，防止跨账号串号污染）
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, oauth_token_json FROM ai_subscriptions
+         WHERE google_account_id = ?1
+           AND LOWER(COALESCE(oauth_provider, '')) = 'gemini'
+           AND oauth_token_json IS NOT NULL AND TRIM(oauth_token_json) != ''
+         ORDER BY updated_at DESC, id DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([account_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for item in rows.flatten() {
+                if let Ok(tok) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&item.1)
+                {
+                    if token_email_matches_account(tok.email.as_deref(), account_email) {
+                        return Some((item.0, tok));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 兜底匹配同邮箱的 Gemini 订阅
+    let clean_email = account_email.trim().to_ascii_lowercase();
+    if clean_email.is_empty() {
+        return None;
+    }
+    if let Ok(mut stmt2) = conn.prepare(
+        "SELECT id, oauth_token_json FROM ai_subscriptions
+         WHERE LOWER(COALESCE(oauth_provider, '')) = 'gemini'
+           AND LOWER(TRIM(COALESCE(account_email, ''))) = ?1
+           AND oauth_token_json IS NOT NULL AND TRIM(oauth_token_json) != ''
+         ORDER BY updated_at DESC, id DESC",
+    ) {
+        if let Ok(rows) = stmt2.query_map([clean_email], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for item in rows.flatten() {
+                if let Ok(tok) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&item.1)
+                {
+                    if token_email_matches_account(tok.email.as_deref(), account_email) {
+                        return Some((item.0, tok));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, String)> {
+    let account_id: i64 = row.get("account_id")?;
+    let account_email: String = row.get("account_email")?;
+    let gemini_raw: Option<String> = row.get("gemini_oauth_json")?;
+    let colab_raw: Option<String> = row.get("colab_oauth_json")?;
+    let (has_gemini_oauth, gemini_oauth_email) = parse_stored_oauth_email(gemini_raw.as_deref());
+    let (has_colab_oauth, colab_oauth_email) = parse_stored_oauth_email(colab_raw.as_deref());
+
+    let view = AccountProbeView {
+        account_id,
+        has_gemini_oauth,
+        gemini_oauth_email,
+        gemini_oauth_inherited: false,
+        has_colab_oauth,
+        colab_oauth_email,
+        detected_status: row.get("detected_status")?,
+        detected_tier_id: row.get("detected_tier_id")?,
+        detected_tier_name: row.get("detected_tier_name")?,
+        detected_credits: row.get("detected_credits")?,
+        entitlement_source: row.get("entitlement_source")?,
+        antigravity_status: row
+            .get::<_, Option<String>>("antigravity_status")?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string()),
+        antigravity_reason_code: row.get("antigravity_reason_code")?,
+        antigravity_message: row.get("antigravity_message")?,
+        antigravity_action_url: row.get("antigravity_action_url")?,
+        antigravity_checked_at: row.get("antigravity_checked_at")?,
+        colab_compute_units: row.get("colab_compute_units")?,
+        colab_consumption_rate: row.get("colab_consumption_rate")?,
+        colab_tier: row.get("colab_tier")?,
+        colab_source: row.get("colab_source")?,
+        colab_error: row.get("colab_error")?,
+        colab_checked_at: row.get("colab_checked_at")?,
+        manual_status_locked: row.get::<_, Option<i64>>("manual_status_locked")?.unwrap_or(0) != 0,
+        last_checked_at: row.get("last_checked_at")?,
+        last_error: row.get("last_error")?,
+        updated_at: row.get("updated_at")?,
+    };
+    Ok((view, account_email))
+}
+
+fn enrich_inherited_gemini_flag(conn: &Connection, view: &mut AccountProbeView, email: &str) {
+    if !view.has_gemini_oauth {
+        if let Some((_, tok)) = find_inherited_gemini_token_for_account(conn, view.account_id, email)
+        {
+            view.has_gemini_oauth = true;
+            view.gemini_oauth_inherited = true;
+            view.gemini_oauth_email = tok.email.or_else(|| Some(email.to_string()));
+        }
+    }
+}
+
+pub fn query_account_probes(
+    conn: &Connection,
+    account_ids: Option<&[i64]>,
+) -> Result<Vec<AccountProbeView>, String> {
+    let mut result: Vec<AccountProbeView> = Vec::new();
+    let sql_base = "
+        SELECT a.id AS account_id, a.email AS account_email,
+               p.gemini_oauth_json, p.colab_oauth_json,
+               p.detected_status, p.detected_tier_id, p.detected_tier_name, p.detected_credits,
+               p.entitlement_source,
+               p.antigravity_status, p.antigravity_reason_code, p.antigravity_message,
+               p.antigravity_action_url, p.antigravity_checked_at,
+               p.colab_compute_units, p.colab_consumption_rate, p.colab_tier,
+               p.colab_source, p.colab_error, p.colab_checked_at,
+               p.manual_status_locked, p.last_checked_at, p.last_error, p.updated_at
+        FROM accounts a
+        LEFT JOIN account_probes p ON p.account_id = a.id
+        WHERE a.deleted_at IS NULL
+    ";
+
+    if let Some(ids) = account_ids {
+        if ids.is_empty() {
+            return Ok(result);
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = format!("{} AND a.id IN ({}) ORDER BY a.id ASC", sql_base, placeholders);
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(params.as_slice(), map_account_probe_row)
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (mut view, email) = row.map_err(|e| e.to_string())?;
+            enrich_inherited_gemini_flag(conn, &mut view, &email);
+            result.push(view);
+        }
+    } else {
+        let sql = format!("{} ORDER BY a.id ASC", sql_base);
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], map_account_probe_row)
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (mut view, email) = row.map_err(|e| e.to_string())?;
+            enrich_inherited_gemini_flag(conn, &mut view, &email);
+            result.push(view);
+        }
+    }
+
+    Ok(result)
+}
+
+pub fn get_account_probe_by_id(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<AccountProbeView, String> {
+    let mut items = query_account_probes(conn, Some(&[account_id]))?;
+    items
+        .pop()
+        .ok_or_else(|| "账号不存在或已删除".to_string())
+}
+
+fn ensure_account_probe_row(conn: &Connection, account_id: i64) -> Result<(), String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+            [account_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists == 0 {
+        return Err("账号不存在或已删除".to_string());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO account_probes (account_id) VALUES (?1)",
+        [account_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_account_oauth_tokens(
+    conn: &Connection,
+    account_id: i64,
+    provider: &str,
+    tokens: &crate::ai_quota::StoredOAuthTokens,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    let json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
+    match provider {
+        "gemini" => {
+            conn.execute(
+                "UPDATE account_probes
+                 SET gemini_oauth_json = ?1, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                 WHERE account_id = ?2",
+                params![json, account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        "colab" => {
+            conn.execute(
+                "UPDATE account_probes
+                 SET colab_oauth_json = ?1, colab_error = NULL, updated_at = CURRENT_TIMESTAMP
+                 WHERE account_id = ?2",
+                params![json, account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        _ => return Err("不支持的账号授权类型".to_string()),
+    }
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn disconnect_account_oauth(
+    conn: &Connection,
+    account_id: i64,
+    provider: &str,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    match provider {
+        "gemini" => {
+            conn.execute(
+                "UPDATE account_probes SET gemini_oauth_json = NULL, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?1",
+                [account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        "colab" => {
+            conn.execute(
+                "UPDATE account_probes SET colab_oauth_json = NULL, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?1",
+                [account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        "all" => {
+            conn.execute(
+                "UPDATE account_probes SET gemini_oauth_json = NULL, colab_oauth_json = NULL, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?1",
+                [account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        _ => return Err("不支持的账号授权类型".to_string()),
+    }
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn resolve_account_gemini_tokens(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Option<(crate::ai_quota::StoredOAuthTokens, Option<i64>)>, String> {
+    let account = crate::database::get_account_by_id(conn, account_id)?;
+    let own_raw: Option<String> = conn
+        .query_row(
+            "SELECT gemini_oauth_json FROM account_probes WHERE account_id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if let Some(raw) = own_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(tok) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(raw) {
+            return Ok(Some((tok, None)));
+        }
+    }
+    if let Some((sub_id, tok)) =
+        find_inherited_gemini_token_for_account(conn, account_id, &account.email)
+    {
+        return Ok(Some((tok, Some(sub_id))));
+    }
+    Ok(None)
+}
+
+pub fn get_account_colab_tokens(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Option<crate::ai_quota::StoredOAuthTokens>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT colab_oauth_json FROM account_probes WHERE account_id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(text) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(text)
+        .map(Some)
+        .map_err(|_| "已保存的 Colab OAuth 令牌损坏，请重新授权".to_string())
+}
+
+pub fn verify_account_email_unchanged(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+) -> Result<bool, String> {
+    let current_email: Option<String> = conn
+        .query_row(
+            "SELECT email FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+            [account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(current_email
+        .as_deref()
+        .is_some_and(|em| em.trim().eq_ignore_ascii_case(expected_email.trim())))
+}
+
+pub fn has_own_account_oauth_token(conn: &Connection, account_id: i64, provider: &str) -> bool {
+    let col = match provider {
+        "gemini" => "gemini_oauth_json",
+        "colab" => "colab_oauth_json",
+        _ => return false,
+    };
+    let sql = format!("SELECT {} FROM account_probes WHERE account_id = ?1", col);
+    conn.query_row(&sql, [account_id], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .is_some_and(|raw| !raw.trim().is_empty())
+}
+
+pub fn is_ai_subscription_oauth_connected_for_email(
+    conn: &Connection,
+    subscription_id: i64,
+    expected_email: &str,
+) -> bool {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT oauth_token_json FROM ai_subscriptions
+             WHERE id = ?1
+               AND LOWER(COALESCE(oauth_provider, '')) = 'gemini'
+               AND oauth_token_json IS NOT NULL
+               AND TRIM(oauth_token_json) != ''",
+            [subscription_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(text) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(text)
+        .ok()
+        .is_some_and(|tok| token_email_matches_account(tok.email.as_deref(), expected_email))
+}
+
+pub fn save_account_antigravity_result(
+    conn: &Connection,
+    account_id: i64,
+    updated_tokens: Option<&crate::ai_quota::StoredOAuthTokens>,
+    patch: &AccountAntigravityPatch,
+    last_error: Option<&str>,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    let token_json = match updated_tokens {
+        Some(t) => Some(serde_json::to_string(t).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    conn.execute(
+        "UPDATE account_probes
+         SET gemini_oauth_json = CASE
+                 WHEN gemini_oauth_json IS NOT NULL AND TRIM(gemini_oauth_json) != ''
+                 THEN COALESCE(?1, gemini_oauth_json)
+                 ELSE gemini_oauth_json
+             END,
+             detected_status = COALESCE(?2, detected_status),
+             detected_tier_id = CASE WHEN ?2 IS NOT NULL THEN ?3 ELSE detected_tier_id END,
+             detected_tier_name = CASE WHEN ?2 IS NOT NULL THEN ?4 ELSE detected_tier_name END,
+             detected_credits = CASE WHEN ?2 IS NOT NULL THEN ?5 ELSE detected_credits END,
+             entitlement_source = CASE WHEN ?2 IS NOT NULL THEN ?6 ELSE entitlement_source END,
+             antigravity_status = ?7,
+             antigravity_reason_code = ?8,
+             antigravity_message = ?9,
+             antigravity_action_url = ?10,
+             antigravity_checked_at = ?11,
+             last_checked_at = ?11,
+             last_error = ?12,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = ?13",
+        params![
+            token_json,
+            patch.detected_status,
+            patch.detected_tier_id,
+            patch.detected_tier_name,
+            patch.detected_credits,
+            patch.entitlement_source,
+            patch.antigravity_status,
+            patch.antigravity_reason_code,
+            patch.antigravity_message,
+            patch.antigravity_action_url,
+            patch.antigravity_checked_at,
+            last_error,
+            account_id,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(ref detected) = patch.detected_status {
+        let settings = get_account_probe_settings(conn)?;
+        if settings.auto_sync_status {
+            let _ = crate::database::apply_detected_account_status(
+                conn,
+                account_id,
+                detected,
+                settings.respect_manual_status,
+            )?;
+        }
+    }
+
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn save_account_colab_result(
+    conn: &Connection,
+    account_id: i64,
+    updated_tokens: Option<&crate::ai_quota::StoredOAuthTokens>,
+    patch: &AccountColabPatch,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    let token_json = match updated_tokens {
+        Some(t) => Some(serde_json::to_string(t).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if patch.colab_error.is_some() && !patch.clear_balance_on_error {
+        conn.execute(
+            "UPDATE account_probes
+             SET colab_oauth_json = CASE
+                     WHEN colab_oauth_json IS NOT NULL AND TRIM(colab_oauth_json) != ''
+                     THEN COALESCE(?1, colab_oauth_json)
+                     ELSE colab_oauth_json
+                 END,
+                 colab_source = COALESCE(?2, colab_source),
+                 colab_error = ?3,
+                 colab_checked_at = ?4,
+                 last_checked_at = ?4,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?5",
+            params![
+                token_json,
+                patch.colab_source,
+                patch.colab_error,
+                patch.colab_checked_at,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE account_probes
+             SET colab_oauth_json = CASE
+                     WHEN colab_oauth_json IS NOT NULL AND TRIM(colab_oauth_json) != ''
+                     THEN COALESCE(?1, colab_oauth_json)
+                     ELSE colab_oauth_json
+                 END,
+                 colab_compute_units = ?2,
+                 colab_consumption_rate = ?3,
+                 colab_tier = COALESCE(?4, colab_tier),
+                 colab_source = COALESCE(?5, colab_source),
+                 colab_error = ?6,
+                 colab_checked_at = ?7,
+                 last_checked_at = ?7,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?8",
+            params![
+                token_json,
+                patch.colab_compute_units,
+                patch.colab_consumption_rate,
+                patch.colab_tier,
+                patch.colab_source,
+                patch.colab_error,
+                patch.colab_checked_at,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn set_account_manual_status_lock(
+    conn: &Connection,
+    account_id: i64,
+    locked: bool,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    conn.execute(
+        "UPDATE account_probes SET manual_status_locked = ?1, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?2",
+        params![if locked { 1i64 } else { 0i64 }, account_id],
+    )
+    .map_err(|e| e.to_string())?;
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn apply_detected_account_status_manual(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<(crate::database::Account, AccountProbeView), String> {
+    let probe = get_account_probe_by_id(conn, account_id)?;
+    let detected = probe
+        .detected_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "当前账号尚未识别到可应用的权益档位".to_string())?;
+    let account = crate::database::set_or_cycle_status_internal(conn, account_id, Some(detected), false)?;
+    let updated_probe = set_account_manual_status_lock(conn, account_id, false)?;
+    Ok((account, updated_probe))
+}
+
+pub fn find_linked_google_account_for_ai_sub(
+    conn: &Connection,
+    subscription_id: i64,
+    token_email: Option<&str>,
+) -> Result<Option<i64>, String> {
+    let (google_account_id, sub_email): (Option<i64>, Option<String>) = conn
+        .query_row(
+            "SELECT google_account_id, account_email FROM ai_subscriptions WHERE id = ?1",
+            [subscription_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    if let Some(aid) = google_account_id {
+        let linked_email: Option<String> = conn
+            .query_row(
+                "SELECT email FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+                [aid],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ref acc_email) = linked_email {
+            // 仅当 OAuth 令牌邮箱为空或与关联账号邮箱一致时才回写，严防跨账号串号污染
+            if token_email_matches_account(token_email, acc_email) {
+                return Ok(Some(aid));
+            }
+        }
+    }
+
+    // 存在明确 token_email 时仅按 token_email 精准匹配，不再用可能失配的 sub_email 猜账号
+    let candidates: Vec<Option<&str>> = if token_email.map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        vec![token_email]
+    } else {
+        vec![sub_email.as_deref()]
+    };
+    for candidate in candidates {
+        if let Some(email) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM accounts WHERE LOWER(TRIM(email)) = LOWER(?1) AND deleted_at IS NULL LIMIT 1",
+                    [email],
+                    |r| r.get(0),
+                )
+                .ok();
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 双向联动：账号库探测 Gemini/反重力后，仅同步更新当前仍处于已连接态且邮箱一致的 Gemini AI 订阅
+pub fn sync_ai_subscriptions_from_account_probe(
+    conn: &Connection,
+    account_id: i64,
+    updated_tokens: &crate::ai_quota::StoredOAuthTokens,
+    usage_res: Result<&crate::ai_quota::NormalizedUsage, &str>,
+) -> Result<(), String> {
+    let account = crate::database::get_account_by_id(conn, account_id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, oauth_token_json FROM ai_subscriptions
+             WHERE LOWER(COALESCE(oauth_provider, '')) = 'gemini'
+               AND oauth_token_json IS NOT NULL AND TRIM(oauth_token_json) != ''
+               AND (google_account_id = ?1 OR LOWER(TRIM(COALESCE(account_email, ''))) = LOWER(TRIM(?2)))",
+        )
+        .map_err(|e| e.to_string())?;
+    let subs: Vec<(i64, String)> = stmt
+        .query_map(params![account_id, account.email], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    for (sub_id, existing_raw) in subs {
+        // 若该订阅已存其他邮箱的令牌，绝不覆盖
+        let existing_matches = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&existing_raw)
+            .ok()
+            .map(|tok| token_email_matches_account(tok.email.as_deref(), &account.email))
+            .unwrap_or(true);
+        if !existing_matches {
+            continue;
+        }
+        let _ = save_ai_usage_result(conn, sub_id, updated_tokens, usage_res);
+    }
+    Ok(())
+}
+
+/// 双向联动：AI 订阅页刷新 Gemini 额度后，同步回写关联谷歌账号的探针状态与四档权益
+pub fn sync_account_probe_from_ai_subscription(
+    conn: &Connection,
+    subscription_id: i64,
+    updated_tokens: &crate::ai_quota::StoredOAuthTokens,
+    patch: &AccountAntigravityPatch,
+    err_msg: Option<&str>,
+) -> Result<Option<i64>, String> {
+    let Some(account_id) =
+        find_linked_google_account_for_ai_sub(conn, subscription_id, updated_tokens.email.as_deref())?
+    else {
+        return Ok(None);
+    };
+    // 不把 AI 订阅令牌拷贝写入 account_probes.gemini_oauth_json，保持继承关系清晰，
+    // 防止后续断开 AI 订阅 OAuth 时在账号侧残留旧令牌。
+    let _ = save_account_antigravity_result(conn, account_id, None, patch, err_msg)?;
+    Ok(Some(account_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3517,5 +4424,422 @@ mod tests {
             .unwrap();
         assert_eq!(g1_renamed.as_deref(), Some("AI 会员"));
         assert_eq!(g3_renamed.as_deref(), Some("AI 会员"));
+    }
+
+    #[test]
+    fn test_account_probes_crud_manual_lock_email_change_backup_and_ai_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_temp_db(tmp.path());
+
+        let acc = crate::database::create_account(
+            &conn,
+            &crate::database::AccountInput {
+                email: "probe-user@gmail.com".to_string(),
+                password: "pw".to_string(),
+                recovery: None,
+                phone: None,
+                secret: None,
+                sms_url: None,
+                reg_year: None,
+                country: None,
+                group_name: None,
+                remark: None,
+                status: None,
+            },
+        )
+        .unwrap();
+
+        let tok = crate::ai_quota::StoredOAuthTokens {
+            access_token: "ya29.secret-access-token".to_string(),
+            refresh_token: Some("1//secret-refresh-token".to_string()),
+            id_token: None,
+            token_expires_at: "2030-01-01T00:00:00Z".to_string(),
+            account_id: "sub-123".to_string(),
+            email: Some("probe-user@gmail.com".to_string()),
+            plan: Some("Google AI Ultra".to_string()),
+            oauth_client_id: Some("cid".to_string()),
+            project_id: None,
+            is_gcp_tos: None,
+        };
+
+        // 1. 保存 OAuth 令牌并验证前端视图 JSON 绝不泄露明文 token
+        let view = save_account_oauth_tokens(&conn, acc.id, "gemini", &tok).unwrap();
+        assert!(view.has_gemini_oauth);
+        assert!(!view.gemini_oauth_inherited);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("secret-access-token"));
+        assert!(!serialized.contains("secret-refresh-token"));
+
+        // 2. 自动同步识别结果到 accounts.status，并记入历史
+        let patch = AccountAntigravityPatch {
+            detected_status: Some("ultra".to_string()),
+            detected_tier_id: Some("g1-ultra-tier".to_string()),
+            detected_tier_name: Some("Google AI Ultra".to_string()),
+            detected_credits: Some(25000.0),
+            entitlement_source: Some("cloud_code_oauth".to_string()),
+            antigravity_status: "normal".to_string(),
+            antigravity_reason_code: None,
+            antigravity_message: None,
+            antigravity_action_url: None,
+            antigravity_checked_at: "2026-12-11T16:00:00Z".to_string(),
+        };
+        let after_probe = save_account_antigravity_result(&conn, acc.id, Some(&tok), &patch, None).unwrap();
+        assert_eq!(after_probe.antigravity_status, "normal");
+        assert_eq!(after_probe.detected_status.as_deref(), Some("ultra"));
+        let acc_after = crate::database::get_account_by_id(&conn, acc.id).unwrap();
+        assert_eq!(acc_after.status, "ultra");
+        let hist = crate::database::get_account_history(&conn, acc.id).unwrap();
+        assert!(hist.iter().any(|h| h.field_name == "status" && h.new_value.as_deref() == Some("ultra")));
+
+        // 3. 开启 respect_manual_status 并手动改状态后，再探测不覆盖手动状态，但一键应用可覆盖并解锁
+        save_account_probe_settings(
+            &conn,
+            &AccountProbeSettingsInput {
+                respect_manual_status: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let manual = crate::database::set_or_cycle_status(&conn, acc.id, Some("pro")).unwrap();
+        assert_eq!(manual.status, "pro");
+        let locked_view = get_account_probe_by_id(&conn, acc.id).unwrap();
+        assert!(locked_view.manual_status_locked);
+
+        let patch_ul = AccountAntigravityPatch {
+            detected_status: Some("ultra_lite".to_string()),
+            antigravity_status: "banned".to_string(),
+            antigravity_reason_code: Some("TOS_VIOLATION".to_string()),
+            antigravity_checked_at: "2026-12-11T16:05:00Z".to_string(),
+            ..Default::default()
+        };
+        let _ = save_account_antigravity_result(&conn, acc.id, None, &patch_ul, Some("banned")).unwrap();
+        assert_eq!(crate::database::get_account_by_id(&conn, acc.id).unwrap().status, "pro");
+
+        let (applied_acc, applied_probe) = apply_detected_account_status_manual(&conn, acc.id).unwrap();
+        assert_eq!(applied_acc.status, "ultra_lite");
+        assert!(!applied_probe.manual_status_locked);
+
+        // 4. 保存 Colab CU 并验证备份与恢复兼容
+        let _ = save_account_colab_result(
+            &conn,
+            acc.id,
+            None,
+            &AccountColabPatch {
+                colab_compute_units: Some(92.5),
+                colab_consumption_rate: Some(1.2),
+                colab_tier: Some("PRO".to_string()),
+                colab_source: Some("colab_oauth".to_string()),
+                colab_error: None,
+                colab_checked_at: "2026-12-11T16:06:00Z".to_string(),
+                clear_balance_on_error: false,
+            },
+        )
+        .unwrap();
+
+        let backup_dir = tmp.path().join("backups_check");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let backup_path = create_backup_in_dir_for_test(&conn, &backup_dir).unwrap();
+
+        // 5. 修改邮箱自动清理旧探针与令牌（防串号）
+        crate::database::update_account(
+            &conn,
+            acc.id,
+            &crate::database::AccountInput {
+                email: "renamed-other@gmail.com".to_string(),
+                password: "pw".to_string(),
+                recovery: None,
+                phone: None,
+                secret: None,
+                sms_url: None,
+                reg_year: None,
+                country: None,
+                group_name: None,
+                remark: None,
+                status: None,
+            },
+        )
+        .unwrap();
+        let cleared = get_account_probe_by_id(&conn, acc.id).unwrap();
+        assert!(!cleared.has_gemini_oauth);
+        assert_eq!(cleared.antigravity_status, "unknown");
+        assert_eq!(cleared.colab_compute_units, None);
+
+        // 6. 从备份恢复，account_probes 与 Colab CU 完整还原
+        restore_from_file_for_test(&conn, &backup_path).unwrap();
+        let restored = get_account_probe_by_id(&conn, acc.id).unwrap();
+        assert!(restored.has_gemini_oauth);
+        assert_eq!(restored.antigravity_status, "banned");
+        assert_eq!(restored.colab_compute_units, Some(92.5));
+
+        // 7. 双向联动：关联 AI 订阅刷新同步回写账号探针
+        let sub = create_ai_subscription(
+            &conn,
+            &AiSubscriptionInput {
+                name: "Gemini Ultra".to_string(),
+                provider: "Google".to_string(),
+                plan: None,
+                account_email: Some("probe-user@gmail.com".to_string()),
+                key_hint: None,
+                billing_amount: None,
+                billing_currency: None,
+                billing_cycle: None,
+                renews_at: None,
+                google_account_id: Some(acc.id),
+                payment_card_id: None,
+                oauth_provider: Some("gemini".to_string()),
+                tags: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+        let synced_id = sync_account_probe_from_ai_subscription(
+            &conn,
+            sub.id,
+            &tok,
+            &AccountAntigravityPatch {
+                detected_status: Some("ultra".to_string()),
+                antigravity_status: "normal".to_string(),
+                antigravity_checked_at: "2026-12-11T16:10:00Z".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(synced_id, Some(acc.id));
+        assert_eq!(crate::database::get_account_by_id(&conn, acc.id).unwrap().status, "ultra");
+        assert_eq!(get_account_probe_by_id(&conn, acc.id).unwrap().antigravity_status, "normal");
+    }
+
+    #[test]
+    fn test_bidirectional_ai_sync_blocks_cross_account_pollution_and_disconnected_resurrection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_temp_db(tmp.path());
+
+        let alice = crate::database::create_account(
+            &conn,
+            &crate::database::AccountInput {
+                email: "alice@gmail.com".to_string(),
+                password: "pw".to_string(),
+                recovery: None,
+                phone: None,
+                secret: None,
+                sms_url: None,
+                reg_year: None,
+                country: None,
+                group_name: None,
+                remark: None,
+                status: None,
+            },
+        )
+        .unwrap();
+
+        let sub = create_ai_subscription(
+            &conn,
+            &AiSubscriptionInput {
+                name: "Linked Sub".to_string(),
+                provider: "Google".to_string(),
+                plan: None,
+                account_email: Some("alice@gmail.com".to_string()),
+                key_hint: None,
+                billing_amount: None,
+                billing_currency: None,
+                billing_cycle: None,
+                renews_at: None,
+                google_account_id: Some(alice.id),
+                payment_card_id: None,
+                oauth_provider: Some("gemini".to_string()),
+                tags: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        let bob_tok = crate::ai_quota::StoredOAuthTokens {
+            access_token: "bob-access".to_string(),
+            refresh_token: Some("bob-refresh".to_string()),
+            id_token: None,
+            token_expires_at: "2030-01-01T00:00:00Z".to_string(),
+            account_id: "bob-sub".to_string(),
+            email: Some("bob@gmail.com".to_string()),
+            plan: Some("Google AI Ultra".to_string()),
+            oauth_client_id: Some("cid".to_string()),
+            project_id: None,
+            is_gcp_tos: None,
+        };
+        save_ai_oauth_tokens(&conn, sub.id, "gemini", &bob_tok).unwrap();
+
+        // 1. 订阅实际授权邮箱为 bob@gmail.com 时，绝不复用或回写到 alice@gmail.com
+        assert!(resolve_account_gemini_tokens(&conn, alice.id).unwrap().is_none());
+        let synced = sync_account_probe_from_ai_subscription(
+            &conn,
+            sub.id,
+            &bob_tok,
+            &AccountAntigravityPatch {
+                detected_status: Some("ultra".to_string()),
+                antigravity_status: "banned".to_string(),
+                antigravity_checked_at: "2026-12-11T17:00:00Z".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(synced, None);
+        assert_eq!(crate::database::get_account_by_id(&conn, alice.id).unwrap().status, "inactive");
+
+        // 2. 用户手动断开订阅 OAuth 后，探测 alice 账号绝不把已断开的订阅静默重连
+        disconnect_ai_oauth(&conn, sub.id).unwrap();
+        let alice_tok = crate::ai_quota::StoredOAuthTokens {
+            email: Some("alice@gmail.com".to_string()),
+            ..bob_tok.clone()
+        };
+        sync_ai_subscriptions_from_account_probe(&conn, alice.id, &alice_tok, Err("err")).unwrap();
+        let sub_after = get_ai_subscription_by_id(&conn, sub.id).unwrap();
+        assert!(!sub_after.oauth_connected);
+    }
+
+    #[test]
+    fn test_downgrade_clears_stale_credits_and_simultaneous_email_status_edit_keeps_manual_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_temp_db(tmp.path());
+
+        let acc = crate::database::create_account(
+            &conn,
+            &crate::database::AccountInput {
+                email: "tier-owner@gmail.com".to_string(),
+                password: "pw".to_string(),
+                recovery: None,
+                phone: None,
+                secret: None,
+                sms_url: None,
+                reg_year: None,
+                country: None,
+                group_name: None,
+                remark: None,
+                status: Some("inactive".to_string()),
+            },
+        )
+        .unwrap();
+
+        // 1. 先识别为 Ultra + 25000 积分
+        let ultra_patch = AccountAntigravityPatch {
+            detected_status: Some("ultra".to_string()),
+            detected_tier_id: Some("g1-ultra-tier".to_string()),
+            detected_tier_name: Some("Google AI Ultra".to_string()),
+            detected_credits: Some(25000.0),
+            entitlement_source: Some("cloud_code_oauth".to_string()),
+            antigravity_status: "normal".to_string(),
+            antigravity_checked_at: "2026-12-12T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let p1 = save_account_antigravity_result(&conn, acc.id, None, &ultra_patch, None).unwrap();
+        assert_eq!(p1.detected_credits, Some(25000.0));
+        assert_eq!(p1.detected_tier_name.as_deref(), Some("Google AI Ultra"));
+
+        // 2. 账号降级为不含 credits/name 的普通档位：旧 25000 积分和 Ultra 名称必须被清除
+        let free_patch = AccountAntigravityPatch {
+            detected_status: Some("inactive".to_string()),
+            detected_tier_id: Some("free-tier".to_string()),
+            detected_tier_name: None,
+            detected_credits: None,
+            entitlement_source: Some("cloud_code_oauth".to_string()),
+            antigravity_status: "normal".to_string(),
+            antigravity_checked_at: "2026-12-12T01:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let p2 = save_account_antigravity_result(&conn, acc.id, None, &free_patch, None).unwrap();
+        assert_eq!(p2.detected_status.as_deref(), Some("inactive"));
+        assert_eq!(p2.detected_tier_id.as_deref(), Some("free-tier"));
+        assert_eq!(p2.detected_tier_name, None);
+        assert_eq!(p2.detected_credits, None);
+
+        // 3. 网络错误未识别到档位（detected_status = None）时，保留上次识别的档位信息
+        let err_patch = AccountAntigravityPatch {
+            detected_status: None,
+            antigravity_status: "error".to_string(),
+            antigravity_checked_at: "2026-12-12T01:05:00Z".to_string(),
+            ..Default::default()
+        };
+        let p3 = save_account_antigravity_result(&conn, acc.id, None, &err_patch, Some("timeout")).unwrap();
+        assert_eq!(p3.detected_status.as_deref(), Some("inactive"));
+        assert_eq!(p3.detected_tier_id.as_deref(), Some("free-tier"));
+
+        // 4. 同时修改邮箱与状态时，先清旧探针再打 manual_status_locked = 1，不能被清表抹掉
+        save_account_probe_settings(
+            &conn,
+            &AccountProbeSettingsInput {
+                respect_manual_status: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::database::update_account(
+            &conn,
+            acc.id,
+            &crate::database::AccountInput {
+                email: "renamed-owner@gmail.com".to_string(),
+                password: "pw".to_string(),
+                recovery: None,
+                phone: None,
+                secret: None,
+                sms_url: None,
+                reg_year: None,
+                country: None,
+                group_name: None,
+                remark: None,
+                status: Some("pro".to_string()),
+            },
+        )
+        .unwrap();
+        let after_edit = get_account_probe_by_id(&conn, acc.id).unwrap();
+        assert!(after_edit.manual_status_locked);
+        assert_eq!(after_edit.detected_status, None);
+        assert_eq!(after_edit.antigravity_status, "unknown");
+
+        // 新一次自动探测不能覆写刚才手动设定的 pro 状态
+        let _ = save_account_antigravity_result(&conn, acc.id, None, &ultra_patch, None).unwrap();
+        assert_eq!(crate::database::get_account_by_id(&conn, acc.id).unwrap().status, "pro");
+
+        // 5. AI 订阅刷新回写关联账号时不复制 token 到 account_probes，断开订阅即断开继承
+        let sub = create_ai_subscription(
+            &conn,
+            &AiSubscriptionInput {
+                name: "Sync Sub".to_string(),
+                provider: "Google".to_string(),
+                plan: None,
+                account_email: Some("renamed-owner@gmail.com".to_string()),
+                key_hint: None,
+                billing_amount: None,
+                billing_currency: None,
+                billing_cycle: None,
+                renews_at: None,
+                google_account_id: Some(acc.id),
+                payment_card_id: None,
+                oauth_provider: Some("gemini".to_string()),
+                tags: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+        let sub_tok = crate::ai_quota::StoredOAuthTokens {
+            access_token: "sub-acc".to_string(),
+            refresh_token: Some("sub-ref".to_string()),
+            id_token: None,
+            token_expires_at: "2030-01-01T00:00:00Z".to_string(),
+            account_id: "sub-id".to_string(),
+            email: Some("renamed-owner@gmail.com".to_string()),
+            plan: None,
+            oauth_client_id: None,
+            project_id: None,
+            is_gcp_tos: None,
+        };
+        save_ai_oauth_tokens(&conn, sub.id, "gemini", &sub_tok).unwrap();
+        let synced = sync_account_probe_from_ai_subscription(&conn, sub.id, &sub_tok, &ultra_patch, None).unwrap();
+        assert_eq!(synced, Some(acc.id));
+        assert!(!has_own_account_oauth_token(&conn, acc.id, "gemini"));
+        let p_sync = get_account_probe_by_id(&conn, acc.id).unwrap();
+        assert!(p_sync.has_gemini_oauth);
+        assert!(p_sync.gemini_oauth_inherited);
+        disconnect_ai_oauth(&conn, sub.id).unwrap();
+        assert!(!get_account_probe_by_id(&conn, acc.id).unwrap().has_gemini_oauth);
     }
 }

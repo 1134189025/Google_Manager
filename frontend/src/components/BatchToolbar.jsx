@@ -15,11 +15,17 @@ const BatchToolbar = ({
     onBatchDelete,
     onBatchClearBrowserCache,
     onBatchResetBrowser,
+    onBatchProbe,
+    onBatchProbeWithBrowser,
+    batchProbeProgress,
+    onCancelBatchProbe,
     onClearSelection,
 }) => {
-    if (selectedCount === 0) return null;
+    const isProbingBatch = Boolean(batchProbeProgress?.running);
+    if (selectedCount === 0 && !isProbingBatch) return null;
 
-    const btnClass = `gbtn ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`;
+    const busy = Boolean(isBatchProcessing || isProbingBatch);
+    const btnClass = `gbtn ${busy ? 'opacity-50 cursor-not-allowed' : ''}`;
     const preventFocusLoss = (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -34,14 +40,18 @@ const BatchToolbar = ({
         >
             <div className="floatbar-row floatbar-row-head">
                 <div className="floatbar-group">
-                    <span className="count">已选中 {selectedCount} 个账号</span>
+                    <span className="count">
+                        {isProbingBatch
+                            ? `批量检测中 ${batchProbeProgress.current}/${batchProbeProgress.total}${batchProbeProgress.allowBrowserFallback ? '（含无头兜底）' : '（纯 OAuth）'}`
+                            : `已选中 ${selectedCount} 个账号`}
+                    </span>
 
-                    {canSelectAllCurrentResult && (
+                    {!isProbingBatch && canSelectAllCurrentResult && (
                         <button
                             type="button"
                             onClick={onSelectAllCurrentResult}
                             onMouseDown={preventFocusLoss}
-                            disabled={isBatchProcessing}
+                            disabled={busy}
                             className={btnClass}
                             title={`一键选中当前结果全部 ${totalResultCount} 个账号`}
                         >
@@ -52,12 +62,25 @@ const BatchToolbar = ({
                 </div>
 
                 <div className="floatbar-group">
+                    {isProbingBatch && onCancelBatchProbe && (
+                        <button
+                            type="button"
+                            onClick={onCancelBatchProbe}
+                            onMouseDown={preventFocusLoss}
+                            className="gbtn danger"
+                            title="立即停止剩余账号的批量检测"
+                        >
+                            <FluentIcon name="dismiss" size={14} />
+                            <span>停止检测</span>
+                        </button>
+                    )}
+
                     <button
                         type="button"
                         onClick={onBatchDelete}
                         onMouseDown={preventFocusLoss}
-                        disabled={isBatchProcessing}
-                        className={`gbtn danger ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        disabled={busy}
+                        className={`gbtn danger ${busy ? 'opacity-50 cursor-not-allowed' : ''}`}
                         title="删除选中的账号"
                     >
                         <FluentIcon name="trash" size={15} />
@@ -68,7 +91,7 @@ const BatchToolbar = ({
                         type="button"
                         onClick={onClearSelection}
                         onMouseDown={preventFocusLoss}
-                        disabled={isBatchProcessing}
+                        disabled={busy}
                         className={btnClass}
                         title="取消选择"
                     >
@@ -85,7 +108,7 @@ const BatchToolbar = ({
                     type="button"
                     onClick={() => onBatchEdit('groupName', '分类 / 标签')}
                     onMouseDown={preventFocusLoss}
-                    disabled={isBatchProcessing}
+                    disabled={busy}
                     className={btnClass}
                     title="为选中账号设置标签"
                 >
@@ -97,7 +120,7 @@ const BatchToolbar = ({
                     type="button"
                     onClick={() => onBatchEdit('phone', '手机号')}
                     onMouseDown={preventFocusLoss}
-                    disabled={isBatchProcessing}
+                    disabled={busy}
                     className={btnClass}
                     title="为选中账号设置手机号"
                 >
@@ -109,7 +132,7 @@ const BatchToolbar = ({
                     type="button"
                     onClick={() => onBatchEdit('country', '国家')}
                     onMouseDown={preventFocusLoss}
-                    disabled={isBatchProcessing}
+                    disabled={busy}
                     className={btnClass}
                     title="为选中账号设置国家"
                 >
@@ -121,7 +144,7 @@ const BatchToolbar = ({
                     type="button"
                     onClick={() => onBatchEdit('regYear', '注册年份')}
                     onMouseDown={preventFocusLoss}
-                    disabled={isBatchProcessing}
+                    disabled={busy}
                     className={btnClass}
                     title="为选中账号设置注册年份"
                 >
@@ -129,12 +152,40 @@ const BatchToolbar = ({
                     <span>批量设置年份</span>
                 </button>
 
+                {onBatchProbe && (
+                    <button
+                        type="button"
+                        onClick={onBatchProbe}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="仅走纯 OAuth 零压力通道串行检测权益、反重力与已授权 Colab（不拉起无头浏览器）"
+                    >
+                        <FluentIcon name="sparkle" size={15} />
+                        <span>批量检测</span>
+                    </button>
+                )}
+
+                {onBatchProbeWithBrowser && (
+                    <button
+                        type="button"
+                        onClick={onBatchProbeWithBrowser}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="批量检测并允许对未授权 Colab OAuth 的账号串行启用独立浏览器无头兜底（全局单实例）"
+                    >
+                        <FluentIcon name="sync" size={15} />
+                        <span>含无头测 Colab</span>
+                    </button>
+                )}
+
                 {onBatchClearBrowserCache && (
                     <button
                         type="button"
                         onClick={onBatchClearBrowserCache}
                         onMouseDown={preventFocusLoss}
-                        disabled={isBatchProcessing}
+                        disabled={busy}
                         className={btnClass}
                         title="清理选中账号的浏览器缓存（不影响登录状态，运行中的会跳过）"
                     >
@@ -148,8 +199,8 @@ const BatchToolbar = ({
                         type="button"
                         onClick={onBatchResetBrowser}
                         onMouseDown={preventFocusLoss}
-                        disabled={isBatchProcessing}
-                        className={`gbtn danger ${isBatchProcessing ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        disabled={busy}
+                        className={`gbtn danger ${busy ? 'opacity-50 cursor-not-allowed' : ''}`}
                         title="完全重置选中账号的独立浏览器（清空登录态、Cookie、扩展与全部本地数据；运行中的将自动关闭）"
                     >
                         <FluentIcon name="refresh" size={15} />

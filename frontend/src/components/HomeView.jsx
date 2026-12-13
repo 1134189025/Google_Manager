@@ -64,6 +64,7 @@ const HomeView = ({
     accounts = [],
     accountCategories = [],
     browserStatuses = {},
+    accountProbes = {},
     overview = null,
     fxInfo = null,
     onRefreshFxRate,
@@ -95,11 +96,16 @@ const HomeView = ({
         let ultraLiteCount = 0;
         let ultraCount = 0;
         let smsCount = 0;
+        let agyIssueCount = 0;
         for (const acc of accounts) {
             if (acc.status === 'pro') proCount += 1;
             else if (acc.status === 'ultra_lite') ultraLiteCount += 1;
             else if (acc.status === 'ultra') ultraCount += 1;
             if (acc.smsUrl && String(acc.smsUrl).trim()) smsCount += 1;
+            const probeStatus = accountProbes?.[acc.id]?.antigravityStatus;
+            if (probeStatus === 'banned' || probeStatus === 'verify_required') {
+                agyIssueCount += 1;
+            }
         }
         const runningAccounts = accounts.filter(acc => browserStatuses[acc.email] === 'running');
         return {
@@ -108,10 +114,11 @@ const HomeView = ({
             ultraLite: ultraLiteCount,
             ultra: ultraCount,
             sms: smsCount,
+            agyIssues: agyIssueCount,
             runningAccounts,
             runningCount: runningAccounts.length,
         };
-    }, [accounts, browserStatuses]);
+    }, [accounts, browserStatuses, accountProbes]);
 
     const recentAccounts = useMemo(() => {
         if (accounts.length === 0) return [];
@@ -150,7 +157,10 @@ const HomeView = ({
                 icon: 'people',
                 value: String(stats.total),
                 unit: '个',
-                sub: `Pro ${stats.pro} · 接码 ${stats.sms}`,
+                sub: stats.agyIssues > 0
+                    ? `Pro ${stats.pro} · 接码 ${stats.sms} · 反重力异常 ${stats.agyIssues}`
+                    : `Pro ${stats.pro} · 接码 ${stats.sms}`,
+                warn: stats.agyIssues > 0,
                 brands: ['google', 'gmail'],
                 onClick: () => (onNavigateList ? onNavigateList() : onNavigate?.('list')),
             },
@@ -230,6 +240,7 @@ const HomeView = ({
             stats.total,
             stats.pro,
             stats.sms,
+            stats.agyIssues,
             upcomingRenewals.length,
             pendingRemindersCount,
             overview?.aiSubscriptionsCount,

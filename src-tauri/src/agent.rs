@@ -636,6 +636,8 @@ pub struct SanitizedGoogleAccount {
     pub group_name: Option<String>,
     pub has_2fa: bool,
     pub has_sms_url: bool,
+    pub antigravity_status: Option<String>,
+    pub colab_compute_units: Option<f64>,
     pub updated_at: Option<String>,
 }
 
@@ -849,11 +851,15 @@ pub fn execute_search_assets(
     if wants("google") && total < MAX_RESULTS {
         let mut stmt = conn
             .prepare(
-                "SELECT id, email, status, reg_year, country, group_name,
-                        COALESCE(NULLIF(TRIM(secret), ''), '') != '' AS has_2fa,
-                        COALESCE(NULLIF(TRIM(sms_url), ''), '') != '' AS has_sms_url,
-                        updated_at
-                 FROM accounts WHERE deleted_at IS NULL ORDER BY id DESC",
+                "SELECT a.id, a.email, a.status, a.reg_year, a.country, a.group_name,
+                        COALESCE(NULLIF(TRIM(a.secret), ''), '') != '' AS has_2fa,
+                        COALESCE(NULLIF(TRIM(a.sms_url), ''), '') != '' AS has_sms_url,
+                        p.antigravity_status,
+                        p.colab_compute_units,
+                        a.updated_at
+                 FROM accounts a
+                 LEFT JOIN account_probes p ON p.account_id = a.id
+                 WHERE a.deleted_at IS NULL ORDER BY a.id DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -867,7 +873,9 @@ pub fn execute_search_assets(
                     group_name: r.get(5)?,
                     has_2fa: r.get::<_, i64>(6)? != 0,
                     has_sms_url: r.get::<_, i64>(7)? != 0,
-                    updated_at: r.get(8)?,
+                    antigravity_status: r.get(8)?,
+                    colab_compute_units: r.get(9)?,
+                    updated_at: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;

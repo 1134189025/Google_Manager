@@ -87,6 +87,42 @@ export const mockApi = {
       configured: false,
     },
   }),
+  // 账号自动检测 / OAuth 默认 mock，避免现有单测触发真实 Tauri 调用
+  openAccountBrowserUrl: vi.fn().mockResolvedValue({
+    success: true,
+    data: { action: 'launched', firstLaunch: false },
+  }),
+  getAccountProbes: vi.fn().mockResolvedValue({ success: true, data: [] }),
+  getAccountProbeSettings: vi.fn().mockResolvedValue({
+    success: true,
+    data: {
+      autoSyncStatus: true,
+      respectManualStatus: false,
+      openOauthInAccountBrowser: true,
+      batchDelayMs: 2000,
+      autoRefreshHours: 0,
+    },
+  }),
+  saveAccountProbeSettings: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  getColabOauthConfig: vi.fn().mockResolvedValue({
+    success: true,
+    data: { configured: false, source: '未配置', clientIdHint: null, hasClientSecret: false },
+  }),
+  saveColabOauthConfig: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  startAccountOauth: vi.fn().mockResolvedValue({
+    success: true,
+    data: { sessionId: 'sess-1', mode: 'loopback', authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth', redirectUri: 'http://localhost:1234/oauth2callback', manualCallback: false },
+  }),
+  getAccountOauthStatus: vi.fn().mockResolvedValue({
+    success: true,
+    data: { status: 'pending', error: '', subscriptionId: 0, accountId: 1 },
+  }),
+  completeAccountOauth: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  cancelAccountOauth: vi.fn().mockResolvedValue({ success: true }),
+  disconnectAccountOauth: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  probeAccount: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  applyDetectedAccountStatus: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  setAccountManualStatusLock: vi.fn().mockResolvedValue({ success: true, data: {} }),
 };
 
 export default mockApi;

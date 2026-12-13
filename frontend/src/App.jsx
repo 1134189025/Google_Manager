@@ -123,8 +123,34 @@ const AppShell = () => {
     const terminalTargetSeqRef = useRef(0);
     const [agentSettingsVersion, setAgentSettingsVersion] = useState(0);
     const [agentReloadVersion, setAgentReloadVersion] = useState(0);
+    const [probeVersion, setProbeVersion] = useState(0);
+    const [homeAccountProbes, setHomeAccountProbes] = useState({});
     const activeSearchRef = useRef(debouncedSearch);
     activeSearchRef.current = debouncedSearch;
+
+    const bumpProbeVersion = useCallback(() => {
+        setProbeVersion(v => v + 1);
+    }, []);
+
+    const refreshHomeAccountProbes = useCallback(async () => {
+        if (typeof api?.getAccountProbes !== 'function') return;
+        try {
+            const res = await api.getAccountProbes();
+            if (res?.success && Array.isArray(res.data)) {
+                const map = {};
+                for (const item of res.data) {
+                    if (item && item.accountId != null) map[item.accountId] = item;
+                }
+                setHomeAccountProbes(map);
+            }
+        } catch {
+            // 测试 mock 未提供探针接口时静默跳过
+        }
+    }, []);
+
+    useEffect(() => {
+        refreshHomeAccountProbes();
+    }, [refreshHomeAccountProbes, probeVersion, accounts.length]);
 
     const refreshOverview = useCallback(async () => {
         if (typeof api?.getWorkspaceOverview !== 'function') return;
@@ -571,6 +597,7 @@ const AppShell = () => {
 
             if (successCount > 0) {
                 await loadAccounts();
+                bumpProbeVersion();
                 showNotification(`已撤回 ${successCount} 个账号的删除`);
             } else {
                 showNotification('撤回失败', 'error');
@@ -591,6 +618,7 @@ const AppShell = () => {
                 setAccounts(prev => prev.map(acc =>
                     acc.id === id ? result.data : acc
                 ));
+                bumpProbeVersion();
             } else {
                 showNotification(result.message || '切换状态失败', 'error');
             }
@@ -640,11 +668,17 @@ const AppShell = () => {
         };
 
         try {
+            const prevEmail = String(editingAccount.email || '').trim().toLowerCase();
+            const nextEmail = String(updated.email || '').trim().toLowerCase();
+            const statusChanged = Boolean(updated.status && updated.status !== editingAccount.status);
             const result = await api.updateAccount(editingAccount.id, updated);
             if (result.success) {
                 setAccounts(accounts.map(acc =>
                     acc.id === editingAccount.id ? result.data : acc
                 ));
+                if (prevEmail !== nextEmail || statusChanged) {
+                    bumpProbeVersion();
+                }
                 showNotification('账号信息已更新');
             } else {
                 showNotification(result.message || '更新失败', 'error');
@@ -717,6 +751,9 @@ const AppShell = () => {
                 setAccounts(prevAccounts =>
                     prevAccounts.map(acc => (acc.id === id ? updatedAccount : acc))
                 );
+                if (field === 'email') {
+                    bumpProbeVersion();
+                }
                 showNotification(field + ' 已更新');
                 return true;
             } else {
@@ -757,6 +794,9 @@ const AppShell = () => {
                 setAccounts(prevAccounts =>
                     prevAccounts.map(acc => (acc.id === id ? updatedAccount : acc))
                 );
+                if (Object.prototype.hasOwnProperty.call(payload, 'email')) {
+                    bumpProbeVersion();
+                }
                 showNotification('账号信息已更新');
                 return true;
             }
@@ -851,6 +891,7 @@ const AppShell = () => {
                                 accounts={accounts}
                                 accountCategories={accountCategories}
                                 browserStatuses={homeBrowserStatuses}
+                                accountProbes={homeAccountProbes}
                                 overview={workspaceOverview}
                                 fxInfo={fxInfo}
                                 onRefreshFxRate={refreshFxRate}
@@ -893,6 +934,10 @@ const AppShell = () => {
                                 fxRate={fxInfo.rate}
                                 onNotify={showNotification}
                                 onOverviewChanged={refreshOverview}
+                                onGoogleAccountSynced={() => {
+                                    loadAccounts();
+                                    setProbeVersion(v => v + 1);
+                                }}
                             />
                         ) : view === 'servers' ? (
                             <ServersView
@@ -937,19 +982,24 @@ const AppShell = () => {
                                 onBatchDelete={handleBatchDelete}
                                 onInlineEdit={handleInlineEdit}
                                 onInlineEditMany={handleInlineEditMany}
-                                onRefreshAccounts={() => loadAccounts()}
+                                onRefreshAccounts={loadAccounts}
                                 loading={loading}
                                 onNotify={showNotification}
                                 openBrowserSettings={openBrowserSettings}
                                 browserStatusVersion={browserStatusVersion}
                                 onBrowserStateChanged={handleBrowserStateChanged}
+                                probeVersion={probeVersion}
+                                onProbeStateChanged={bumpProbeVersion}
                                 pendingAction={pendingListAction}
                                 onConsumePendingAction={consumePendingListAction}
                             />
                         ) : view === 'recycle' ? (
                             <RecycleView
                                 accountCategories={accountCategories}
-                                onRefreshAccounts={() => loadAccounts()}
+                                onRefreshAccounts={() => {
+                                    loadAccounts();
+                                    bumpProbeVersion();
+                                }}
                                 onNotify={showNotification}
                                 onNavigateList={() => navigateToView('list')}
                                 onBrowserStateChanged={handleBrowserStateChanged}
@@ -1054,6 +1104,7 @@ const AppShell = () => {
                     loadAccounts('');
                     refreshOverview();
                     refreshAccountCategories();
+                    bumpProbeVersion();
                     setAgentReloadVersion(v => v + 1);
                 }}
             />

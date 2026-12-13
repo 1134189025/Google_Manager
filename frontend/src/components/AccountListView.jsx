@@ -13,13 +13,21 @@ import useAccountSelection from '../hooks/useAccountSelection';
 import useTwoFA from '../hooks/useTwoFA';
 import useSmsCodes from '../hooks/useSmsCodes';
 import useBrowserStatus from '../hooks/useBrowserStatus';
+import useAccountProbes from '../hooks/useAccountProbes';
 import HistoryDrawer from './HistoryDrawer';
 import ExportDialog from './ExportDialog';
 import PromptDialog from './PromptDialog';
 import AccountCategoryDialog from './AccountCategoryDialog';
+import AccountProbeDialog from './AccountProbeDialog';
+import AccountProbeSettingsDialog from './AccountProbeSettingsDialog';
 import BatchToolbar from './BatchToolbar';
 import AccountTable from './AccountTable';
 import api from '../services/api';
+import {
+    computeProbeSortScore,
+    matchesProbeFilter,
+    PROBE_QUICK_FILTERS,
+} from '../utils/accountProbeUtils';
 import {
     getCategoryColorMeta,
     joinMultiValueLines,
@@ -154,10 +162,15 @@ const AccountListView = ({
     openBrowserSettings,
     browserStatusVersion = 0,
     onBrowserStateChanged,
+    probeVersion = 0,
+    onProbeStateChanged,
     pendingAction = null,
     onConsumePendingAction,
 }) => {
     const [sortConfig, setSortConfig] = useState({ key: null, direction: null });
+    const [probeFilter, setProbeFilter] = useState('all');
+    const [probeDialogAccountId, setProbeDialogAccountId] = useState(null);
+    const [probeSettingsOpen, setProbeSettingsOpen] = useState(false);
     const [inlineRecentValuesByField, setInlineRecentValuesByField] = useState(() => buildEmptyRecentValues());
     const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
     const searchInputRef = useRef(null);
@@ -248,8 +261,47 @@ const AccountListView = ({
         }
     }, [onNotify]);
 
+    const [isBatchProcessing, setIsBatchProcessing] = useState(false);
+    const isBatchProcessingRef = useRef(false);
+
+    const handleProbeAccountSynced = useCallback(() => {
+        onRefreshAccounts?.();
+        onProbeStateChanged?.();
+    }, [onRefreshAccounts, onProbeStateChanged]);
+
+    const accountProbes = useAccountProbes({
+        accounts: countSourceAccounts,
+        probeVersion,
+        onAccountSynced: handleProbeAccountSynced,
+        onNotify,
+        isBatchLocked: isBatchProcessing,
+    });
+
+    const probeFilterCounts = useMemo(() => {
+        const counts = {
+            all: accounts.length,
+            banned: 0,
+            verify_required: 0,
+            has_colab_cu: 0,
+            unprobed: 0,
+        };
+        for (const acc of accounts) {
+            const p = accountProbes.probesById[acc.id];
+            if (matchesProbeFilter(p, 'banned')) counts.banned += 1;
+            if (matchesProbeFilter(p, 'verify_required')) counts.verify_required += 1;
+            if (matchesProbeFilter(p, 'has_colab_cu')) counts.has_colab_cu += 1;
+            if (matchesProbeFilter(p, 'unprobed')) counts.unprobed += 1;
+        }
+        return counts;
+    }, [accounts, accountProbes.probesById]);
+
+    const probeFilteredAccounts = useMemo(() => {
+        if (!probeFilter || probeFilter === 'all') return accounts;
+        return accounts.filter(acc => matchesProbeFilter(accountProbes.probesById[acc.id], probeFilter));
+    }, [accounts, accountProbes.probesById, probeFilter]);
+
     const sortedAccounts = useMemo(() => {
-        if (!sortConfig.key || !sortConfig.direction) return accounts;
+        if (!sortConfig.key || !sortConfig.direction) return probeFilteredAccounts;
 
         const isEmpty = (value) => value === null || value === undefined || String(value).trim() === '';
         const compareNullableText = (a, b, direction) => {
@@ -263,7 +315,7 @@ const AccountListView = ({
         };
 
         const direction = sortConfig.direction;
-        const sorted = [...accounts].sort((a, b) => {
+        const sorted = [...probeFilteredAccounts].sort((a, b) => {
             switch (sortConfig.key) {
                 case 'id': {
                     const aId = Number(a.id) || 0;
@@ -294,6 +346,11 @@ const AccountListView = ({
                     const bStatus = ACCOUNT_STATUS_RANK[b.status] ?? -1;
                     return direction === 'asc' ? aStatus - bStatus : bStatus - aStatus;
                 }
+                case 'probe': {
+                    const aScore = computeProbeSortScore(accountProbes.probesById[a.id]);
+                    const bScore = computeProbeSortScore(accountProbes.probesById[b.id]);
+                    return direction === 'asc' ? aScore - bScore : bScore - aScore;
+                }
                 case 'createdAt': {
                     const aTs = Date.parse(a.createdAt || '');
                     const bTs = Date.parse(b.createdAt || '');
@@ -312,7 +369,7 @@ const AccountListView = ({
         });
 
         return sorted;
-    }, [accounts, sortConfig]);
+    }, [probeFilteredAccounts, sortConfig, accountProbes.probesById]);
 
     const pagination = usePagination(sortedAccounts, 100);
 
@@ -335,8 +392,6 @@ const AccountListView = ({
     const openingBrowserIdsRef = useRef(new Set());
     const [resettingBrowserIds, setResettingBrowserIds] = useState(() => new Set());
     const resettingBrowserIdsRef = useRef(new Set());
-    const [isBatchProcessing, setIsBatchProcessing] = useState(false);
-    const isBatchProcessingRef = useRef(false);
     const savingInlineEditCountRef = useRef(new Map());
     const inlineEditRef = useRef({ editingCell: null, cancelEdit: null });
     const lastBrowserStatusVersionRef = useRef(browserStatusVersion);
@@ -741,9 +796,9 @@ const AccountListView = ({
     );
 
     const normalizedSearchKeyword = (search || '').trim();
-    const hasGroupNameFilter = Boolean(groupFilter);
+    const hasGroupNameFilter = Boolean(groupFilter) || probeFilter !== 'all';
     const selectedAccountIds = Array.from(selection.selectedIds);
-    const selectedAccountsForExport = accounts.filter(account => selection.selectedIds.has(account.id));
+    const selectedAccountsForExport = probeFilteredAccounts.filter(account => selection.selectedIds.has(account.id));
 
     const getCurrentExportMode = useCallback(() => {
         if (selectedAccountIds.length > 0) return 'selected';
@@ -757,7 +812,7 @@ const AccountListView = ({
         }
         if (mode === 'filtered') {
             if (hasGroupNameFilter) {
-                return { accountIds: accounts.map(a => a.id), searchParam: null };
+                return { accountIds: probeFilteredAccounts.map(a => a.id), searchParam: null };
             }
             return {
                 accountIds: null,
@@ -769,13 +824,13 @@ const AccountListView = ({
 
     const exportScopeCounts = {
         selected: selectedAccountIds.length,
-        filtered: accounts.length,
+        filtered: probeFilteredAccounts.length,
         all: accounts.length,
     };
 
     const previewAccountsForExport = exportDialog.mode === 'selected'
         ? selectedAccountsForExport
-        : accounts;
+        : probeFilteredAccounts;
 
     useEffect(() => {
         selection.keepOnlyCurrentResultIds(currentResultAccountIds);
@@ -856,6 +911,81 @@ const AccountListView = ({
     const handleCloseCategoryDialog = useCallback(() => {
         setCategoryDialogOpen(false);
     }, []);
+
+    const handleQuickProbeAccount = useCallback(async (acc) => {
+        if (!acc || isBatchProcessingRef.current) return;
+        const probe = accountProbes.probesById[acc.id];
+        const hasAnyChannel = Boolean(
+            probe?.hasGeminiOauth
+            || probe?.hasColabOauth
+            || browserStatuses?.[acc.email] === 'created',
+        );
+        if (!hasAnyChannel) {
+            setProbeDialogAccountId(acc.id);
+            return;
+        }
+        await accountProbes.probeAccount(acc.id, { scope: 'all', allowBrowserFallback: true });
+        onProbeStateChanged?.();
+    }, [accountProbes, browserStatuses, onProbeStateChanged]);
+
+    const handleOpenProbeActionUrl = useCallback(async (acc, url) => {
+        if (!acc || !url) return;
+        const res = await api.openAccountBrowserUrl(acc.id, url);
+        if (!res?.success) {
+            const extRes = await api.openExternalUrl(url);
+            if (!extRes?.success) {
+                notifyError(res?.message || extRes?.message || '打开验证链接失败');
+            }
+        }
+    }, [notifyError]);
+
+    const handleBatchProbeOAuth = useCallback(async () => {
+        if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
+            return;
+        }
+        await accountProbes.probeBatch(selectedAccountIds, {
+            scope: 'all',
+            allowBrowserFallback: false,
+        });
+        onProbeStateChanged?.();
+    }, [accountProbes, onProbeStateChanged, selectedAccountIds]);
+
+    const handleBatchProbeWithBrowser = useCallback(async () => {
+        if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
+            return;
+        }
+        const headlessCount = selectedAccountIds.filter(
+            id => !accountProbes.probesById[id]?.hasColabOauth,
+        ).length;
+        const estMin = headlessCount * 3;
+        const estMax = headlessCount * 5;
+        const extraWarn = headlessCount > 10
+            ? `\n\n⚠️ 本次涉及 ${headlessCount} 个无头浏览器任务（超过 10 个），持续冷启可能带来较长时间的 CPU/磁盘负载，建议优先配置 Colab OAuth 或分批勾选。`
+            : '';
+        const ok = await confirmDialog(
+            headlessCount > 0
+                ? `本次选中的 ${selectedAccountIds.length} 个账号中，有 ${headlessCount} 个未授权 Colab OAuth，将按全局单实例串行启动无头浏览器探测 Colab 计算单元（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
+                : `选中的 ${selectedAccountIds.length} 个账号均已授权 Colab OAuth，将全部走零压力纯 OAuth 通道串行检测。确认继续？`,
+            { title: '批量检测（含无头浏览器兜底）', kind: headlessCount > 10 ? 'warning' : 'info' },
+        );
+        if (!ok) return;
+        await accountProbes.probeBatch(selectedAccountIds, {
+            scope: 'all',
+            allowBrowserFallback: true,
+        });
+        onProbeStateChanged?.();
+    }, [accountProbes, onProbeStateChanged, selectedAccountIds]);
+
+    const probeDialogAccount = useMemo(
+        () => countSourceAccounts.find(a => a.id === probeDialogAccountId) || null,
+        [countSourceAccounts, probeDialogAccountId],
+    );
+
+    const handleDialogProbeAccount = useCallback(async (id, opts) => {
+        const res = await accountProbes.probeAccount(id, opts);
+        onProbeStateChanged?.();
+        return res;
+    }, [accountProbes.probeAccount, onProbeStateChanged]);
 
     useEffect(() => {
         if (!batchCategoryModal) return undefined;
@@ -1256,6 +1386,15 @@ const AccountListView = ({
                         <GlassButton
                             glass
                             pill
+                            onClick={() => setProbeSettingsOpen(true)}
+                            title="配置账号自动检测、OAuth 凭据与状态同步策略"
+                        >
+                            <FluentIcon name="settings" size={16} />
+                            <span>检测设置</span>
+                        </GlassButton>
+                        <GlassButton
+                            glass
+                            pill
                             onClick={handleOpenExportDialog}
                             title="导出账号为文本文件"
                         >
@@ -1355,6 +1494,28 @@ const AccountListView = ({
                     )}
                 </div>
 
+                {/* 健康与权益快捷筛选条 */}
+                <div className="gm-filter-strip" role="group" aria-label="检测状态快捷筛选">
+                    {PROBE_QUICK_FILTERS.map(item => {
+                        const active = probeFilter === item.id;
+                        const count = probeFilterCounts[item.id] ?? 0;
+                        return (
+                            <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                    setProbeFilter(active && item.id !== 'all' ? 'all' : item.id);
+                                    pagination.resetPage();
+                                }}
+                                className={`gm-filter-pill inline-flex items-center gap-1.5 ${active ? 'is-active' : ''}`}
+                            >
+                                <span>{item.label}</span>
+                                <span className="font-mono text-[10.5px] opacity-70">{count}</span>
+                            </button>
+                        );
+                    })}
+                </div>
+
                 {/* 表格 */}
                 <AccountTable
                     paginatedData={pagination.paginatedData}
@@ -1434,15 +1595,20 @@ const AccountListView = ({
                     browserStatuses={browserStatuses}
                     openingBrowserIds={openingBrowserIds}
                     resettingBrowserIds={resettingBrowserIds}
-                    isBatchProcessing={isBatchProcessing}
+                    isBatchProcessing={isBatchProcessing || accountProbes.batchProgress.running}
                     onOpenBrowser={handleOpenBrowser}
                     onResetBrowser={handleResetBrowser}
                     categoryColorMap={categoryColorMap}
                     knownCategoryNames={knownCategoryNames}
+                    accountProbes={accountProbes.probesById}
+                    probingIds={accountProbes.probingIds}
+                    onProbeAccount={handleQuickProbeAccount}
+                    onOpenProbeDialog={(acc) => setProbeDialogAccountId(acc.id)}
+                    onOpenProbeActionUrl={handleOpenProbeActionUrl}
                 />
 
                 {/* 分页 */}
-                {!loading && accounts.length > 0 && (
+                {!loading && probeFilteredAccounts.length > 0 && (
                     <Pagination
                         currentPage={pagination.currentPage}
                         totalPages={pagination.totalPages}
@@ -1467,8 +1633,14 @@ const AccountListView = ({
                 onBatchDelete={handleBatchDelete}
                 onBatchClearBrowserCache={handleBatchClearBrowserCache}
                 onBatchResetBrowser={handleBatchResetBrowser}
+                onBatchProbe={handleBatchProbeOAuth}
+                onBatchProbeWithBrowser={handleBatchProbeWithBrowser}
+                batchProbeProgress={accountProbes.batchProgress}
+                onCancelBatchProbe={accountProbes.cancelBatchProbe}
                 onClearSelection={() => {
-                    if (!isBatchProcessingRef.current) selection.clearSelection();
+                    if (!isBatchProcessingRef.current && !accountProbes.batchProgress.running) {
+                        selection.clearSelection();
+                    }
                 }}
             />
 
@@ -1682,6 +1854,40 @@ const AccountListView = ({
                 onUpdateCategory={onUpdateCategory}
                 onDeleteCategory={onDeleteCategory}
                 onClose={handleCloseCategoryDialog}
+            />
+
+            {/* 单账号检测与授权详情弹窗 */}
+            <AccountProbeDialog
+                isOpen={Boolean(probeDialogAccount)}
+                account={probeDialogAccount}
+                probe={probeDialogAccount ? accountProbes.probesById[probeDialogAccount.id] : null}
+                probing={probeDialogAccount ? accountProbes.probingIds.has(probeDialogAccount.id) : false}
+                onProbeAccount={handleDialogProbeAccount}
+                onProbeUpdated={(updated) => {
+                    accountProbes.upsertProbe(updated);
+                    onProbeStateChanged?.();
+                }}
+                onAccountSynced={() => {
+                    onRefreshAccounts?.();
+                    onProbeStateChanged?.();
+                }}
+                onOpenSettings={() => {
+                    setProbeDialogAccountId(null);
+                    setProbeSettingsOpen(true);
+                }}
+                onNotify={onNotify}
+                onClose={() => setProbeDialogAccountId(null)}
+            />
+
+            {/* 账号自动检测全局设置弹窗 */}
+            <AccountProbeSettingsDialog
+                isOpen={probeSettingsOpen}
+                onSaved={(saved) => {
+                    accountProbes.setSettings(saved);
+                    onProbeStateChanged?.();
+                }}
+                onNotify={onNotify}
+                onClose={() => setProbeSettingsOpen(false)}
             />
         </>
     );

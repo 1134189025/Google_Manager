@@ -274,12 +274,16 @@ pub fn update_account(conn: &Connection, id: i64, input: &AccountInput) -> Resul
         .unchecked_transaction()
         .map_err(|e| format!("开启事务失败: {}", e))?;
     record_field_changes(&tx, id, &old, &new_account)?;
+    if !old.email.trim().eq_ignore_ascii_case(input.email.trim()) {
+        clear_account_probe_in_tx(&tx, id);
+    }
     if old.status != next_status {
         tx.execute(
             "INSERT INTO account_history (account_id, field_name, old_value, new_value) VALUES (?1, ?2, ?3, ?4)",
             params![id, "status", old.status, next_status],
         )
         .map_err(|e| e.to_string())?;
+        mark_manual_status_lock_in_tx(&tx, id);
     }
     tx.execute(
         "UPDATE accounts SET email = ?1, password = ?2, recovery = ?3, phone = ?4, secret = ?5, sms_url = ?6, reg_year = ?7, country = ?8, group_name = ?9, remark = ?10, status = ?11, updated_at = CURRENT_TIMESTAMP WHERE id = ?12 AND deleted_at IS NULL",
@@ -383,11 +387,44 @@ pub fn account_status_rank(status: &str) -> u8 {
     }
 }
 
-/// 切换或直接设置账号 status（inactive / pro / ultra_lite / ultra）
-pub fn set_or_cycle_status(
+fn has_account_probes_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='account_probes'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
+    if !has_account_probes_table(tx) {
+        return;
+    }
+    let _ = tx.execute(
+        "INSERT INTO account_probes (account_id, manual_status_locked, updated_at)
+         VALUES (?1, 1, CURRENT_TIMESTAMP)
+         ON CONFLICT(account_id) DO UPDATE SET manual_status_locked = 1, updated_at = CURRENT_TIMESTAMP",
+        [account_id],
+    );
+}
+
+fn clear_account_probe_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
+    if !has_account_probes_table(tx) {
+        return;
+    }
+    let _ = tx.execute(
+        "DELETE FROM account_probes WHERE account_id = ?1",
+        [account_id],
+    );
+}
+
+/// 内部切换或直接设置账号 status，可控制是否记录手动状态锁
+pub fn set_or_cycle_status_internal(
     conn: &Connection,
     id: i64,
     target_status: Option<&str>,
+    mark_manual_lock: bool,
 ) -> Result<Account, String> {
     let tx = conn
         .unchecked_transaction()
@@ -416,9 +453,55 @@ pub fn set_or_cycle_status(
             params![new_status, id],
         )
         .map_err(|e| e.to_string())?;
+        if mark_manual_lock {
+            mark_manual_status_lock_in_tx(&tx, id);
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     get_account_by_id(conn, id)
+}
+
+/// 切换或直接设置账号 status（inactive / pro / ultra_lite / ultra），视为手动操作并记录手动锁
+pub fn set_or_cycle_status(
+    conn: &Connection,
+    id: i64,
+    target_status: Option<&str>,
+) -> Result<Account, String> {
+    set_or_cycle_status_internal(conn, id, target_status, true)
+}
+
+/// 自动识别权益同步写入账号状态：尊重可选手动锁，不触发手动锁定，变更仍记录历史
+pub fn apply_detected_account_status(
+    conn: &Connection,
+    id: i64,
+    detected_status: &str,
+    respect_manual_lock: bool,
+) -> Result<bool, String> {
+    let normalized = normalize_account_status(detected_status)?;
+    if respect_manual_lock && has_account_probes_table(conn) {
+        let locked: i64 = conn
+            .query_row(
+                "SELECT COALESCE(manual_status_locked, 0) FROM account_probes WHERE account_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if locked != 0 {
+            return Ok(false);
+        }
+    }
+    let current: String = conn
+        .query_row(
+            "SELECT status FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if current == normalized {
+        return Ok(false);
+    }
+    let _ = set_or_cycle_status_internal(conn, id, Some(normalized), false)?;
+    Ok(true)
 }
 
 /// 切换 status（向后兼容包装：按 inactive -> pro -> ultra_lite -> ultra 循环）

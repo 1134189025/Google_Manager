@@ -497,4 +497,58 @@ describe('账号四档状态契约（toggleStatus / updateAccount）', () => {
     expect((preserveCall[1] as any).account.status).toBe('ultra');
     expect((preserveCall[1] as any).account.remark).toBe('仅更新备注');
   });
+
+  it('账号自动探测与账号级 OAuth 命令保持顶层 camelCase、嵌套 snake_case 约定', async () => {
+    const adapter = new TauriAdapter();
+
+    mockedInvoke.mockResolvedValueOnce({
+      probe: {
+        account_id: 9,
+        has_gemini_oauth: true,
+        antigravity_status: 'banned',
+        colab_compute_units: 88.5,
+      },
+      account: { id: 9, email: 'a@gmail.com', password: 'p', status: 'ultra_lite' },
+      status_synced: true,
+      warnings: [],
+    } as never);
+
+    const run = await adapter.probeAccount(9, { scope: 'all', allowBrowserFallback: false });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('probe_account', {
+      accountId: 9,
+      options: { scope: 'all', allow_browser_fallback: false },
+    });
+    expect(run.statusSynced).toBe(true);
+    expect(run.probe.antigravityStatus).toBe('banned');
+    expect(run.probe.colabComputeUnits).toBe(88.5);
+
+    mockedInvoke.mockResolvedValueOnce({
+      auto_sync_status: true,
+      respect_manual_status: true,
+      open_oauth_in_account_browser: true,
+      batch_delay_ms: 2500,
+      auto_refresh_hours: 24,
+    } as never);
+    const saved = await adapter.saveAccountProbeSettings({
+      respectManualStatus: true,
+      batchDelayMs: 2500,
+      autoRefreshHours: 24,
+    });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('save_account_probe_settings', {
+      settings: {
+        respect_manual_status: true,
+        batch_delay_ms: 2500,
+        auto_refresh_hours: 24,
+      },
+    });
+    expect(saved.autoRefreshHours).toBe(24);
+
+    mockedInvoke.mockResolvedValueOnce({ action: 'focused', first_launch: false } as never);
+    const opened = await adapter.openAccountBrowserUrl(9, 'https://accounts.google.com/verify');
+    expect(mockedInvoke).toHaveBeenLastCalledWith('open_account_browser_url', {
+      accountId: 9,
+      url: 'https://accounts.google.com/verify',
+    });
+    expect(opened.action).toBe('focused');
+  });
 });

@@ -287,10 +287,18 @@ pub fn save_gemini_oauth_config(
         (id, sec)
     };
 
+    let prev_client_id = database::get_setting(conn, SETTING_GEMINI_CLIENT_ID)?;
+    let used_raw_json = input
+        .raw_json
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let client_id_changed = prev_client_id.as_deref() != Some(client_id.as_str());
+
     database::set_setting(conn, SETTING_GEMINI_CLIENT_ID, Some(&client_id))?;
     if let Some(ref sec) = client_secret {
         database::set_setting(conn, SETTING_GEMINI_CLIENT_SECRET, Some(sec))?;
-    } else if input.client_secret.is_some() {
+    } else if used_raw_json || client_id_changed || input.client_secret.is_some() {
         database::set_setting(conn, SETTING_GEMINI_CLIENT_SECRET, None)?;
     }
 
@@ -392,6 +400,25 @@ pub fn get_provider_with_override(
                 usage_url: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
                 monthly_usage_url: None,
                 profile_url: Some("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"),
+            })
+        }
+        "colab" => {
+            let (client_id, client_secret, _source) = crate::colab_probe::resolve_colab_credentials(gemini_override)
+                .ok_or_else(|| {
+                    "COLAB_OAUTH_NOT_CONFIGURED:Colab OAuth 尚未配置凭据。可在「检测设置」粘贴 Colab OAuth Client ID / JSON，或安装 VS Code Colab 扩展自动发现；也可直接使用独立浏览器兜底探测。".to_string()
+                })?;
+            Ok(AiOAuthProvider {
+                mode: "loopback",
+                client_id,
+                client_secret,
+                authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+                token_url: "https://oauth2.googleapis.com/token",
+                redirect_uri: "http://localhost:0/oauth2callback",
+                scope: "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory",
+                userinfo_url: Some("https://openidconnect.googleapis.com/v1/userinfo"),
+                usage_url: "https://colab.pa.googleapis.com/v1/user-info",
+                monthly_usage_url: Some("https://colab.research.google.com/tun/m/ccu-info"),
+                profile_url: None,
             })
         }
         _ => Err("不支持的 AI 授权服务商".to_string()),
@@ -1060,12 +1087,22 @@ pub struct OAuthStatusInfo {
     pub status: String, // "pending" | "exchanging" | "connected" | "error" | "cancelled" | "expired"
     pub error: String,
     pub subscription_id: i64,
+    pub account_id: i64,
+}
+
+#[derive(Debug, Clone)]
+enum OAuthTarget {
+    Subscription(i64),
+    Account {
+        account_id: i64,
+        expected_email: String,
+    },
 }
 
 struct OAuthSession {
     provider: String,
     resolved_provider: AiOAuthProvider,
-    subscription_id: i64,
+    target: OAuthTarget,
     state: String,
     verifier: String,
     redirect_uri: String,
@@ -1093,23 +1130,42 @@ impl AiOAuthManager {
                 status: "expired".to_string(),
                 error: "授权会话不存在或已过期".to_string(),
                 subscription_id: 0,
+                account_id: 0,
             };
         };
         if sess.status == "pending" && sess.created_at.elapsed() > OAUTH_SESSION_TIMEOUT {
             sess.status = "expired".to_string();
         }
+        let (subscription_id, account_id) = match sess.target {
+            OAuthTarget::Subscription(sid) => (sid, 0),
+            OAuthTarget::Account { account_id, .. } => (0, account_id),
+        };
         OAuthStatusInfo {
             status: sess.status.clone(),
             error: sess.error.clone(),
-            subscription_id: sess.subscription_id,
+            subscription_id,
+            account_id,
         }
     }
 
     pub fn take_tokens(&self, session_id: &str) -> Option<(i64, String, StoredOAuthTokens)> {
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.get_mut(session_id)?;
+        let OAuthTarget::Subscription(subscription_id) = sess.target else {
+            return None;
+        };
         let tokens = sess.tokens_result.take()?;
-        Some((sess.subscription_id, sess.provider.clone(), tokens))
+        Some((subscription_id, sess.provider.clone(), tokens))
+    }
+
+    pub fn take_account_tokens(&self, session_id: &str) -> Option<(i64, String, StoredOAuthTokens)> {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = guard.get_mut(session_id)?;
+        let OAuthTarget::Account { account_id, .. } = sess.target else {
+            return None;
+        };
+        let tokens = sess.tokens_result.take()?;
+        Some((account_id, sess.provider.clone(), tokens))
     }
 
     pub fn cancel(&self, session_id: &str) {
@@ -1118,6 +1174,44 @@ impl AiOAuthManager {
             sess.status = "cancelled".to_string();
         }
     }
+
+    pub fn mark_session_connected(&self, session_id: &str) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.get_mut(session_id) {
+            sess.status = "connected".to_string();
+            sess.error.clear();
+        }
+    }
+
+    pub fn mark_session_error(&self, session_id: &str, err: String) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.get_mut(session_id) {
+            sess.error = err;
+            sess.status = "error".to_string();
+        }
+    }
+}
+
+/// 校验 OAuth 返回邮箱是否与目标谷歌账号一致，避免浏览器切错号导致令牌串号
+pub fn verify_oauth_email_match(
+    expected_email: &str,
+    actual_email: Option<&str>,
+) -> Result<(), String> {
+    let expected = expected_email.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let Some(actual_raw) = actual_email.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if actual_raw.to_ascii_lowercase() != expected {
+        return Err(format!(
+            "OAUTH_EMAIL_MISMATCH:授权账号（{}）与当前行邮箱（{}）不一致，请确认未在浏览器中切换错账号",
+            actual_raw,
+            expected_email.trim()
+        ));
+    }
+    Ok(())
 }
 
 fn random_base64url(len: usize) -> String {
@@ -1422,6 +1516,46 @@ pub async fn start_oauth_session(
     subscription_id: i64,
     gemini_override: Option<&GeminiOAuthOverride>,
 ) -> Result<OAuthStartInfo, String> {
+    start_oauth_session_for_target(
+        manager,
+        provider_id,
+        OAuthTarget::Subscription(subscription_id),
+        None,
+        gemini_override,
+    )
+    .await
+}
+
+pub async fn start_account_oauth_session(
+    manager: &AiOAuthManager,
+    provider_id: &str,
+    account_id: i64,
+    expected_email: &str,
+    provider_override: Option<&GeminiOAuthOverride>,
+) -> Result<OAuthStartInfo, String> {
+    if provider_id != "gemini" && provider_id != "colab" {
+        return Err("账号级授权只支持 gemini 或 colab".to_string());
+    }
+    start_oauth_session_for_target(
+        manager,
+        provider_id,
+        OAuthTarget::Account {
+            account_id,
+            expected_email: expected_email.trim().to_string(),
+        },
+        Some(expected_email.trim()),
+        provider_override,
+    )
+    .await
+}
+
+async fn start_oauth_session_for_target(
+    manager: &AiOAuthManager,
+    provider_id: &str,
+    target: OAuthTarget,
+    login_hint: Option<&str>,
+    gemini_override: Option<&GeminiOAuthOverride>,
+) -> Result<OAuthStartInfo, String> {
     let p = get_provider_with_override(provider_id, gemini_override)?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let state = random_base64url(24);
@@ -1468,12 +1602,21 @@ pub async fn start_oauth_session(
             qp.append_pair("id_token_add_organizations", "true");
         } else if provider_id == "claude" {
             qp.append_pair("code", "true");
-        } else if provider_id == "gemini" {
+        } else if provider_id == "gemini" || provider_id == "colab" {
             qp.append_pair("access_type", "offline");
             qp.append_pair("prompt", "consent");
             qp.append_pair("include_granted_scopes", "true");
+            if let Some(hint) = login_hint.filter(|s| !s.is_empty()) {
+                qp.append_pair("login_hint", hint);
+                qp.append_pair("authuser", hint);
+            }
         }
     }
+
+    let expected_email_for_task = match &target {
+        OAuthTarget::Account { expected_email, .. } => Some(expected_email.clone()),
+        OAuthTarget::Subscription(_) => None,
+    };
 
     {
         let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1482,7 +1625,7 @@ pub async fn start_oauth_session(
             OAuthSession {
                 provider: provider_id.to_string(),
                 resolved_provider: p.clone(),
-                subscription_id,
+                target,
                 state: state.clone(),
                 verifier: verifier.clone(),
                 redirect_uri: redirect_uri.clone(),
@@ -1552,10 +1695,22 @@ pub async fn start_oauth_session(
                     .await
                     {
                         Ok(tokens) => {
+                            let email_check = match expected_email_for_task.as_deref() {
+                                Some(exp) => verify_oauth_email_match(exp, tokens.email.as_deref()),
+                                None => Ok(()),
+                            };
                             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(s) = guard.get_mut(&sid) {
-                                s.tokens_result = Some(tokens);
-                                s.status = "connected".to_string();
+                                match email_check {
+                                    Ok(()) => {
+                                        s.tokens_result = Some(tokens);
+                                        s.status = "connected".to_string();
+                                    }
+                                    Err(err) => {
+                                        s.error = err;
+                                        s.status = "error".to_string();
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
@@ -1598,7 +1753,33 @@ pub async fn complete_oauth_manual(
     session_id: &str,
     callback_input: &str,
 ) -> Result<(i64, String, StoredOAuthTokens), String> {
-    let (provider_id, resolved_provider, subscription_id, redirect_uri, verifier, state) = {
+    let (target, provider_id, tokens) =
+        complete_oauth_manual_target(manager, session_id, callback_input).await?;
+    match target {
+        OAuthTarget::Subscription(sub_id) => Ok((sub_id, provider_id, tokens)),
+        OAuthTarget::Account { .. } => Err("当前授权会话属于谷歌账号，请使用账号授权接口".to_string()),
+    }
+}
+
+pub async fn complete_account_oauth_manual(
+    manager: &AiOAuthManager,
+    session_id: &str,
+    callback_input: &str,
+) -> Result<(i64, String, StoredOAuthTokens), String> {
+    let (target, provider_id, tokens) =
+        complete_oauth_manual_target(manager, session_id, callback_input).await?;
+    match target {
+        OAuthTarget::Account { account_id, .. } => Ok((account_id, provider_id, tokens)),
+        OAuthTarget::Subscription(_) => Err("当前授权会话属于 AI 订阅，请使用订阅授权接口".to_string()),
+    }
+}
+
+async fn complete_oauth_manual_target(
+    manager: &AiOAuthManager,
+    session_id: &str,
+    callback_input: &str,
+) -> Result<(OAuthTarget, String, StoredOAuthTokens), String> {
+    let (provider_id, resolved_provider, target, redirect_uri, verifier, state) = {
         let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard
             .get_mut(session_id)
@@ -1610,7 +1791,7 @@ pub async fn complete_oauth_manual(
         (
             sess.provider.clone(),
             sess.resolved_provider.clone(),
-            sess.subscription_id,
+            sess.target.clone(),
             sess.redirect_uri.clone(),
             sess.verifier.clone(),
             sess.state.clone(),
@@ -1630,11 +1811,19 @@ pub async fn complete_oauth_manual(
 
     match complete_code_exchange(&provider_id, &resolved_provider, &redirect_uri, &verifier, &code, &st).await {
         Ok(tokens) => {
-            let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(s) = guard.get_mut(session_id) {
-                s.status = "connected".to_string();
+            if let OAuthTarget::Account { ref expected_email, .. } = target {
+                if let Err(err) = verify_oauth_email_match(expected_email, tokens.email.as_deref()) {
+                    let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(s) = guard.get_mut(session_id) {
+                        s.error = err.clone();
+                        s.status = "error".to_string();
+                    }
+                    return Err(err);
+                }
             }
-            Ok((subscription_id, provider_id, tokens))
+            // 保持 status = "exchanging"，待调用方将令牌落库后再调用 mark_session_connected，
+            // 避免并发轮询抢先看到 connected 时数据库尚未写入令牌。
+            Ok((target, provider_id, tokens))
         }
         Err(err) => {
             let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2058,11 +2247,41 @@ pub fn format_google_validation_url(raw_url: &str, email: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct GoogleApiError {
-    code: u16,
-    message: String,
-    reason: Option<String>,
-    validation_url: Option<String>,
+pub(crate) struct GoogleApiError {
+    pub code: u16,
+    pub message: String,
+    pub status_name: Option<String>,
+    pub reason: Option<String>,
+    pub validation_url: Option<String>,
+    pub appeal_url: Option<String>,
+    pub help_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityHealth {
+    pub status: String, // normal | banned | verify_required | region_blocked | ineligible | token_revoked | error
+    pub reason_code: Option<String>,
+    pub message: Option<String>,
+    pub action_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudCodeProbeOutcome {
+    pub usage: Result<NormalizedUsage, String>,
+    pub detected_status: Option<String>,
+    pub detected_tier_id: Option<String>,
+    pub detected_tier_name: Option<String>,
+    pub detected_credits: Option<f64>,
+    pub health: AntigravityHealth,
+    pub checked_at: String,
+}
+
+fn is_explicit_appeal_link(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("appeal")
+        || lower.contains("/contact/disabled")
+        || lower.contains("account_disabled")
+        || lower.contains("suspended")
 }
 
 fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> GoogleApiError {
@@ -2071,13 +2290,19 @@ fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> Googl
     } else {
         text.trim().chars().take(240).collect()
     };
+    let mut status_name: Option<String> = None;
     let mut reason: Option<String> = None;
     let mut validation_url: Option<String> = None;
+    let mut appeal_url: Option<String> = None;
+    let mut help_url: Option<String> = None;
 
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(err_obj) = val.get("error") {
             if let Some(msg) = err_obj.get("message").and_then(|v| v.as_str()) {
                 message = msg.to_string();
+            }
+            if let Some(st) = err_obj.get("status").and_then(|v| v.as_str()) {
+                status_name = Some(st.to_string());
             }
             if let Some(details) = err_obj.get("details").and_then(|v| v.as_array()) {
                 for detail in details {
@@ -2086,13 +2311,53 @@ fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> Googl
                             reason = Some(r.to_string());
                         }
                     }
-                    if validation_url.is_none() {
-                        if let Some(url) = detail
-                            .get("metadata")
-                            .and_then(|m| m.get("validation_url"))
-                            .and_then(|v| v.as_str())
-                        {
-                            validation_url = Some(url.to_string());
+                    if let Some(meta) = detail.get("metadata") {
+                        if validation_url.is_none() {
+                            if let Some(url) = meta.get("validation_url").and_then(|v| v.as_str()) {
+                                validation_url = Some(url.to_string());
+                            }
+                        }
+                        if appeal_url.is_none() {
+                            for key in ["appeal_url", "appealUrl"] {
+                                if let Some(url) = meta
+                                    .get(key)
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    appeal_url = Some(url.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        if help_url.is_none() {
+                            for key in ["help_url", "support_url"] {
+                                if let Some(url) = meta
+                                    .get(key)
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    help_url = Some(url.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(links) = detail.get("links").and_then(|v| v.as_array()) {
+                        for link in links {
+                            if let Some(url) = link
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if appeal_url.is_none() && is_explicit_appeal_link(url) {
+                                    appeal_url = Some(url.to_string());
+                                } else if help_url.is_none() && url.contains("support.google.com") {
+                                    help_url = Some(url.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -2100,39 +2365,152 @@ fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> Googl
         }
     }
 
+    let lower_msg = message.to_ascii_lowercase();
     if reason.is_none() {
-        if message.contains("Verify your account") {
+        if lower_msg.contains("verify your account") || lower_msg.contains("age verification") {
             reason = Some("VALIDATION_REQUIRED".to_string());
-        } else if message.contains("Subscription required") {
+        } else if lower_msg.contains("violation of terms of service")
+            || lower_msg.contains("terms of service") && lower_msg.contains("disabled")
+        {
+            reason = Some("TOS_VIOLATION".to_string());
+        } else if lower_msg.contains("service has been disabled")
+            || lower_msg.contains("account is disabled")
+            || lower_msg.contains("account has been suspended")
+            || lower_msg.contains("permanently banned")
+        {
+            reason = Some("ACCOUNT_DISABLED".to_string());
+        } else if lower_msg.contains("subscription required") {
             reason = Some("SUBSCRIPTION_REQUIRED".to_string());
+        } else if lower_msg.contains("unsupported location")
+            || lower_msg.contains("not available in your country")
+            || lower_msg.contains("not available in your region")
+        {
+            reason = Some("UNSUPPORTED_LOCATION".to_string());
         }
     }
 
     if let (Some(url), Some(em)) = (validation_url.as_ref(), email) {
         validation_url = Some(format_google_validation_url(url, em));
     }
+    if let (Some(url), Some(em)) = (appeal_url.as_ref(), email) {
+        appeal_url = Some(format_google_validation_url(url, em));
+    }
+    if let (Some(url), Some(em)) = (help_url.as_ref(), email) {
+        help_url = Some(format_google_validation_url(url, em));
+    }
 
     GoogleApiError {
         code: status,
         message,
+        status_name,
         reason,
         validation_url,
+        appeal_url,
+        help_url,
     }
 }
 
-fn is_explicit_quota_denial(err: &GoogleApiError) -> bool {
+fn classify_refresh_error_health(err: &str) -> AntigravityHealth {
+    let is_revoked = err.contains("invalid_grant")
+        || err.contains("unauthorized_client")
+        || err.contains("invalid_client")
+        || err.contains("已失效")
+        || err.contains("已过期")
+        || err.contains("不匹配");
+    AntigravityHealth {
+        status: if is_revoked {
+            "token_revoked".to_string()
+        } else {
+            "error".to_string()
+        },
+        reason_code: Some(if is_revoked {
+            "INVALID_GRANT".to_string()
+        } else {
+            "REFRESH_FAILED".to_string()
+        }),
+        message: Some(err.to_string()),
+        action_url: None,
+    }
+}
+
+fn is_ban_reason_code(code: &str) -> bool {
     matches!(
-        err.reason.as_deref(),
-        Some("VALIDATION_REQUIRED" | "SUBSCRIPTION_REQUIRED")
-    ) || err
-        .validation_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty())
+        code.trim().to_ascii_uppercase().as_str(),
+        "TOS_VIOLATION"
+            | "ACCOUNT_DISABLED"
+            | "USER_SUSPENDED"
+            | "ACCOUNT_SUSPENDED"
+            | "SERVICE_DISABLED"
+            | "ABUSE_DETECTED"
+            | "PROHIBITED_USER"
+            | "RESTRICTED_USER"
+            | "BANNED"
+    )
+}
+
+fn is_region_reason_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "UNSUPPORTED_LOCATION"
+            | "GEO_RESTRICTED"
+            | "COUNTRY_NOT_SUPPORTED"
+            | "LOCATION_NOT_SUPPORTED"
+    )
+}
+
+fn is_ineligible_reason_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "SUBSCRIPTION_REQUIRED"
+            | "UNSUPPORTED_CLIENT"
+            | "WORKSPACE_NOT_SUPPORTED"
+            | "AGE_RESTRICTED"
+            | "INELIGIBLE_ACCOUNT"
+            | "INELIGIBLE"
+    )
+}
+
+fn is_ban_error(err: &GoogleApiError) -> bool {
+    if err.reason.as_deref().is_some_and(is_ban_reason_code) {
+        return true;
+    }
+    if err.appeal_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("violation of terms of service")
+        || lower.contains("service has been disabled")
+        || lower.contains("account has been suspended")
+        || lower.contains("account is disabled")
+        || lower.contains("account was disabled")
+        || lower.contains("permanently banned")
+        || (err.code == 403 && lower.contains("suspended"))
+}
+
+fn is_verify_error(err: &GoogleApiError) -> bool {
+    err.reason.as_deref() == Some("VALIDATION_REQUIRED")
+        || err
+            .validation_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        || err.message.to_ascii_lowercase().contains("verify your account")
+}
+
+fn is_explicit_quota_denial(err: &GoogleApiError) -> bool {
+    is_verify_error(err)
+        || is_ban_error(err)
+        || matches!(err.reason.as_deref(), Some("SUBSCRIPTION_REQUIRED"))
 }
 
 fn format_google_api_error_message(err: &GoogleApiError) -> String {
     if let Some(ref url) = err.validation_url {
         return format!("Google 需要验证此账号后才能查询额度：{}", url);
+    }
+    if is_ban_error(err) {
+        if let Some(ref url) = err.appeal_url {
+            return format!("反重力服务已被封禁或禁用（{}），申诉链接：{}", err.message, url);
+        }
+        return format!("反重力服务已被封禁或禁用（{}）", err.message);
     }
     match err.reason.as_deref() {
         Some("VALIDATION_REQUIRED") => {
@@ -2142,6 +2520,296 @@ fn format_google_api_error_message(err: &GoogleApiError) -> String {
             format!("当前 Google 账号暂无可用订阅配额（{}）", err.message)
         }
         _ => format!("Google 配额接口返回 HTTP {}：{}", err.code, err.message),
+    }
+}
+
+/// 汇总 loadCodeAssist 返回的 availableCredits（用于辅助核对权益）
+pub fn extract_available_credits_total(value: Option<&serde_json::Value>) -> Option<f64> {
+    let arr = value?.as_array()?;
+    let mut sum = 0.0f64;
+    let mut found = false;
+    for entry in arr {
+        if let Some(amount) = num_from_value(entry.get("creditAmount")) {
+            if amount.is_finite() && amount >= 0.0 {
+                sum += amount;
+                found = true;
+            }
+        }
+    }
+    found.then(|| (sum * 100.0).round() / 100.0)
+}
+
+fn classify_tier_text(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    // 必须先判 Ultra Lite，再判 Ultra
+    if lower.contains("ultra_lite")
+        || lower.contains("ultra-lite")
+        || lower.contains("ultra lite")
+        || lower.contains("ultralite")
+        || lower.contains("ultra-5x")
+        || lower.contains("ultra_5x")
+        || lower.contains("ultra 5x")
+    {
+        return Some("ultra_lite");
+    }
+    if lower.contains("ultra") {
+        return Some("ultra");
+    }
+    if lower == "g1-pro-tier" || lower.contains("-pro-") || lower.ends_with("-pro") || lower.contains("ai pro") || lower == "pro" {
+        return Some("pro");
+    }
+    if matches!(
+        lower.as_str(),
+        "free-tier" | "standard-tier" | "legacy-tier" | "legacy" | "free" | "inactive"
+    ) || lower.contains("free tier")
+        || lower.contains("standard tier")
+    {
+        return Some("inactive");
+    }
+    None
+}
+
+/// 将 Cloud Code `loadCodeAssist` 的 paidTier / currentTier 映射为本应用四档账号状态
+/// 优先使用 paidTier（避免 Google 已知的 currentTier=free-tier 脱同步 bug）
+pub fn map_cloud_code_tier_to_account_status(
+    paid_tier: Option<&serde_json::Value>,
+    current_tier: Option<&serde_json::Value>,
+    _credits: Option<f64>,
+) -> Option<&'static str> {
+    for tier in [paid_tier, current_tier].into_iter().flatten() {
+        if let Some(id) = tier.get("id").and_then(|v| v.as_str()) {
+            if let Some(mapped) = classify_tier_text(id) {
+                return Some(mapped);
+            }
+        }
+        if let Some(name) = tier.get("name").and_then(|v| v.as_str()) {
+            if let Some(mapped) = classify_tier_text(name) {
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
+/// 将 loadCodeAssist + fetchAvailableModels + retrieveUserQuotaSummary 的综合信号分类为 7 态反重力健康结果
+pub(crate) fn classify_antigravity_health(
+    load_profile: Option<&serde_json::Value>,
+    load_err: Option<&GoogleApiError>,
+    models_err: Option<&GoogleApiError>,
+    summary_err: Option<&GoogleApiError>,
+    has_usable_models: bool,
+    email: Option<&str>,
+) -> AntigravityHealth {
+    let all_errs = [load_err, models_err, summary_err];
+
+    // 1. 授权失效 (401)
+    for err in all_errs.into_iter().flatten() {
+        if err.code == 401 {
+            return AntigravityHealth {
+                status: "token_revoked".to_string(),
+                reason_code: err.reason.clone().or_else(|| Some("UNAUTHORIZED".to_string())),
+                message: Some("OAuth 授权已失效或被撤销，请重新授权".to_string()),
+                action_url: None,
+            };
+        }
+    }
+
+    // 2. 需账号验证 (VALIDATION_REQUIRED / validation_url，可挽救非永久封号)
+    for err in all_errs.into_iter().flatten() {
+        if is_verify_error(err) {
+            return AntigravityHealth {
+                status: "verify_required".to_string(),
+                reason_code: err
+                    .reason
+                    .clone()
+                    .or_else(|| Some("VALIDATION_REQUIRED".to_string())),
+                message: Some(format_google_api_error_message(err)),
+                action_url: err.validation_url.clone(),
+            };
+        }
+    }
+
+    // 3. 明确封禁 / 违反条款禁用 (TOS_VIOLATION / ACCOUNT_DISABLED / 显式 appeal_url)
+    for err in all_errs.into_iter().flatten() {
+        if is_ban_error(err) {
+            return AntigravityHealth {
+                status: "banned".to_string(),
+                reason_code: err
+                    .reason
+                    .clone()
+                    .or_else(|| err.status_name.clone())
+                    .or_else(|| Some("ACCOUNT_DISABLED".to_string())),
+                message: Some(format_google_api_error_message(err)),
+                action_url: err.appeal_url.clone().or_else(|| err.help_url.clone()),
+            };
+        }
+    }
+
+    // 4. 检查 loadCodeAssist 返回的 ineligibleTiers（地区受限 / 违规封禁 / 资格受限）
+    if let Some(profile) = load_profile {
+        let has_active_tier = profile.get("paidTier").is_some() || profile.get("currentTier").is_some();
+        if let Some(ineligible) = profile.get("ineligibleTiers").and_then(|v| v.as_array()) {
+            let mut region_hit: Option<(String, Option<String>)> = None;
+            let mut verify_hit: Option<(String, Option<String>, Option<String>)> = None;
+            let mut ban_hit: Option<(String, Option<String>)> = None;
+            let mut other_hit: Option<(String, Option<String>)> = None;
+
+            for item in ineligible {
+                let code = item
+                    .get("reasonCode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let msg = item
+                    .get("reasonMessage")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let vurl = item
+                    .get("validationUrl")
+                    .or_else(|| item.get("validation_url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| match email {
+                        Some(em) => format_google_validation_url(u, em),
+                        None => u.to_string(),
+                    });
+
+                if code.eq_ignore_ascii_case("VALIDATION_REQUIRED") || vurl.is_some() {
+                    verify_hit = Some((
+                        if code.is_empty() {
+                            "VALIDATION_REQUIRED".to_string()
+                        } else {
+                            code.to_string()
+                        },
+                        msg,
+                        vurl,
+                    ));
+                } else if is_ban_reason_code(code) {
+                    ban_hit = Some((code.to_string(), msg));
+                } else if is_region_reason_code(code) {
+                    region_hit = Some((code.to_string(), msg));
+                } else if !code.is_empty() && other_hit.is_none() {
+                    other_hit = Some((code.to_string(), msg));
+                }
+            }
+
+            if !has_usable_models {
+                if let Some((code, msg, vurl)) = verify_hit {
+                    return AntigravityHealth {
+                        status: "verify_required".to_string(),
+                        reason_code: Some(code),
+                        message: msg.or_else(|| Some("Google 要求验证此账号后才能使用反重力".to_string())),
+                        action_url: vurl,
+                    };
+                }
+                if let Some((code, msg)) = ban_hit {
+                    return AntigravityHealth {
+                        status: "banned".to_string(),
+                        reason_code: Some(code),
+                        message: msg.or_else(|| Some("该账号已被反重力服务禁用或限制访问".to_string())),
+                        action_url: None,
+                    };
+                }
+                if let Some((code, msg)) = region_hit {
+                    return AntigravityHealth {
+                        status: "region_blocked".to_string(),
+                        reason_code: Some(code),
+                        message: msg.or_else(|| Some("当前地区或代理出口 IP 不在反重力支持范围内（非封禁）".to_string())),
+                        action_url: None,
+                    };
+                }
+                if !has_active_tier {
+                    if let Some((code, msg)) = other_hit {
+                        return AntigravityHealth {
+                            status: "ineligible".to_string(),
+                            reason_code: Some(code),
+                            message: msg.or_else(|| Some("当前账号暂不满足反重力资格条件".to_string())),
+                            action_url: None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 错误响应中的地区受限 / 资格受限
+    // 当 fetchAvailableModels 已返回可用模型时，跳过可选汇总接口 summary_err 的非致命 403（如免费号返回 SUBSCRIPTION_REQUIRED）
+    let eligibility_errs: &[Option<&GoogleApiError>] = if has_usable_models {
+        &[load_err, models_err]
+    } else {
+        &[load_err, models_err, summary_err]
+    };
+    for err in eligibility_errs.iter().copied().flatten() {
+        if err.reason.as_deref().is_some_and(is_region_reason_code) {
+            return AntigravityHealth {
+                status: "region_blocked".to_string(),
+                reason_code: err.reason.clone(),
+                message: Some("当前地区或代理出口 IP 不支持反重力（非封禁）".to_string()),
+                action_url: None,
+            };
+        }
+        if err.reason.as_deref().is_some_and(is_ineligible_reason_code) {
+            return AntigravityHealth {
+                status: "ineligible".to_string(),
+                reason_code: err.reason.clone(),
+                message: Some(format_google_api_error_message(err)),
+                action_url: None,
+            };
+        }
+    }
+
+    // 6. 正常可用
+    if has_usable_models {
+        return AntigravityHealth {
+            status: "normal".to_string(),
+            reason_code: None,
+            message: None,
+            action_url: None,
+        };
+    }
+
+    // 7. 未拿到可用模型且存在 403 拒绝 -> 若无具体原因，标记为 ineligible/受限而非误报正常
+    if let Some(err) = models_err.or(load_err).or(summary_err) {
+        if err.code == 403 {
+            return AntigravityHealth {
+                status: "ineligible".to_string(),
+                reason_code: err
+                    .reason
+                    .clone()
+                    .or_else(|| err.status_name.clone())
+                    .or_else(|| Some("FORBIDDEN".to_string())),
+                message: Some(format_google_api_error_message(err)),
+                action_url: err.appeal_url.clone().or_else(|| err.validation_url.clone()),
+            };
+        }
+        return AntigravityHealth {
+            status: "error".to_string(),
+            reason_code: err.reason.clone().or_else(|| Some(format!("HTTP_{}", err.code))),
+            message: Some(format_google_api_error_message(err)),
+            action_url: None,
+        };
+    }
+
+    if load_profile.is_some() {
+        return AntigravityHealth {
+            status: "normal".to_string(),
+            reason_code: None,
+            message: None,
+            action_url: None,
+        };
+    }
+
+    AntigravityHealth {
+        status: "error".to_string(),
+        reason_code: Some("NETWORK_ERROR".to_string()),
+        message: Some("无法连接 Google Cloud Code 接口，请检查网络或代理设置".to_string()),
+        action_url: None,
     }
 }
 
@@ -2211,12 +2879,12 @@ async fn try_onboard_user(
     None
 }
 
-async fn fetch_gemini_cloud_code_usage(
+async fn probe_gemini_cloud_code_inner(
     client: &reqwest::Client,
     p: &AiOAuthProvider,
     current: &mut StoredOAuthTokens,
     checked_at: &str,
-) -> Result<NormalizedUsage, String> {
+) -> CloudCodeProbeOutcome {
     let ide_version = resolve_cloud_code_ide_version(detect_local_antigravity_version().as_deref());
     let load_ua = build_load_code_assist_user_agent(&ide_version);
     let cloud_ua = build_cloud_code_user_agent(&ide_version);
@@ -2232,12 +2900,18 @@ async fn fetch_gemini_cloud_code_usage(
         url_override.as_deref(),
     );
 
-    // Step 1: loadCodeAssist（解析订阅档位、积分、GCP ToS 路由和项目 ID；免费/个人号无项目 ID 也继续查询）
+    // Step 1: loadCodeAssist（解析订阅档位、积分、GCP ToS 路由、项目 ID 与 ineligibleTiers）
     let load_payload = build_load_code_assist_payload(&ide_version, initial_proj.as_deref());
     let mut resolved_project_id: Option<String> = None;
     let mut resolved_is_gcp_tos: Option<bool> = None;
     let mut detected_plan: Option<String> = None;
+    let mut detected_tier_id: Option<String> = None;
+    let mut detected_tier_name: Option<String> = None;
+    let mut detected_status: Option<String> = None;
+    let mut detected_credits: Option<f64> = None;
     let mut available_credits: Option<serde_json::Value> = None;
+    let mut load_profile: Option<serde_json::Value> = None;
+    let mut load_error: Option<GoogleApiError> = None;
     let mut unsupported_client_seen = false;
 
     for load_try in 0..2 {
@@ -2265,34 +2939,58 @@ async fn fetch_gemini_cloud_code_usage(
                     *current = updated;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return CloudCodeProbeOutcome {
+                        usage: Err(e.clone()),
+                        detected_status: None,
+                        detected_tier_id: None,
+                        detected_tier_name: None,
+                        detected_credits: None,
+                        health: classify_refresh_error_health(&e),
+                        checked_at: checked_at.to_string(),
+                    };
+                }
             }
         }
         if status.is_success() {
             if let Ok(profile) = resp.json::<serde_json::Value>().await {
-                let tier = profile
-                    .get("paidTier")
-                    .or_else(|| profile.get("currentTier"));
-                if let Some(pname) = tier
-                    .and_then(|t| t.get("name").or_else(|| t.get("id")))
+                let paid_tier = profile.get("paidTier");
+                let current_tier = profile.get("currentTier");
+                let primary_tier = paid_tier.or(current_tier);
+                if let Some(tid) = primary_tier
+                    .and_then(|t| t.get("id"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    detected_tier_id = Some(tid.to_string());
+                }
+                if let Some(tname) = primary_tier
+                    .and_then(|t| t.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detected_tier_name = Some(tname.to_string());
+                }
+                if let Some(pname) = detected_tier_name.as_deref().or(detected_tier_id.as_deref()) {
                     detected_plan = Some(pname.to_string());
                     current.plan = Some(pname.to_string());
                 }
-                if let Some(ac) = profile
-                    .get("paidTier")
+                if let Some(ac) = paid_tier
                     .and_then(|t| t.get("availableCredits"))
-                    .or_else(|| {
-                        profile
-                            .get("currentTier")
-                            .and_then(|t| t.get("availableCredits"))
-                    })
+                    .or_else(|| current_tier.and_then(|t| t.get("availableCredits")))
                 {
+                    detected_credits = extract_available_credits_total(Some(ac));
                     available_credits = Some(ac.clone());
                 }
+                detected_status = map_cloud_code_tier_to_account_status(
+                    paid_tier,
+                    current_tier,
+                    detected_credits,
+                )
+                .map(str::to_string);
+
                 resolved_is_gcp_tos = extract_uses_gcp_tos(&profile);
                 if let Some(flag) = resolved_is_gcp_tos {
                     current.is_gcp_tos = Some(flag);
@@ -2328,7 +3026,15 @@ async fn fetch_gemini_cloud_code_usage(
                 if let Some(ref pid) = resolved_project_id {
                     current.project_id = Some(pid.clone());
                 }
+                load_profile = Some(profile);
             }
+        } else {
+            let err_text = resp.text().await.unwrap_or_default();
+            load_error = Some(parse_google_api_error(
+                status.as_u16(),
+                &err_text,
+                email_hint.as_deref(),
+            ));
         }
         break;
     }
@@ -2352,7 +3058,7 @@ async fn fetch_gemini_cloud_code_usage(
     let mut models_error: Option<GoogleApiError> = None;
 
     for attempt in 0..2 {
-        let resp = client
+        let resp = match client
             .post(format!("{}/{}", effective_base, FETCH_AVAILABLE_MODELS_PATH))
             .bearer_auth(&current.access_token)
             .header(reqwest::header::USER_AGENT, &cloud_ua)
@@ -2360,7 +3066,38 @@ async fn fetch_gemini_cloud_code_usage(
             .json(&quota_payload)
             .send()
             .await
-            .map_err(|_| "无法连接 Google Cloud Code 配额接口，请检查网络".to_string())?;
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let msg = "无法连接 Google Cloud Code 配额接口，请检查网络".to_string();
+                let net_err = GoogleApiError {
+                    code: 0,
+                    message: msg.clone(),
+                    status_name: None,
+                    reason: Some("NETWORK_ERROR".to_string()),
+                    validation_url: None,
+                    appeal_url: None,
+                    help_url: None,
+                };
+                let health = classify_antigravity_health(
+                    load_profile.as_ref(),
+                    load_error.as_ref(),
+                    Some(&net_err),
+                    None,
+                    false,
+                    email_hint.as_deref(),
+                );
+                return CloudCodeProbeOutcome {
+                    usage: Err(msg),
+                    detected_status,
+                    detected_tier_id,
+                    detected_tier_name,
+                    detected_credits,
+                    health,
+                    checked_at: checked_at.to_string(),
+                };
+            }
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED
@@ -2372,14 +3109,41 @@ async fn fetch_gemini_cloud_code_usage(
                     *current = updated;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return CloudCodeProbeOutcome {
+                        usage: Err(e.clone()),
+                        detected_status,
+                        detected_tier_id,
+                        detected_tier_name,
+                        detected_credits,
+                        health: classify_refresh_error_health(&e),
+                        checked_at: checked_at.to_string(),
+                    };
+                }
             }
         }
         if status == reqwest::StatusCode::FORBIDDEN {
             let err_text = resp.text().await.unwrap_or_default();
             let parsed = parse_google_api_error(status.as_u16(), &err_text, email_hint.as_deref());
             if is_explicit_quota_denial(&parsed) {
-                return Err(format_google_api_error_message(&parsed));
+                let err_msg = format_google_api_error_message(&parsed);
+                let health = classify_antigravity_health(
+                    load_profile.as_ref(),
+                    load_error.as_ref(),
+                    Some(&parsed),
+                    None,
+                    false,
+                    email_hint.as_deref(),
+                );
+                return CloudCodeProbeOutcome {
+                    usage: Err(err_msg),
+                    detected_status,
+                    detected_tier_id,
+                    detected_tier_name,
+                    detected_credits,
+                    health,
+                    checked_at: checked_at.to_string(),
+                };
             }
             models_error = Some(parsed);
             break;
@@ -2407,6 +3171,7 @@ async fn fetch_gemini_cloud_code_usage(
 
     // Step 3: retrieveUserQuotaSummary（获取 5 小时与周维度汇总配额桶）
     let mut summary_error: Option<GoogleApiError> = None;
+    let mut explicit_summary_denial: Option<GoogleApiError> = None;
     if let Ok(res) = client
         .post(format!(
             "{}/{}",
@@ -2432,18 +3197,38 @@ async fn fetch_gemini_cloud_code_usage(
             let explicitly_denied = if models_error.is_some() {
                 is_explicit_quota_denial(&parsed)
             } else {
-                parsed.reason.as_deref() == Some("VALIDATION_REQUIRED")
-                    || parsed.validation_url.is_some()
-                    || parsed.message.contains("Verify your account")
+                is_verify_error(&parsed) || is_ban_error(&parsed)
             };
             if explicitly_denied {
+                explicit_summary_denial = Some(parsed.clone());
+            }
+            // 仅当主配额接口已失败，或汇总接口返回 401/明确拒绝（需验证/封禁）时才纳入健康错误；
+            // 避免免费号在 fetchAvailableModels 正常但 retrieveUserQuotaSummary 返回 403 SUBSCRIPTION_REQUIRED 时被误判为 ineligible。
+            if models_error.is_some() || parsed.code == 401 || explicitly_denied {
                 summary_error = Some(parsed);
             }
         }
     }
 
-    if let Some(err) = summary_error {
-        return Err(format_google_api_error_message(&err));
+    if let Some(err) = explicit_summary_denial {
+        let err_msg = format_google_api_error_message(&err);
+        let health = classify_antigravity_health(
+            load_profile.as_ref(),
+            load_error.as_ref(),
+            models_error.as_ref(),
+            Some(&err),
+            false,
+            email_hint.as_deref(),
+        );
+        return CloudCodeProbeOutcome {
+            usage: Err(err_msg),
+            detected_status,
+            detected_tier_id,
+            detected_tier_name,
+            detected_credits,
+            health,
+            checked_at: checked_at.to_string(),
+        };
     }
 
     if let Some(ac) = available_credits {
@@ -2457,20 +3242,169 @@ async fn fetch_gemini_cloud_code_usage(
         norm.plan = detected_plan.or_else(|| current.plan.clone());
     }
 
-    if norm.windows.is_empty() {
+    let has_usable_models = !norm.windows.is_empty();
+    let health = classify_antigravity_health(
+        load_profile.as_ref(),
+        load_error.as_ref(),
+        models_error.as_ref(),
+        summary_error.as_ref(),
+        has_usable_models,
+        email_hint.as_deref(),
+    );
+
+    if !has_usable_models {
         let client_mismatch = current.oauth_client_id.as_deref() != Some(p.client_id.as_str());
         if client_mismatch || unsupported_client_seen {
-            return Err("当前授权令牌来自旧版 OAuth 客户端或权限不足，请先点击「断开」再重新「OAuth 授权」以使用新版 Gemini 额度刷新。".to_string());
+            let msg = "当前授权令牌来自旧版 OAuth 客户端或权限不足，请先点击「断开」再重新「OAuth 授权」以使用新版 Gemini 额度刷新。".to_string();
+            let adjusted_health = if health.status == "normal" {
+                AntigravityHealth {
+                    status: if client_mismatch {
+                        "token_revoked".to_string()
+                    } else {
+                        "ineligible".to_string()
+                    },
+                    reason_code: Some(if unsupported_client_seen {
+                        "UNSUPPORTED_CLIENT".to_string()
+                    } else {
+                        "OAUTH_CLIENT_MISMATCH".to_string()
+                    }),
+                    message: Some(msg.clone()),
+                    action_url: None,
+                }
+            } else {
+                health
+            };
+            return CloudCodeProbeOutcome {
+                usage: Err(msg),
+                detected_status,
+                detected_tier_id,
+                detected_tier_name,
+                detected_credits,
+                health: adjusted_health,
+                checked_at: checked_at.to_string(),
+            };
         }
-        if let Some(err) = models_error {
-            return Err(format_google_api_error_message(&err));
+        if let Some(err) = models_error.or(load_error) {
+            return CloudCodeProbeOutcome {
+                usage: Err(format_google_api_error_message(&err)),
+                detected_status,
+                detected_tier_id,
+                detected_tier_name,
+                detected_credits,
+                health,
+                checked_at: checked_at.to_string(),
+            };
         }
     }
 
-    Ok(norm)
+    CloudCodeProbeOutcome {
+        usage: Ok(norm),
+        detected_status,
+        detected_tier_id,
+        detected_tier_name,
+        detected_credits,
+        health,
+        checked_at: checked_at.to_string(),
+    }
 }
 
-async fn refresh_oauth_tokens(
+async fn fetch_gemini_cloud_code_usage(
+    client: &reqwest::Client,
+    p: &AiOAuthProvider,
+    current: &mut StoredOAuthTokens,
+    checked_at: &str,
+) -> Result<NormalizedUsage, String> {
+    probe_gemini_cloud_code_inner(client, p, current, checked_at)
+        .await
+        .usage
+}
+
+/// 公开的 Gemini / Antigravity 完整探针（同时返回用量、四档权益与反重力 7 态健康结果）
+pub async fn fetch_gemini_cloud_code_with_outcome(
+    tokens: StoredOAuthTokens,
+    gemini_override: Option<&GeminiOAuthOverride>,
+) -> (StoredOAuthTokens, CloudCodeProbeOutcome) {
+    let checked_at = Utc::now().to_rfc3339();
+    let p = match get_provider_with_override("gemini", gemini_override) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                tokens,
+                CloudCodeProbeOutcome {
+                    usage: Err(e.clone()),
+                    detected_status: None,
+                    detected_tier_id: None,
+                    detected_tier_name: None,
+                    detected_credits: None,
+                    health: AntigravityHealth {
+                        status: "error".to_string(),
+                        reason_code: Some("OAUTH_NOT_CONFIGURED".to_string()),
+                        message: Some(e),
+                        action_url: None,
+                    },
+                    checked_at,
+                },
+            );
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            return (
+                tokens,
+                CloudCodeProbeOutcome {
+                    usage: Err(msg.clone()),
+                    detected_status: None,
+                    detected_tier_id: None,
+                    detected_tier_name: None,
+                    detected_credits: None,
+                    health: AntigravityHealth {
+                        status: "error".to_string(),
+                        reason_code: Some("HTTP_CLIENT_ERROR".to_string()),
+                        message: Some(msg),
+                        action_url: None,
+                    },
+                    checked_at,
+                },
+            );
+        }
+    };
+
+    let mut current = tokens;
+    let needs_refresh = DateTime::parse_from_rfc3339(&current.token_expires_at)
+        .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
+        .unwrap_or(true);
+
+    if needs_refresh && current.refresh_token.is_some() {
+        match refresh_oauth_tokens(&client, "gemini", &p, &current).await {
+            Ok(updated) => current = updated,
+            Err(e) => {
+                return (
+                    current,
+                    CloudCodeProbeOutcome {
+                        usage: Err(e.clone()),
+                        detected_status: None,
+                        detected_tier_id: None,
+                        detected_tier_name: None,
+                        detected_credits: None,
+                        health: classify_refresh_error_health(&e),
+                        checked_at,
+                    },
+                );
+            }
+        }
+    }
+
+    let outcome = probe_gemini_cloud_code_inner(&client, &p, &mut current, &checked_at).await;
+    (current, outcome)
+}
+
+pub(crate) async fn refresh_oauth_tokens(
     client: &reqwest::Client,
     provider_id: &str,
     p: &AiOAuthProvider,
@@ -2917,5 +3851,196 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("authuser=user%40gmail.com"));
+    }
+
+    #[test]
+    fn test_map_cloud_code_tier_all_four_levels_and_desync() {
+        // paidTier 优先于脱同步的 currentTier=free-tier
+        let paid_pro = serde_json::json!({ "id": "g1-pro-tier", "name": "Google AI Pro" });
+        let cur_free = serde_json::json!({ "id": "free-tier", "name": "Free" });
+        assert_eq!(
+            map_cloud_code_tier_to_account_status(Some(&paid_pro), Some(&cur_free), None),
+            Some("pro")
+        );
+
+        // Ultra Lite 必须优先于 Ultra 命中
+        let paid_ul = serde_json::json!({ "id": "g1-ultra-lite-tier", "name": "Google AI Ultra Lite" });
+        assert_eq!(
+            map_cloud_code_tier_to_account_status(Some(&paid_ul), None, None),
+            Some("ultra_lite")
+        );
+        let paid_5x = serde_json::json!({ "id": "g1-ultra-5x-tier", "name": "Google AI Ultra 5x" });
+        assert_eq!(
+            map_cloud_code_tier_to_account_status(Some(&paid_5x), None, None),
+            Some("ultra_lite")
+        );
+
+        // Ultra
+        let paid_ultra = serde_json::json!({ "id": "g1-ultra-tier", "name": "Google AI Ultra" });
+        assert_eq!(
+            map_cloud_code_tier_to_account_status(Some(&paid_ultra), None, Some(25000.0)),
+            Some("ultra")
+        );
+
+        // 普通 / 免费
+        assert_eq!(
+            map_cloud_code_tier_to_account_status(None, Some(&cur_free), None),
+            Some("inactive")
+        );
+
+        // 空响应不误降级
+        assert_eq!(map_cloud_code_tier_to_account_status(None, None, None), None);
+    }
+
+    #[test]
+    fn test_classify_antigravity_health_all_states() {
+        // 1. 正常
+        let ok = classify_antigravity_health(
+            Some(&serde_json::json!({ "paidTier": { "id": "g1-pro-tier" } })),
+            None,
+            None,
+            None,
+            true,
+            Some("u@gmail.com"),
+        );
+        assert_eq!(ok.status, "normal");
+
+        // 2. 需验证（可解封）
+        let verify_err = parse_google_api_error(
+            403,
+            r#"{"error":{"message":"Verify your account","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify"}}]}}"#,
+            Some("u@gmail.com"),
+        );
+        let verify = classify_antigravity_health(None, None, Some(&verify_err), None, false, Some("u@gmail.com"));
+        assert_eq!(verify.status, "verify_required");
+        assert!(verify.action_url.as_deref().unwrap_or("").contains("authuser=u%40gmail.com"));
+
+        // 3. 违反条款封禁 + 申诉链接
+        let ban_err = parse_google_api_error(
+            403,
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service","details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://support.google.com/accounts/contact/disabled2"}}]}}"#,
+            Some("u@gmail.com"),
+        );
+        let banned = classify_antigravity_health(None, None, Some(&ban_err), None, false, Some("u@gmail.com"));
+        assert_eq!(banned.status, "banned");
+        assert_eq!(banned.reason_code.as_deref(), Some("TOS_VIOLATION"));
+        assert!(banned.action_url.as_deref().unwrap_or("").contains("support.google.com"));
+
+        // 4. 地区受限（非封禁）
+        let region = classify_antigravity_health(
+            Some(&serde_json::json!({
+                "ineligibleTiers": [{ "reasonCode": "UNSUPPORTED_LOCATION", "reasonMessage": "Region unsupported" }]
+            })),
+            None,
+            None,
+            None,
+            false,
+            Some("u@gmail.com"),
+        );
+        assert_eq!(region.status, "region_blocked");
+
+        // 5. 401 授权失效
+        let unauth_err = parse_google_api_error(401, r#"{"error":{"message":"Unauthorized"}}"#, None);
+        let revoked = classify_antigravity_health(None, Some(&unauth_err), None, None, false, None);
+        assert_eq!(revoked.status, "token_revoked");
+    }
+
+    #[test]
+    fn test_verify_oauth_email_match_prevents_wrong_account() {
+        assert!(verify_oauth_email_match("Alice@gmail.com", Some("alice@gmail.com")).is_ok());
+        assert!(verify_oauth_email_match("alice@gmail.com", None).is_ok());
+        let err = verify_oauth_email_match("alice@gmail.com", Some("bob@gmail.com")).unwrap_err();
+        assert!(err.starts_with("OAUTH_EMAIL_MISMATCH:"));
+    }
+
+    #[test]
+    fn test_help_url_not_misclassified_as_banned_and_network_error_not_normal() {
+        // 带 support.google.com 帮助链接的地区受限错误绝不能误判为封禁 banned
+        let geo_err = parse_google_api_error(
+            403,
+            r#"{"error":{"message":"Not available in your region","details":[{"reason":"UNSUPPORTED_LOCATION","metadata":{"help_url":"https://support.google.com/gemini/answer/13575153"}},{"links":[{"url":"https://support.google.com/gemini/answer/13575153"}]}]}}"#,
+            Some("u@gmail.com"),
+        );
+        assert!(!is_ban_error(&geo_err));
+        let geo_health = classify_antigravity_health(None, None, Some(&geo_err), None, false, Some("u@gmail.com"));
+        assert_eq!(geo_health.status, "region_blocked");
+
+        // loadCodeAssist 返回 200 但 fetchAvailableModels 网络失败 -> 必须是 error，绝不能误报 normal
+        let net_err = GoogleApiError {
+            code: 0,
+            message: "无法连接 Google Cloud Code 配额接口，请检查网络".to_string(),
+            status_name: None,
+            reason: Some("NETWORK_ERROR".to_string()),
+            validation_url: None,
+            appeal_url: None,
+            help_url: None,
+        };
+        let net_health = classify_antigravity_health(
+            Some(&serde_json::json!({ "paidTier": { "id": "g1-pro-tier" } })),
+            None,
+            Some(&net_err),
+            None,
+            false,
+            Some("u@gmail.com"),
+        );
+        assert_eq!(net_health.status, "error");
+        assert_eq!(net_health.reason_code.as_deref(), Some("NETWORK_ERROR"));
+
+        // 401 刷新失败区分临时网络波动与凭据吊销
+        assert_eq!(
+            classify_refresh_error_health("无法连接授权服务，请检查网络或重试").status,
+            "error"
+        );
+        assert_eq!(
+            classify_refresh_error_health("登录凭据已失效或被撤销（invalid_grant）").status,
+            "token_revoked"
+        );
+    }
+
+    #[test]
+    fn test_summary_403_subscription_required_does_not_mark_normal_account_ineligible() {
+        let summary_403 = parse_google_api_error(
+            403,
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Subscription required for summary","details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}"#,
+            Some("free@gmail.com"),
+        );
+
+        // 主接口 fetchAvailableModels 已拿到可用模型时，汇总接口的非致命 403 SUBSCRIPTION_REQUIRED 不应误判为 ineligible
+        let ok = classify_antigravity_health(
+            Some(&serde_json::json!({ "currentTier": { "id": "free-tier" } })),
+            None,
+            None,
+            Some(&summary_403),
+            true,
+            Some("free@gmail.com"),
+        );
+        assert_eq!(ok.status, "normal");
+
+        // 若主接口未拿到可用模型，汇总接口的 SUBSCRIPTION_REQUIRED 仍应判定为 ineligible
+        let denied = classify_antigravity_health(
+            None,
+            None,
+            None,
+            Some(&summary_403),
+            false,
+            Some("free@gmail.com"),
+        );
+        assert_eq!(denied.status, "ineligible");
+
+        // 即使已有可用模型，若汇总接口明确返回 VALIDATION_REQUIRED，仍应识别为 verify_required
+        let summary_verify = parse_google_api_error(
+            403,
+            r#"{"error":{"message":"Verify","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify"}}]}}"#,
+            Some("free@gmail.com"),
+        );
+        let verify = classify_antigravity_health(
+            None,
+            None,
+            None,
+            Some(&summary_verify),
+            true,
+            Some("free@gmail.com"),
+        );
+        assert_eq!(verify.status, "verify_required");
     }
 }

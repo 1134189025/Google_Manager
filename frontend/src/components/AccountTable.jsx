@@ -4,6 +4,7 @@ import {
     ArrowUpDown,
     Loader2,
     RotateCcw,
+    ShieldCheck,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { splitPhoneParts, formatCountryDisplay } from '../utils/phoneUtils';
@@ -11,6 +12,12 @@ import { isMultilineField, splitMultiValueLines, getCategoryColorMeta } from '..
 import { describeSmsUrl } from '../utils/smsUtils';
 import { formatDbTimestamp } from '../utils/timeUtils';
 import { getAccountStatusMeta } from '../utils/accountStatus';
+import {
+    formatColabTierLabel,
+    formatColabUnits,
+    getAntigravityStatusMeta,
+    hasPendingStatusMismatch,
+} from '../utils/accountProbeUtils';
 import SmsCodeCell from './SmsCodeCell';
 import { CountdownBar, EmptyState, FluentIcon } from './glass';
 
@@ -157,6 +164,12 @@ const AccountTable = ({
     // 自定义分类配色与名称列表
     categoryColorMap = {},
     knownCategoryNames = [],
+    // 账号权益 / 反重力 / Colab 自动探测
+    accountProbes = {},
+    probingIds,
+    onProbeAccount,
+    onOpenProbeDialog,
+    onOpenProbeActionUrl,
 }) => {
     const selectAllCheckboxRef = useRef(null);
     const [flashedCellKey, setFlashedCellKey] = useState(null);
@@ -705,16 +718,17 @@ const AccountTable = ({
                             {/* 备注不设宽度：占用其余全部空间 */}
                             {renderSortableHeader('备注', 'remark', 'px-2.5 py-2.5')}
                             {renderSortableHeader('状态', 'status', 'px-1.5 py-2.5 !text-center w-[82px]', 'center')}
+                            {renderSortableHeader('反重力 / Colab', 'probe', 'gm-col-probe px-1.5 py-2.5 !text-center w-[126px]', 'center')}
                             {renderSortableHeader('年份', 'regYear', 'gm-col-year px-1.5 py-2.5 !text-center w-[50px]', 'center')}
                             {renderSortableHeader('国家', 'country', 'gm-col-country px-1.5 py-2.5 !text-center w-[66px]', 'center')}
-                            <th className="px-1.5 py-2.5 !text-center w-[180px]">操作</th>
+                            <th className="px-1.5 py-2.5 !text-center w-[204px]">操作</th>
                             {renderSortableHeader('导入', 'createdAt', 'gm-col-created px-2 py-2.5 w-[84px]')}
                         </tr>
                     </thead>
                     <tbody>
                         {loading ? (
                             <tr>
-                                <td colSpan="14">
+                                <td colSpan="15">
                                     <div className="gm-empty flex flex-col items-center gap-2">
                                         <Loader2 size={20} className="animate-spin gm-text-3" />
                                         <span className="text-xs gm-text-3">加载中...</span>
@@ -723,6 +737,12 @@ const AccountTable = ({
                             </tr>
                         ) : paginatedData.length > 0 ? paginatedData.map((acc, index) => {
                             const statusMeta = getAccountStatusMeta(acc.status);
+                            const probe = accountProbes?.[acc.id] || null;
+                            const agyMeta = getAntigravityStatusMeta(probe?.antigravityStatus);
+                            const cuText = formatColabUnits(probe?.colabComputeUnits);
+                            const colabTierText = formatColabTierLabel(probe?.colabTier);
+                            const statusMismatch = hasPendingStatusMismatch(acc, probe);
+                            const isRowProbing = Boolean(probingIds?.has(acc.id));
                             const isRowOpening = Boolean(openingBrowserIds?.has(acc.id));
                             const isRowResetting = Boolean(resettingBrowserIds?.has(acc.id));
                             const isRowActionLocked = Boolean(isBatchProcessing || isRowOpening || isRowResetting);
@@ -817,6 +837,56 @@ const AccountTable = ({
                                         {statusMeta.label}
                                     </button>
                                 </td>
+                                {/* 检测状态（反重力健康 + Colab 剩余计算单元） */}
+                                <td className="gm-col-probe px-1.5 py-2 text-center">
+                                    <div className="gm-probe-cell">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (probe?.antigravityStatus === 'verify_required' && probe?.antigravityActionUrl && onOpenProbeActionUrl) {
+                                                    onOpenProbeActionUrl(acc, probe.antigravityActionUrl);
+                                                } else {
+                                                    onOpenProbeDialog?.(acc);
+                                                }
+                                            }}
+                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                            className={agyMeta.badgeClass}
+                                            title={
+                                                probe?.antigravityMessage
+                                                    ? `${agyMeta.label}：${probe.antigravityMessage}`
+                                                    : `${agyMeta.description}${probe?.detectedTierId ? `（档位：${probe.detectedTierId}）` : ''}`
+                                            }
+                                        >
+                                            {isRowProbing ? (
+                                                <Loader2 size={11} className="animate-spin" />
+                                            ) : null}
+                                            <span>{isRowProbing ? '检测中' : agyMeta.label}</span>
+                                            {statusMismatch && (
+                                                <span
+                                                    className="gm-probe-mismatch-dot"
+                                                    title={`识别到新档位 ${probe.detectedStatus}（已锁定手动状态，点击查看并应用）`}
+                                                />
+                                            )}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => onOpenProbeDialog?.(acc)}
+                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                            className={`gm-probe-cu font-mono tabular-nums ${
+                                                cuText ? '' : (probe?.colabError ? 'is-error' : 'is-empty')
+                                            }`}
+                                            title={
+                                                probe?.colabError
+                                                    ? `Colab 探测异常：${probe.colabError.replace(/^[A-Z0-9_]+:/, '')}`
+                                                    : cuText
+                                                        ? `Colab 剩余 ${cuText}${colabTierText ? `（${colabTierText}）` : ''}${probe?.colabConsumptionRate ? ` · 速率 ${probe.colabConsumptionRate}/h` : ''}`
+                                                        : '点击配置或检测 Colab 剩余计算单元'
+                                            }
+                                        >
+                                            <span>Colab {cuText || (probe?.colabError ? '异常' : '-')}</span>
+                                        </button>
+                                    </div>
+                                </td>
                                 {/* 年份 */}
                                 <td className="gm-col-year px-1.5 py-2 text-center align-top">
                                     {renderEditableCell(acc, 'regYear', acc.regYear, '注册年份', '100%')}
@@ -846,6 +916,22 @@ const AccountTable = ({
                                                 busy={Boolean(isBatchProcessing || isRowOpening)}
                                                 onReset={onResetBrowser}
                                             />
+                                        )}
+                                        {onProbeAccount && (
+                                            <button
+                                                type="button"
+                                                onClick={() => { if (!isRowActionLocked && !isRowProbing) onProbeAccount(acc); }}
+                                                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                                disabled={isRowActionLocked || isRowProbing}
+                                                className="gm-icon-btn gm-row-action-btn"
+                                                style={{ width: 25, height: 25 }}
+                                                title={isRowProbing ? '正在检测权益 / 反重力 / Colab…' : '自动检测账号权益、反重力与 Colab 计算单元'}
+                                                aria-label="自动检测账号"
+                                            >
+                                                {isRowProbing
+                                                    ? <Loader2 size={13} className="animate-spin" />
+                                                    : <ShieldCheck size={14} />}
+                                            </button>
                                         )}
                                         <button
                                             type="button"
@@ -898,7 +984,7 @@ const AccountTable = ({
                             );
                         }) : (
                             <tr>
-                                <td colSpan="14">
+                                <td colSpan="15">
                                     <EmptyState
                                         icon="people"
                                         title="未找到相关账号"

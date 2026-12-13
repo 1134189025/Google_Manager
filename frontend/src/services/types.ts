@@ -493,6 +493,7 @@ export interface OAuthStatusInfo {
   status: 'pending' | 'exchanging' | 'connected' | 'error' | 'cancelled' | 'expired';
   error: string;
   subscriptionId: number;
+  accountId: number;
 }
 
 export interface AntigravityQuotaResult {
@@ -787,6 +788,94 @@ export interface AgentMessageItem {
   createdAt: string;
 }
 
+export type AntigravityStatus =
+  | 'unknown'
+  | 'normal'
+  | 'banned'
+  | 'verify_required'
+  | 'region_blocked'
+  | 'ineligible'
+  | 'token_revoked'
+  | 'error';
+
+export type AccountOAuthProviderId = 'gemini' | 'colab';
+
+export interface AccountProbe {
+  accountId: number;
+  hasGeminiOauth: boolean;
+  geminiOauthEmail: string | null;
+  geminiOauthInherited: boolean;
+  hasColabOauth: boolean;
+  colabOauthEmail: string | null;
+  detectedStatus: AccountStatus | null;
+  detectedTierId: string | null;
+  detectedTierName: string | null;
+  detectedCredits: number | null;
+  entitlementSource: string | null;
+  antigravityStatus: AntigravityStatus;
+  antigravityReasonCode: string | null;
+  antigravityMessage: string | null;
+  antigravityActionUrl: string | null;
+  antigravityCheckedAt: string | null;
+  colabComputeUnits: number | null;
+  colabConsumptionRate: number | null;
+  colabTier: string | null;
+  colabSource: string | null;
+  colabError: string | null;
+  colabCheckedAt: string | null;
+  manualStatusLocked: boolean;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+  updatedAt: string | null;
+}
+
+export interface AccountProbeSettings {
+  autoSyncStatus: boolean;
+  respectManualStatus: boolean;
+  openOauthInAccountBrowser: boolean;
+  batchDelayMs: number;
+  autoRefreshHours: number;
+}
+
+export interface AccountProbeSettingsInput {
+  autoSyncStatus?: boolean;
+  respectManualStatus?: boolean;
+  openOauthInAccountBrowser?: boolean;
+  batchDelayMs?: number;
+  autoRefreshHours?: number;
+}
+
+export interface ColabOAuthConfigView {
+  configured: boolean;
+  source: string;
+  clientIdHint: string | null;
+  hasClientSecret: boolean;
+}
+
+export interface ColabOAuthConfigInput {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  rawJson?: string | null;
+  clear?: boolean;
+}
+
+export interface AccountProbeOptions {
+  scope?: 'all' | 'antigravity' | 'colab';
+  allowBrowserFallback?: boolean;
+}
+
+export interface AccountProbeRunResult {
+  probe: AccountProbe;
+  account: Account;
+  statusSynced: boolean;
+  warnings: string[];
+}
+
+export interface ApplyDetectedStatusResult {
+  account: Account;
+  probe: AccountProbe;
+}
+
 export interface ApiAdapter {
   getAccounts(search?: string): Promise<Account[]>;
   getDeletedAccounts(): Promise<Account[]>;
@@ -817,6 +906,7 @@ export interface ApiAdapter {
     path: string,
   ): Promise<ExportFileResult>;
   openAccountBrowser(accountId: number): Promise<OpenBrowserResult>;
+  openAccountBrowserUrl(accountId: number, url: string): Promise<OpenBrowserResult>;
   getBrowserStatuses(emails: string[]): Promise<BrowserStatusMap>;
   clearBrowserCache(accountIds: number[] | null): Promise<ClearBrowserCacheResult>;
   deleteBrowserProfiles(emails: string[]): Promise<DeleteBrowserProfilesResult>;
@@ -919,4 +1009,27 @@ export interface ApiAdapter {
   createAccountCategory(category: AccountCategoryInput): Promise<AccountCategory>;
   updateAccountCategory(id: number, category: AccountCategoryInput): Promise<AccountCategory>;
   deleteAccountCategory(id: number): Promise<void>;
+  getAccountProbes(accountIds?: number[] | null): Promise<AccountProbe[]>;
+  getAccountProbeSettings(): Promise<AccountProbeSettings>;
+  saveAccountProbeSettings(settings: AccountProbeSettingsInput): Promise<AccountProbeSettings>;
+  getColabOauthConfig(): Promise<ColabOAuthConfigView>;
+  saveColabOauthConfig(config: ColabOAuthConfigInput): Promise<ColabOAuthConfigView>;
+  startAccountOauth(
+    accountId: number,
+    provider: AccountOAuthProviderId,
+    useAccountBrowser?: boolean,
+  ): Promise<OAuthStartInfo>;
+  getAccountOauthStatus(sessionId: string): Promise<OAuthStatusInfo>;
+  completeAccountOauth(sessionId: string, callbackInput: string): Promise<AccountProbe>;
+  cancelAccountOauth(sessionId: string): Promise<void>;
+  disconnectAccountOauth(
+    accountId: number,
+    provider: AccountOAuthProviderId | 'all',
+  ): Promise<AccountProbe>;
+  probeAccount(
+    accountId: number,
+    options?: AccountProbeOptions,
+  ): Promise<AccountProbeRunResult>;
+  applyDetectedAccountStatus(accountId: number): Promise<ApplyDetectedStatusResult>;
+  setAccountManualStatusLock(accountId: number, locked: boolean): Promise<AccountProbe>;
 }

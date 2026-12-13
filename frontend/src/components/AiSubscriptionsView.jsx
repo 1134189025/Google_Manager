@@ -121,6 +121,7 @@ const AiSubscriptionsView = ({
     fxRate = DEFAULT_USD_CNY_RATE,
     onNotify,
     onOverviewChanged,
+    onGoogleAccountSynced,
 }) => {
     const [subs, setSubs] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -414,6 +415,9 @@ const AiSubscriptionsView = ({
             const res = await api.refreshAiSubscriptionQuota(sub.id);
             if (res.success && res.data) {
                 setSubs(prev => prev.map(s => (s.id === sub.id ? res.data : s)));
+                if (sub.oauthProvider === 'gemini' || res.data.oauthProvider === 'gemini') {
+                    onGoogleAccountSynced?.();
+                }
                 if (res.data.usageError) {
                     onNotify?.(res.data.usageError, 'error');
                 } else {

@@ -651,8 +651,59 @@ pub fn detect_browser(candidates: &[PathBuf], exists: impl Fn(&Path) -> bool) ->
     candidates.iter().find(|path| exists(path)).cloned()
 }
 
-/// 启动参数；首次打开时直接进入 Google 登录页
-pub fn build_launch_args(profile_dir: &Path, email: &str, first_launch: bool) -> Vec<OsString> {
+/// 解析可直接执行的浏览器二进制路径（macOS `.app` 会解析到 `Contents/MacOS/` 内部可执行文件）
+pub fn resolve_browser_binary(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if is_app_bundle(path) {
+        let macos_dir = path.join("Contents").join("MacOS");
+        for known in ["Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"] {
+            let candidate = macos_dir.join(known);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&macos_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 校验允许在账号独立浏览器中打开的 Google 域 HTTPS 链接（防止开放重定向到第三方站点）
+pub fn validate_allowed_google_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("链接为空或长度超限".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "链接格式不正确".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("只允许打开 HTTPS 的 Google 链接".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "链接缺少主机名".to_string())?;
+    let allowed = host == "google.com" || host.ends_with(".google.com");
+    if !allowed {
+        return Err(format!("不允许在账号独立浏览器打开非 Google 域名：{}", host));
+    }
+    Ok(parsed.to_string())
+}
+
+/// 启动参数；可选指定打开 URL（首次打开且未指定 URL 时进入 Google 登录页）
+pub fn build_launch_args_with_url(
+    profile_dir: &Path,
+    email: &str,
+    url: Option<&str>,
+    first_launch: bool,
+) -> Vec<OsString> {
     let mut user_data_dir = OsString::from("--user-data-dir=");
     user_data_dir.push(profile_dir.as_os_str());
 
@@ -662,10 +713,17 @@ pub fn build_launch_args(profile_dir: &Path, email: &str, first_launch: bool) ->
         OsString::from("--no-default-browser-check"),
         OsString::from(format!("--window-name={}", email.trim())),
     ];
-    if first_launch {
+    if let Some(target_url) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(OsString::from(target_url));
+    } else if first_launch {
         args.push(OsString::from(LOGIN_URL));
     }
     args
+}
+
+/// 启动参数；首次打开时直接进入 Google 登录页
+pub fn build_launch_args(profile_dir: &Path, email: &str, first_launch: bool) -> Vec<OsString> {
+    build_launch_args_with_url(profile_dir, email, None, first_launch)
 }
 
 // ─── 运行环境解析 ─────────────────────────────────────────────────────
@@ -1597,15 +1655,35 @@ pub fn profile_status(profile_dir: &Path) -> &'static str {
     }
 }
 
-/// 批量查询状态，键为调用方传入的原始邮箱
-pub fn statuses(root: &Path, emails: &[String]) -> HashMap<String, String> {
+/// 批量查询状态，键为调用方传入的原始邮箱；可排除正在进行临时无头探测的配置目录键
+pub fn statuses_excluding(
+    root: &Path,
+    emails: &[String],
+    hidden_probe_keys: &HashSet<String>,
+) -> HashMap<String, String> {
     emails
         .iter()
         .map(|email| {
-            let status = profile_status(&profile_dir(root, email));
+            let key = profile_key(email);
+            let dir = root.join(&key);
+            let status = if hidden_probe_keys.contains(&key) {
+                if dir.is_dir() {
+                    STATUS_CREATED
+                } else {
+                    STATUS_NONE
+                }
+            } else {
+                profile_status(&dir)
+            };
             (email.clone(), status.to_string())
         })
         .collect()
+}
+
+/// 批量查询状态，键为调用方传入的原始邮箱
+#[allow(dead_code)]
+pub fn statuses(root: &Path, emails: &[String]) -> HashMap<String, String> {
+    statuses_excluding(root, emails, &HashSet::new())
 }
 
 /// 以独立进程启动浏览器，不等待其退出；关闭管理器不影响已打开的浏览器
@@ -1710,6 +1788,46 @@ pub fn open_profile(
     let first_launch = !dir.is_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器配置目录失败: {}", e))?;
     spawn_detached(browser, &build_launch_args(&dir, email, first_launch))?;
+    Ok(OpenBrowserResult {
+        action: ACTION_LAUNCHED.to_string(),
+        first_launch,
+    })
+}
+
+/// 打开账号浏览器并导航到指定 Google URL：
+/// - 未运行：直接以该配置目录启动并打开 URL
+/// - 运行中：将 URL 交给同一配置目录的 Chromium 单实例新开标签页，并把窗口切到前台
+pub fn open_profile_with_url(
+    browser: Option<&Path>,
+    root: &Path,
+    email: &str,
+    url: &str,
+) -> Result<OpenBrowserResult, String> {
+    let valid_url = validate_allowed_google_url(url)?;
+    let browser = browser.ok_or("未找到 Chrome 或 Edge，请在设置里指定浏览器程序")?;
+    if !browser_program_exists(browser) {
+        return Err(format!("浏览器程序不存在：{}", browser.display()));
+    }
+    let dir = profile_dir(root, email);
+
+    if let Some(pid) = find_running_pid(&dir) {
+        spawn_detached(
+            browser,
+            &build_launch_args_with_url(&dir, email, Some(&valid_url), false),
+        )?;
+        let _ = focus_browser_window(pid);
+        return Ok(OpenBrowserResult {
+            action: ACTION_FOCUSED.to_string(),
+            first_launch: false,
+        });
+    }
+
+    let first_launch = !dir.is_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器配置目录失败: {}", e))?;
+    spawn_detached(
+        browser,
+        &build_launch_args_with_url(&dir, email, Some(&valid_url), first_launch),
+    )?;
     Ok(OpenBrowserResult {
         action: ACTION_LAUNCHED.to_string(),
         first_launch,
@@ -3344,5 +3462,30 @@ mod tests {
         let result = statuses(tmp.path(), &emails);
         assert_eq!(result.get("a@gmail.com").map(String::as_str), Some(STATUS_CREATED));
         assert_eq!(result.get("b@gmail.com").map(String::as_str), Some(STATUS_NONE));
+    }
+
+    #[test]
+    fn validate_allowed_google_url_and_statuses_excluding() {
+        assert!(validate_allowed_google_url("https://accounts.google.com/o/oauth2/v2/auth?x=1").is_ok());
+        assert!(validate_allowed_google_url("https://colab.research.google.com/tun/m/ccu-info").is_ok());
+        assert!(validate_allowed_google_url("https://support.google.com/accounts").is_ok());
+        assert!(validate_allowed_google_url("http://accounts.google.com/insecure").is_err());
+        assert!(validate_allowed_google_url("https://evil-google.com/phish").is_err());
+
+        let args = build_launch_args_with_url(
+            Path::new("E:\\Profiles\\abcdef123456"),
+            "user@gmail.com",
+            Some("https://accounts.google.com/verify"),
+            true,
+        );
+        assert_eq!(args.last().unwrap(), &OsString::from("https://accounts.google.com/verify"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let email = "probe@gmail.com".to_string();
+        fs::create_dir_all(profile_dir(tmp.path(), &email)).unwrap();
+        let mut hidden = HashSet::new();
+        hidden.insert(profile_key(&email));
+        let st = statuses_excluding(tmp.path(), &[email.clone()], &hidden);
+        assert_eq!(st.get(&email).map(String::as_str), Some(STATUS_CREATED));
     }
 }

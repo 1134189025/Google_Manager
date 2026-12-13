@@ -1,10 +1,13 @@
+mod account_probe;
 mod agent;
 mod ai_quota;
 mod app_paths;
 mod asset_commands;
 mod assets_db;
 mod browser;
+mod browser_probe;
 mod cloudflare;
+mod colab_probe;
 mod commands;
 mod database;
 mod domain_probe;
@@ -17,6 +20,7 @@ mod tray;
 pub use database::{init_database, Database};
 
 use std::sync::Mutex;
+use tauri::Manager;
 
 /// 启动桌面应用（自用版：无 HTTP 服务、无登录、无加密）
 pub fn run() {
@@ -34,6 +38,8 @@ pub fn run() {
         .manage(db)
         .manage(sms::SmsService::new())
         .manage(ai_quota::AiOAuthManager::new())
+        .manage(account_probe::AccountProbeInFlight::new())
+        .manage(browser_probe::BrowserProbeCoordinator::new())
         .manage(ssh_client::SshSessionManager::new())
         .manage(agent::AgentStreamManager::new())
         .manage(tray::AppCloseState::new())
@@ -77,6 +83,7 @@ pub fn run() {
             commands::export_accounts_to_file,
             commands::fetch_sms_code,
             commands::open_account_browser,
+            commands::open_account_browser_url,
             commands::get_browser_statuses,
             commands::clear_browser_cache,
             commands::delete_browser_profiles,
@@ -171,11 +178,29 @@ pub fn run() {
             asset_commands::create_account_category,
             asset_commands::update_account_category,
             asset_commands::delete_account_category,
+            asset_commands::get_account_probes,
+            asset_commands::get_account_probe_settings,
+            asset_commands::save_account_probe_settings,
+            asset_commands::get_colab_oauth_config,
+            asset_commands::save_colab_oauth_config,
+            asset_commands::start_account_oauth,
+            asset_commands::get_account_oauth_status,
+            asset_commands::complete_account_oauth,
+            asset_commands::cancel_account_oauth,
+            asset_commands::disconnect_account_oauth,
+            asset_commands::probe_account,
+            asset_commands::apply_detected_account_status,
+            asset_commands::set_account_manual_status_lock,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            if let Some(coord) = app_handle.try_state::<browser_probe::BrowserProbeCoordinator>() {
+                coord.kill_all_active();
+            }
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             tray::show_main_window(app_handle);

@@ -1215,6 +1215,148 @@ const api = {
             console.error('Failed to delete account category:', error);
             return { success: false, message: getErrorMessage(error) };
         }
+    },
+
+    // ─── 谷歌账号权益 / 反重力 / Colab 自动探测与账号级 OAuth ─────
+
+    async openAccountBrowserUrl(accountId, url) {
+        try {
+            const data = await adapter.openAccountBrowserUrl(accountId, url);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to open account browser URL:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async getAccountProbes(accountIds = null) {
+        try {
+            const data = await adapter.getAccountProbes(accountIds);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get account probes:', error);
+            return { success: false, data: [], message: getErrorMessage(error) };
+        }
+    },
+
+    async getAccountProbeSettings() {
+        try {
+            const data = await adapter.getAccountProbeSettings();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get account probe settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async saveAccountProbeSettings(settings) {
+        try {
+            const data = await adapter.saveAccountProbeSettings(settings);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to save account probe settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async getColabOauthConfig() {
+        try {
+            const data = await adapter.getColabOauthConfig();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get Colab OAuth config:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async saveColabOauthConfig(config) {
+        try {
+            const data = await adapter.saveColabOauthConfig(config);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to save Colab OAuth config:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async startAccountOauth(accountId, provider, useAccountBrowser) {
+        try {
+            const data = await adapter.startAccountOauth(accountId, provider, useAccountBrowser);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to start account OAuth:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async getAccountOauthStatus(sessionId) {
+        try {
+            const data = await adapter.getAccountOauthStatus(sessionId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get account OAuth status:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async completeAccountOauth(sessionId, callbackInput) {
+        try {
+            const data = await adapter.completeAccountOauth(sessionId, callbackInput);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to complete account OAuth:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async cancelAccountOauth(sessionId) {
+        try {
+            await adapter.cancelAccountOauth(sessionId);
+            return { success: true };
+        } catch (error) {
+            console.error('Failed to cancel account OAuth:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async disconnectAccountOauth(accountId, provider) {
+        try {
+            const data = await adapter.disconnectAccountOauth(accountId, provider);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to disconnect account OAuth:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async probeAccount(accountId, options = {}) {
+        try {
+            const data = await adapter.probeAccount(accountId, options);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to probe account:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async applyDetectedAccountStatus(accountId) {
+        try {
+            const data = await adapter.applyDetectedAccountStatus(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to apply detected account status:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async setAccountManualStatusLock(accountId, locked) {
+        try {
+            const data = await adapter.setAccountManualStatusLock(accountId, locked);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to update manual status lock:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
     }
 };
 

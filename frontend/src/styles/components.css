@@ -802,6 +802,122 @@
   color: #fbbf24;
 }
 
+/* 账号自动检测状态（反重力健康 + Colab 计算单元） */
+.gm-probe-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.gm-probe-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 0;
+  cursor: pointer;
+  transition: box-shadow var(--t-fast), opacity var(--t-fast);
+}
+
+.gm-probe-pill:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.gm-probe-pill.is-normal {
+  background: rgba(16, 185, 129, .14);
+  color: #059669;
+}
+
+.gm-probe-pill.is-banned {
+  background: rgba(239, 68, 68, .15);
+  color: #dc2626;
+}
+
+.gm-probe-pill.is-verify {
+  background: rgba(245, 158, 11, .16);
+  color: #b45309;
+}
+
+.gm-probe-pill.is-warn {
+  background: rgba(234, 179, 8, .16);
+  color: #a16207;
+}
+
+.gm-probe-pill.is-muted,
+.gm-probe-pill.is-idle {
+  background: var(--fill-2);
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+:root[data-scheme="dark"] .gm-probe-pill.is-normal,
+:root[data-theme="dark"] .gm-probe-pill.is-normal {
+  background: rgba(16, 185, 129, .2);
+  color: #34d399;
+}
+
+:root[data-scheme="dark"] .gm-probe-pill.is-banned,
+:root[data-theme="dark"] .gm-probe-pill.is-banned {
+  background: rgba(239, 68, 68, .22);
+  color: #f87171;
+}
+
+:root[data-scheme="dark"] .gm-probe-pill.is-verify,
+:root[data-theme="dark"] .gm-probe-pill.is-verify {
+  background: rgba(245, 158, 11, .22);
+  color: #fbbf24;
+}
+
+:root[data-scheme="dark"] .gm-probe-pill.is-warn,
+:root[data-theme="dark"] .gm-probe-pill.is-warn {
+  background: rgba(234, 179, 8, .2);
+  color: #facc15;
+}
+
+.gm-probe-cu {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gm-probe-cu.is-empty {
+  color: var(--text-3);
+}
+
+.gm-probe-cu.is-error {
+  color: #d97706;
+}
+
+:root[data-scheme="dark"] .gm-probe-cu.is-error,
+:root[data-theme="dark"] .gm-probe-cu.is-error {
+  color: #fbbf24;
+}
+
+.gm-probe-mismatch-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
 .gm-chip {
   display: inline-flex;
   align-items: center;
