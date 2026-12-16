@@ -159,6 +159,8 @@ const AccountListView = ({
     onInlineEditMany,
     onBatchDelete,
     onRefreshAccounts,
+    onUpsertAccount,
+    onSilentRefreshAccounts,
     loading,
     onSearchChange,
     onNotify,
@@ -178,11 +180,14 @@ const AccountListView = ({
         isOpen: false,
         mode: 'full_probe',
         scope: 'filtered',
+        initialViewMode: 'auto',
+        openSeq: 0,
     });
     const [inlineRecentValuesByField, setInlineRecentValuesByField] = useState(() => buildEmptyRecentValues());
     const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
     const searchInputRef = useRef(null);
     const handledActionIdRef = useRef(0);
+    const silentRefreshTimerRef = useRef(null);
 
     const knownCategoryNames = useMemo(
         () => accountCategories.map(cat => cat.name).filter(Boolean),
@@ -272,10 +277,39 @@ const AccountListView = ({
     const [isBatchProcessing, setIsBatchProcessing] = useState(false);
     const isBatchProcessingRef = useRef(false);
 
-    const handleProbeAccountSynced = useCallback(() => {
-        onRefreshAccounts?.();
+    useEffect(() => () => {
+        if (silentRefreshTimerRef.current) {
+            clearTimeout(silentRefreshTimerRef.current);
+            silentRefreshTimerRef.current = null;
+        }
+    }, []);
+
+    const scheduleSilentRefreshAccounts = useCallback(() => {
+        if (typeof onSilentRefreshAccounts === 'function') {
+            if (silentRefreshTimerRef.current) {
+                clearTimeout(silentRefreshTimerRef.current);
+            }
+            silentRefreshTimerRef.current = setTimeout(() => {
+                silentRefreshTimerRef.current = null;
+                onSilentRefreshAccounts();
+            }, 400);
+        } else {
+            onRefreshAccounts?.();
+        }
+    }, [onSilentRefreshAccounts, onRefreshAccounts]);
+
+    const handleProbeAccountSynced = useCallback((updatedAccount) => {
+        if (updatedAccount && typeof updatedAccount === 'object' && updatedAccount.id != null) {
+            if (typeof onUpsertAccount === 'function') {
+                onUpsertAccount(updatedAccount);
+            } else {
+                onRefreshAccounts?.();
+            }
+        } else {
+            scheduleSilentRefreshAccounts();
+        }
         onProbeStateChanged?.();
-    }, [onRefreshAccounts, onProbeStateChanged]);
+    }, [onUpsertAccount, onRefreshAccounts, scheduleSilentRefreshAccounts, onProbeStateChanged]);
 
     const accountProbes = useAccountProbes({
         accounts: countSourceAccounts,
@@ -397,8 +431,14 @@ const AccountListView = ({
     const pagination = usePagination(sortedAccounts, 100);
 
     const probeDialogAccount = useMemo(
-        () => countSourceAccounts.find(a => a.id === probeDialogAccountId) || null,
-        [countSourceAccounts, probeDialogAccountId],
+        () => {
+            if (probeDialogAccountId == null) return null;
+            return accounts.find(a => a.id === probeDialogAccountId)
+                || countSourceAccounts.find(a => a.id === probeDialogAccountId)
+                || accountsById[probeDialogAccountId]
+                || null;
+        },
+        [accounts, countSourceAccounts, accountsById, probeDialogAccountId],
     );
 
     // 弹窗打开期间即使该账号因筛选变化（如「未检测」探测完成）离开当前分页列表，仍保留在 2FA/短信跟踪集合中
@@ -427,8 +467,14 @@ const AccountListView = ({
 
     const handleAutomationProbeUpdated = useCallback((probe) => {
         accountProbes.upsertProbe(probe);
+        if (probe?.detectedStatus && probe?.accountId != null) {
+            const currentAcc = accountsById[probe.accountId];
+            if (currentAcc && currentAcc.status !== probe.detectedStatus) {
+                scheduleSilentRefreshAccounts();
+            }
+        }
         onProbeStateChanged?.();
-    }, [accountProbes.upsertProbe, onProbeStateChanged]);
+    }, [accountProbes.upsertProbe, accountsById, scheduleSilentRefreshAccounts, onProbeStateChanged]);
 
     const handleAutomationBrowserChanged = useCallback(() => {
         refreshBrowserStatus();
@@ -466,18 +512,50 @@ const AccountListView = ({
     const automatingAccountIdsRef = useRef(automatingAccountIds);
     automatingAccountIdsRef.current = automatingAccountIds;
 
-    const openAutomationCenter = useCallback((mode = 'full_probe', scope = 'filtered') => {
-        setAutomationModal({ isOpen: true, mode, scope });
-    }, []);
+    const openAutomationCenter = useCallback((mode = 'full_probe', scope = 'filtered', options = {}) => {
+        const isStartingNewTask = Boolean(options?.startNew);
+        if (isStartingNewTask && !automation.isRunning && automation.waitingHumanItems.length === 0) {
+            if (!isTauriRuntime()) {
+                onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
+                return;
+            }
+            const totalAvailable = countSourceAccounts.length;
+            if (totalAvailable === 0) {
+                onNotify?.('当前没有可执行的账号，请先导入账号', 'warning');
+                return;
+            }
+        }
+        const resolvedViewMode = options?.initialViewMode
+            || (isStartingNewTask && !automation.isRunning && automation.waitingHumanItems.length === 0
+                ? 'config'
+                : 'auto');
+        setAutomationModal(prev => ({
+            isOpen: true,
+            mode,
+            scope,
+            initialViewMode: resolvedViewMode,
+            openSeq: (prev?.openSeq || 0) + 1,
+        }));
+    }, [automation.isRunning, automation.waitingHumanItems.length, countSourceAccounts.length, onNotify]);
 
     const handleRunSingleAutomation = useCallback(async (acc) => {
         if (!acc?.id) return;
-        setProbeDialogAccountId(null);
-        if (automationRunning) {
-            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
+        if (!isTauriRuntime()) {
+            onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
             return;
         }
-        setAutomationModal({ isOpen: true, mode: 'full_probe', scope: 'selected' });
+        setProbeDialogAccountId(null);
+        if (automationRunning) {
+            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
+            return;
+        }
+        setAutomationModal(prev => ({
+            isOpen: true,
+            mode: 'full_probe',
+            scope: 'selected',
+            initialViewMode: 'monitor',
+            openSeq: (prev?.openSeq || 0) + 1,
+        }));
         await automation.startJob({
             mode: 'full_probe',
             accountIds: [acc.id],
@@ -488,7 +566,7 @@ const AccountListView = ({
             skipAlreadyLoggedIn: false,
             forceRecheck: true,
         });
-    }, [automation, automationRunning, openAutomationCenter]);
+    }, [automation, automationRunning, onNotify, openAutomationCenter]);
     const [openingBrowserIds, setOpeningBrowserIds] = useState(() => new Set());
     const openingBrowserIdsRef = useRef(new Set());
     const [resettingBrowserIds, setResettingBrowserIds] = useState(() => new Set());
@@ -1045,7 +1123,11 @@ const AccountListView = ({
             setProbeDialogAccountId(acc.id);
             return;
         }
-        await accountProbes.probeAccount(acc.id, { scope: 'all', allowBrowserFallback: true });
+        await accountProbes.probeAccount(acc.id, {
+            scope: 'all',
+            allowBrowserFallback: true,
+            forceRefresh: true,
+        });
         onProbeStateChanged?.();
     }, [accountProbes, browserStatuses, notifyError, onProbeStateChanged]);
 
@@ -1061,14 +1143,20 @@ const AccountListView = ({
     }, [notifyError]);
 
     const handleBatchAutoLogin = useCallback(() => {
-        if (selectedAccountIds.length === 0) return;
-        openAutomationCenter('login_only', 'selected');
-    }, [openAutomationCenter, selectedAccountIds.length]);
+        if (selectedAccountIds.length === 0) {
+            onNotify?.('请先勾选至少一个账号后再执行批量自动登录', 'warning');
+            return;
+        }
+        openAutomationCenter('login_only', 'selected', { startNew: true });
+    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
     const handleBatchAutoProbe = useCallback(() => {
-        if (selectedAccountIds.length === 0) return;
-        openAutomationCenter('full_probe', 'selected');
-    }, [openAutomationCenter, selectedAccountIds.length]);
+        if (selectedAccountIds.length === 0) {
+            onNotify?.('请先勾选至少一个账号后再执行批量全面检测', 'warning');
+            return;
+        }
+        openAutomationCenter('full_probe', 'selected', { startNew: true });
+    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
     const handleBatchProbeOAuth = useCallback(async () => {
         if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
@@ -1528,7 +1616,7 @@ const AccountListView = ({
                                 glass
                                 pill
                                 prominent={automation.waitingHumanItems.length > 0}
-                                onClick={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
+                                onClick={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' })}
                                 title="点击打开浏览器自动化任务中心"
                             >
                                 <FluentIcon name="bot" size={16} />
@@ -1545,6 +1633,7 @@ const AccountListView = ({
                                     onClick={() => openAutomationCenter(
                                         'login_only',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                        { startNew: true },
                                     )}
                                     title="批量自动打开独立浏览器登录 Google 账号"
                                 >
@@ -1557,6 +1646,7 @@ const AccountListView = ({
                                     onClick={() => openAutomationCenter(
                                         'full_probe',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                        { startNew: true },
                                     )}
                                     title="批量自动登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
                                 >
@@ -2060,10 +2150,7 @@ const AccountListView = ({
                     accountProbes.upsertProbe(updated);
                     onProbeStateChanged?.();
                 }}
-                onAccountSynced={() => {
-                    onRefreshAccounts?.();
-                    onProbeStateChanged?.();
-                }}
+                onAccountSynced={handleProbeAccountSynced}
                 onOpenSettings={() => {
                     setProbeDialogAccountId(null);
                     setProbeSettingsOpen(true);
@@ -2072,7 +2159,7 @@ const AccountListView = ({
                 accountAutomating={Boolean(probeDialogAccount && automatingAccountIds.has(probeDialogAccount.id))}
                 onOpenAutomationCenter={() => {
                     setProbeDialogAccountId(null);
-                    openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
+                    openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
                 }}
                 onRunSingleAutomation={handleRunSingleAutomation}
                 onNotify={onNotify}
@@ -2083,7 +2170,15 @@ const AccountListView = ({
             <AccountProbeSettingsDialog
                 isOpen={probeSettingsOpen}
                 onSaved={(saved) => {
-                    accountProbes.setSettings(saved);
+                    const nextProbeSettings = saved && typeof saved === 'object' && 'probeSettings' in saved
+                        ? saved.probeSettings
+                        : saved;
+                    if (nextProbeSettings) {
+                        accountProbes.setSettings(nextProbeSettings);
+                    }
+                    if (saved && typeof saved === 'object' && saved.automationSettings) {
+                        automation.applyLocalSettings?.(saved.automationSettings);
+                    }
                     automation.refreshSettings?.();
                     onProbeStateChanged?.();
                 }}
@@ -2097,6 +2192,8 @@ const AccountListView = ({
                 onClose={() => setAutomationModal(prev => ({ ...prev, isOpen: false }))}
                 initialMode={automationModal.mode}
                 initialScope={automationModal.scope}
+                initialViewMode={automationModal.initialViewMode}
+                openSeq={automationModal.openSeq}
                 selectedIds={selectedAccountIds}
                 filteredIds={currentResultAccountIds}
                 allIds={allAccountIds}
@@ -2104,6 +2201,8 @@ const AccountListView = ({
                 probesById={accountProbes.probesById}
                 smsCodes={smsCodes}
                 onSmsRefresh={handleSmsRefresh}
+                onOpenProbeActionUrl={handleOpenProbeActionUrl}
+                onOpenSettings={() => setProbeSettingsOpen(true)}
                 onCopy={copyToClipboard}
                 onNotify={onNotify}
                 automation={automation}
@@ -2117,7 +2216,7 @@ const AccountListView = ({
                 isPaused={automation.isPaused}
                 waitingHumanItems={automation.waitingHumanItems}
                 liftAboveFloatbar={selection.selectedIds.size > 0 || accountProbes.batchProgress.running}
-                onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
+                onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' })}
             />
         </>
     );

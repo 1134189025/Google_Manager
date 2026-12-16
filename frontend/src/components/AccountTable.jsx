@@ -17,6 +17,7 @@ import {
     formatColabTierLabel,
     formatColabUnits,
     formatFamilyRoleLabel,
+    formatMembershipPlanLabel,
     formatPreflightStatusLabel,
     getAntigravityStatusMeta,
     getAutomationItemStatusMeta,
@@ -1009,13 +1010,15 @@ const AccountTable = ({
                             const autoMeta = isAutoActive ? getAutomationItemStatusMeta(autoItem.status) : null;
                             const statusMismatch = hasPendingStatusMismatch(acc, probe);
                             const isRowProbing = Boolean(probingIds?.has(acc.id));
+                            const membershipPlanLabel = formatMembershipPlanLabel(probe?.membershipPlan);
                             const probeTooltipParts = [
                                 probe?.antigravityMessage
                                     ? `${agyMeta.label}：${probe.antigravityMessage}`
                                     : `${agyMeta.description}${probe?.detectedTierId ? `（档位：${probe.detectedTierId}）` : ''}`,
                             ];
-                            if (preflightLabel) probeTooltipParts.push(`1-Token 推理验封：${preflightLabel}`);
-                            if (probe?.membershipPlan) probeTooltipParts.push(`会员方案：${probe.membershipPlan}`);
+                            if (probe?.antigravityReasonCode) probeTooltipParts.push(`原因码：${probe.antigravityReasonCode}`);
+                            if (preflightLabel) probeTooltipParts.push(`1-Token 预检：${preflightLabel}`);
+                            if (membershipPlanLabel) probeTooltipParts.push(`会员方案：${membershipPlanLabel}`);
                             if (probe?.familyRole) {
                                 const roleLabel = formatFamilyRoleLabel(probe.familyRole);
                                 const memberCount = typeof probe.familyMemberCount === 'number'
@@ -1186,7 +1189,7 @@ const AccountTable = ({
                                             {familyBadgeText && (
                                                 <span
                                                     className={`gm-family-micro-badge is-${familyRoleKey}`}
-                                                    title={`家庭组角色：${formatFamilyRoleLabel(probe?.familyRole)}${typeof probe?.familyMemberCount === 'number' ? `（${probe.familyMemberCount} 人）` : ''}${probe?.membershipPlan ? ` · ${probe.membershipPlan}` : ''}`}
+                                                    title={`家庭组角色：${formatFamilyRoleLabel(probe?.familyRole)}${typeof probe?.familyMemberCount === 'number' ? `（${probe.familyMemberCount} 人）` : ''}${membershipPlanLabel ? ` · ${membershipPlanLabel}` : ''}`}
                                                 >
                                                     {familyBadgeText}
                                                 </span>

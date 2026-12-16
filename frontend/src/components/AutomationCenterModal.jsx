@@ -30,9 +30,48 @@ import { renderInBody } from '../utils/portal';
 import { computeLocalTotp } from '../utils/totpUtils';
 import { CountdownBar } from './glass';
 import {
+    extractPrimaryRecoveryEmail,
     formatAutomationHumanReason,
+    getAntigravityStatusMeta,
     getAutomationItemStatusMeta,
 } from '../utils/accountProbeUtils';
+
+function cleanAutomationLogText(text) {
+    return String(text || '').replace(/GEMINI_OAUTH_NOT_CONFIGURED:\s*/g, '');
+}
+
+function hasGeminiOauthConfigError(item) {
+    if (!item) return false;
+    if (String(item.message || '').includes('GEMINI_OAUTH_NOT_CONFIGURED')) return true;
+    if (Array.isArray(item.logs)) {
+        return item.logs.some(line => String(line || '').includes('GEMINI_OAUTH_NOT_CONFIGURED'));
+    }
+    return false;
+}
+
+const AutoScrollLogBox = ({ logs }) => {
+    const containerRef = useRef(null);
+    useEffect(() => {
+        const el = containerRef.current;
+        if (el) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }, [logs.length]);
+
+    return (
+        <div
+            ref={containerRef}
+            className="mt-2 ml-7 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] space-y-1 font-mono text-[10.5px] gm-text-2 overflow-y-auto"
+            style={{ maxHeight: 220 }}
+        >
+            {logs.map((line, idx) => (
+                <div key={idx} className="break-all leading-relaxed">
+                    {cleanAutomationLogText(line)}
+                </div>
+            ))}
+        </div>
+    );
+};
 
 function summarizeUrlHost(url) {
     if (!url) return '';
@@ -75,7 +114,7 @@ const QUEUE_FILTERS = [
     { id: 'all', label: '全部' },
     { id: 'running', label: '运行中' },
     { id: 'waiting_human', label: '待人工' },
-    { id: 'failed', label: '失败' },
+    { id: 'failed', label: '异常/跳过' },
     { id: 'succeeded', label: '已完成' },
 ];
 
@@ -166,6 +205,8 @@ const AutomationCenterModal = ({
     onClose,
     initialMode = 'full_probe',
     initialScope = 'filtered', // 'selected' | 'filtered' | 'all'
+    initialViewMode = 'auto', // 'config' | 'monitor' | 'auto'
+    openSeq = 0,
     selectedIds = [],
     filteredIds = [],
     allIds = [],
@@ -173,6 +214,8 @@ const AutomationCenterModal = ({
     probesById = {},
     smsCodes = {},
     onSmsRefresh,
+    onOpenProbeActionUrl,
+    onOpenSettings,
     onCopy,
     onNotify,
     automation,
@@ -216,8 +259,10 @@ const AutomationCenterModal = ({
 
     const copiedTimerRef = useRef(null);
     const wasOpenRef = useRef(false);
+    const lastOpenSeqRef = useRef(openSeq);
     const userEditedConfigRef = useRef(false);
     const fetchingAccountIdsRef = useRef(new Set());
+    const prevExternalSmsSigRef = useRef({});
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
 
@@ -225,11 +270,13 @@ const AutomationCenterModal = ({
         userEditedConfigRef.current = true;
     }, []);
 
-    // 仅在弹窗打开沿（!wasOpenRef.current && isOpen）初始化模式、范围、视图与配置
+    // 在弹窗打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时初始化模式、范围、视图与配置
     useEffect(() => {
         const openedNow = !wasOpenRef.current && isOpen;
+        const seqChanged = isOpen && openSeq !== lastOpenSeqRef.current;
         wasOpenRef.current = isOpen;
-        if (!openedNow) return;
+        lastOpenSeqRef.current = openSeq;
+        if (!openedNow && !seqChanged) return;
 
         userEditedConfigRef.current = false;
         setMode(initialMode || 'full_probe');
@@ -250,8 +297,11 @@ const AutomationCenterModal = ({
         setOnlyUnprocessed(false);
         setForceRecheck(false);
         setQueueFilter('all');
-        setViewMode('auto');
-    }, [isOpen, initialMode, initialScope, selectedIds.length, settings]);
+        const resolvedInitialView = initialViewMode === 'config' || initialViewMode === 'monitor'
+            ? initialViewMode
+            : 'auto';
+        setViewMode(resolvedInitialView);
+    }, [isOpen, openSeq, initialMode, initialScope, initialViewMode, selectedIds.length, settings]);
 
     // settings 异步加载更新时，仅在弹窗打开且用户尚未手动修改配置时同步表单字段，绝不覆盖 viewMode
     useEffect(() => {
@@ -312,14 +362,55 @@ const AutomationCenterModal = ({
         if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     }, []);
 
-    // 待人工区实时 2FA 每秒刷新
+    // 外部 smsCodes 更新（fetchedAt / code / status 变化或首次到达有效短信）时清除对应账号的 localSmsMap，避免长期遮蔽自动轮询新短信
+    useEffect(() => {
+        if (!smsCodes || typeof smsCodes !== 'object') return;
+        const prevSigs = prevExternalSmsSigRef.current;
+        const nextSigs = {};
+        const changedIds = [];
+        for (const [id, entry] of Object.entries(smsCodes)) {
+            const sig = `${entry?.fetchedAt || ''}|${entry?.code || ''}|${entry?.status || ''}`;
+            nextSigs[id] = sig;
+            const hasMeaningfulExternal = Boolean(entry?.code || entry?.fetchedAt || entry?.status === 'code');
+            if (
+                (prevSigs[id] !== undefined && prevSigs[id] !== sig)
+                || (prevSigs[id] === undefined && hasMeaningfulExternal)
+            ) {
+                changedIds.push(id);
+            }
+        }
+        prevExternalSmsSigRef.current = nextSigs;
+        if (changedIds.length === 0) return;
+        setLocalSmsMap((prev) => {
+            let mutated = false;
+            const next = { ...prev };
+            for (const id of changedIds) {
+                if (id in next) {
+                    delete next[id];
+                    mutated = true;
+                }
+            }
+            return mutated ? next : prev;
+        });
+    }, [smsCodes]);
+
+    // 待人工区实时 2FA 每秒刷新 + 窗口回到前台/聚焦时立刻刷新
     useEffect(() => {
         if (!isOpen || waitingHumanItems.length === 0) return undefined;
-        setTotpTick(Math.floor(Date.now() / 1000));
-        const timer = setInterval(() => {
-            setTotpTick(Math.floor(Date.now() / 1000));
-        }, 1000);
-        return () => clearInterval(timer);
+        const refreshNow = () => setTotpTick(Math.floor(Date.now() / 1000));
+        const handleVisibility = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            refreshNow();
+        };
+        refreshNow();
+        const timer = setInterval(refreshNow, 1000);
+        document.addEventListener('visibilitychange', handleVisibility);
+        window.addEventListener('focus', refreshNow);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            window.removeEventListener('focus', refreshNow);
+        };
     }, [isOpen, waitingHumanItems.length]);
 
     // 展示监控面板还是配置面板
@@ -352,11 +443,25 @@ const AutomationCenterModal = ({
 
     const failedOrCancelledIds = useMemo(() => {
         if (!Array.isArray(job?.items)) return [];
-        return job.items
-            .filter(it => it?.status === 'failed' || it?.status === 'cancelled')
-            .map(it => it.accountId)
-            .filter(id => id != null);
-    }, [job?.items]);
+        const seen = new Set();
+        const ids = [];
+        for (const it of job.items) {
+            const id = it?.accountId;
+            if (id == null || seen.has(id)) continue;
+            const st = it?.status;
+            const probeStatus = probesById?.[id]?.antigravityStatus;
+            if (
+                st === 'failed'
+                || st === 'cancelled'
+                || st === 'skipped'
+                || probeStatus === 'error'
+            ) {
+                seen.add(id);
+                ids.push(id);
+            }
+        }
+        return ids;
+    }, [job?.items, probesById]);
 
     const filteredQueueItems = useMemo(() => {
         const list = Array.isArray(job?.items) ? job.items : [];
@@ -368,10 +473,10 @@ const AutomationCenterModal = ({
             return list.filter(it => it.status === 'waiting_human');
         }
         if (queueFilter === 'failed') {
-            return list.filter(it => it.status === 'failed' || it.status === 'cancelled');
+            return list.filter(it => it.status === 'failed' || it.status === 'cancelled' || it.status === 'skipped');
         }
         if (queueFilter === 'succeeded') {
-            return list.filter(it => it.status === 'succeeded' || it.status === 'skipped');
+            return list.filter(it => it.status === 'succeeded');
         }
         return list;
     }, [job?.items, queueFilter]);
@@ -393,13 +498,39 @@ const AutomationCenterModal = ({
             if (typeof onCopy === 'function') {
                 const ret = await onCopy(text, label);
                 ok = ret !== false;
-            } else if (navigator?.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text);
-                onNotify?.(`已复制${label}`);
-                ok = true;
+            } else {
+                try {
+                    if (navigator?.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(text);
+                        ok = true;
+                    }
+                } catch {
+                    ok = false;
+                }
+                if (!ok && typeof document !== 'undefined') {
+                    const el = document.createElement('textarea');
+                    el.value = text;
+                    el.style.position = 'fixed';
+                    el.style.opacity = '0';
+                    document.body.appendChild(el);
+                    try {
+                        el.select();
+                        ok = Boolean(document.execCommand?.('copy'));
+                    } catch {
+                        ok = false;
+                    } finally {
+                        document.body.removeChild(el);
+                    }
+                }
+                if (ok) {
+                    onNotify?.(`已复制${label}`);
+                } else {
+                    onNotify?.('复制失败，请手动复制', 'error');
+                }
             }
         } catch {
             ok = false;
+            onNotify?.('复制失败，请手动复制', 'error');
         }
         if (ok) {
             setCopiedKey(key);
@@ -933,10 +1064,7 @@ const AutomationCenterModal = ({
                                         {waitingHumanItems.map((item) => {
                                             const acc = accountsById[item.accountId] || fetchedAccountsMap[item.accountId];
                                             const totp = acc?.secret ? computeLocalTotp(acc.secret, totpTick) : null;
-                                            const recoveryPrimary = String(acc?.recovery || '')
-                                                .split(/\r?\n/)
-                                                .map(s => s.trim())
-                                                .find(Boolean) || '';
+                                            const recoveryPrimary = extractPrimaryRecoveryEmail(acc?.recovery);
                                             const smsEntry = localSmsMap[item.accountId] || smsCodes[item.accountId];
                                             const smsCode = smsEntry?.code ? String(smsEntry.code) : '';
                                             const smsStale = Boolean(smsEntry?.stale);
@@ -1118,35 +1246,74 @@ const AutomationCenterModal = ({
                                     ) : (
                                         filteredQueueItems.map((item) => {
                                             const meta = getAutomationItemStatusMeta(item.status);
-                                            const logs = Array.isArray(item.logs) ? item.logs.slice(-5) : [];
+                                            const logs = Array.isArray(item.logs) ? item.logs.slice(-30) : [];
                                             const isExpanded = expandedLogIds.has(item.accountId);
+                                            const probe = probesById?.[item.accountId] || null;
+                                            const hasAgyStatus = Boolean(
+                                                probe?.antigravityStatus && probe.antigravityStatus !== 'unknown',
+                                            );
+                                            const agyMeta = hasAgyStatus
+                                                ? getAntigravityStatusMeta(probe.antigravityStatus)
+                                                : null;
+                                            const canOpenActionUrl = Boolean(
+                                                probe?.antigravityActionUrl
+                                                && (probe.antigravityStatus === 'verify_required' || probe.antigravityStatus === 'banned'),
+                                            );
+                                            const actionAccount = accountsById[item.accountId]
+                                                || fetchedAccountsMap[item.accountId]
+                                                || { id: item.accountId, email: item.email };
+                                            const showOauthConfigGuide = hasGeminiOauthConfigError(item);
+                                            const cleanedMessage = cleanAutomationLogText(item.message || item.step);
                                             return (
                                                 <div
                                                     key={item.accountId}
-                                                    className={`gm-auto-queue-row is-${meta.tone}`}
+                                                    className={`gm-auto-queue-row is-${meta.tone} min-w-0`}
                                                 >
-                                                    <div className="flex items-center justify-between gap-2">
-                                                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                    <div className="flex items-center justify-between gap-2 min-w-0">
+                                                        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
                                                             <button
                                                                 type="button"
                                                                 onClick={() => toggleExpandLogs(item.accountId)}
                                                                 className="gm-icon-btn shrink-0"
                                                                 style={{ width: 20, height: 20 }}
-                                                                title={isExpanded ? '收起日志' : '展开最近日志'}
+                                                                title={isExpanded ? '收起日志' : `展开全部日志（共 ${logs.length} 条）`}
                                                                 disabled={logs.length === 0}
                                                             >
                                                                 {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                                                             </button>
-                                                            <span className="font-mono text-xs font-medium truncate">
+                                                            <span className="font-mono text-xs font-medium truncate min-w-0">
                                                                 {item.email}
                                                             </span>
                                                             <span className={`gm-auto-item-pill is-${meta.tone}`}>
                                                                 {meta.spinning && <Loader2 size={10} className="animate-spin" />}
                                                                 <span>{meta.label}</span>
                                                             </span>
+                                                            {agyMeta && (
+                                                                <span
+                                                                    className={`${agyMeta.badgeClass} shrink-0`}
+                                                                    title={
+                                                                        probe?.antigravityMessage
+                                                                            ? `${agyMeta.label}：${probe.antigravityMessage}`
+                                                                            : agyMeta.description
+                                                                    }
+                                                                >
+                                                                    {agyMeta.shortLabel}
+                                                                </span>
+                                                            )}
                                                         </div>
 
                                                         <div className="flex items-center gap-1.5 shrink-0">
+                                                            {canOpenActionUrl && typeof onOpenProbeActionUrl === 'function' && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => onOpenProbeActionUrl(actionAccount, probe.antigravityActionUrl)}
+                                                                    className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
+                                                                    title={probe.antigravityStatus === 'banned' ? '在独立浏览器打开反重力申诉页' : '在独立浏览器打开反重力验证页'}
+                                                                >
+                                                                    <ExternalLink size={11} />
+                                                                    <span>{probe.antigravityStatus === 'banned' ? '打开申诉页' : '打开验证页'}</span>
+                                                                </button>
+                                                            )}
                                                             {item.status === 'waiting_human' && (
                                                                 <>
                                                                     <button
@@ -1175,20 +1342,31 @@ const AutomationCenterModal = ({
                                                         </div>
                                                     </div>
 
-                                                    {(item.message || item.step) && (
-                                                        <div className="pl-7 mt-0.5 text-[11px] gm-text-3 truncate" title={item.message || item.step}>
-                                                            {item.message || item.step}
+                                                    {(cleanedMessage || showOauthConfigGuide) && (
+                                                        <div className="pl-7 mt-0.5 text-[11px] gm-text-3 flex items-center gap-2 min-w-0">
+                                                            <span
+                                                                className="truncate min-w-0"
+                                                                title={cleanedMessage || '未配置 Gemini OAuth 客户端'}
+                                                            >
+                                                                {cleanedMessage || '未配置 Gemini OAuth 客户端'}
+                                                            </span>
+                                                            {showOauthConfigGuide && typeof onOpenSettings === 'function' && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        onClose?.();
+                                                                        onOpenSettings();
+                                                                    }}
+                                                                    className="underline font-medium shrink-0 text-[color:var(--primary)] hover:opacity-80"
+                                                                >
+                                                                    前往检测设置
+                                                                </button>
+                                                            )}
                                                         </div>
                                                     )}
 
                                                     {isExpanded && logs.length > 0 && (
-                                                        <div className="mt-2 ml-7 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] space-y-1 font-mono text-[10.5px] gm-text-2">
-                                                            {logs.map((line, idx) => (
-                                                                <div key={idx} className="break-all leading-relaxed">
-                                                                    {line}
-                                                                </div>
-                                                            ))}
-                                                        </div>
+                                                        <AutoScrollLogBox logs={logs} />
                                                     )}
                                                 </div>
                                             );
@@ -1208,7 +1386,7 @@ const AutomationCenterModal = ({
                                         className="gm-btn gm-btn-primary text-xs"
                                     >
                                         <RotateCcw size={13} />
-                                        <span>重跑失败/未完成账号 ({failedOrCancelledIds.length})</span>
+                                        <span>重跑异常项 ({failedOrCancelledIds.length})</span>
                                     </button>
                                 )}
                                 {hasFinishedJob && (

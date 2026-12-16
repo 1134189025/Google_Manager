@@ -26,6 +26,7 @@ const MAX_HUMAN_TAKEOVER_CYCLES: usize = 5;
 const HUMAN_SCAN_INTERVAL: Duration = Duration::from_millis(1200);
 const HUMAN_RESUME_DEBOUNCE: Duration = Duration::from_millis(700);
 const OAUTH_CLICK_COOLDOWN: Duration = Duration::from_secs(3);
+const OAUTH_CLICK_COOLDOWN_CHANGED: Duration = Duration::from_millis(800);
 const SMS_POLL_ATTEMPTS: usize = 4;
 const SMS_POLL_INTERVAL: Duration = Duration::from_secs(4);
 
@@ -206,18 +207,25 @@ const EMAIL_INPUT_SELECTOR_JS: &str = r##"(() => {
 })()"##;
 
 const EMAIL_NEXT_BTN_JS: &str = r##"(() => {
+  const isBtnVis = (el) => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  };
   const sels = ['#identifierNext button', '#identifierNext', 'button[type="submit"]'];
   for (const s of sels) {
-    const el = document.querySelector(s);
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width >= 10 && r.height >= 10) return el;
+    for (const el of document.querySelectorAll(s)) {
+      if (isBtnVis(el)) return el;
+    }
   }
   for (const b of document.querySelectorAll('button, [role="button"]')) {
+    if (!isBtnVis(b)) continue;
     const t = (b.innerText || b.textContent || '').trim().toLowerCase();
-    if (t === 'next' || t === '下一步' || t === 'continue' || t === '继续') {
-      const r = b.getBoundingClientRect();
-      if (r.width >= 10 && r.height >= 10) return b;
+    if (t === 'next' || t === '下一步' || t === 'continue' || t === '继续' || t === '繼續') {
+      return b;
     }
   }
   return null;
@@ -242,18 +250,25 @@ const PASS_INPUT_SELECTOR_JS: &str = r##"(() => {
 })()"##;
 
 const PASS_NEXT_BTN_JS: &str = r##"(() => {
+  const isBtnVis = (el) => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  };
   const sels = ['#passwordNext button', '#passwordNext', 'button[type="submit"]'];
   for (const s of sels) {
-    const el = document.querySelector(s);
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width >= 10 && r.height >= 10) return el;
+    for (const el of document.querySelectorAll(s)) {
+      if (isBtnVis(el)) return el;
+    }
   }
   for (const b of document.querySelectorAll('button, [role="button"]')) {
+    if (!isBtnVis(b)) continue;
     const t = (b.innerText || b.textContent || '').trim().toLowerCase();
-    if (t === 'next' || t === '下一步' || t === 'sign in' || t === '登录') {
-      const r = b.getBoundingClientRect();
-      if (r.width >= 10 && r.height >= 10) return b;
+    if (t === 'next' || t === '下一步' || t === 'sign in' || t === '登录' || t === '登入') {
+      return b;
     }
   }
   return null;
@@ -275,18 +290,25 @@ const TOTP_INPUT_SELECTOR_JS: &str = r##"(() => {
 })()"##;
 
 const TOTP_NEXT_BTN_JS: &str = r##"(() => {
+  const isBtnVis = (el) => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  };
   const sels = ['#totpNext button', '#totpNext', 'button[type="submit"]'];
   for (const s of sels) {
-    const el = document.querySelector(s);
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width >= 10 && r.height >= 10) return el;
+    for (const el of document.querySelectorAll(s)) {
+      if (isBtnVis(el)) return el;
+    }
   }
   for (const b of document.querySelectorAll('button, [role="button"]')) {
+    if (!isBtnVis(b)) continue;
     const t = (b.innerText || b.textContent || '').trim().toLowerCase();
-    if (t === 'next' || t === '下一步' || t === 'verify' || t === '验证') {
-      const r = b.getBoundingClientRect();
-      if (r.width >= 10 && r.height >= 10) return b;
+    if (t === 'next' || t === '下一步' || t === 'verify' || t === '验证' || t === '驗證') {
+      return b;
     }
   }
   return null;
@@ -328,37 +350,54 @@ const SMS_PIN_INPUT_SELECTOR_JS: &str = r##"(() => {
 })()"##;
 
 const GENERIC_NEXT_BTN_JS: &str = r##"(() => {
+  const isBtnVis = (el) => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  };
   const sels = ['#idvPreregisteredPhoneNext button', '#idvPreregisteredPhoneNext', '#next', 'button[type="submit"]'];
   for (const s of sels) {
-    const el = document.querySelector(s);
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width >= 10 && r.height >= 10) return el;
+    for (const el of document.querySelectorAll(s)) {
+      if (isBtnVis(el)) return el;
+    }
   }
   for (const b of document.querySelectorAll('button, [role="button"]')) {
+    if (!isBtnVis(b)) continue;
     const t = (b.innerText || b.textContent || '').trim().toLowerCase();
-    if (t === 'next' || t === '下一步' || t === 'verify' || t === '验证' || t === 'continue' || t === '继续') {
-      const r = b.getBoundingClientRect();
-      if (r.width >= 10 && r.height >= 10) return b;
+    if (t === 'next' || t === '下一步' || t === 'verify' || t === '验证' || t === '驗證' || t === 'continue' || t === '继续' || t === '繼續') {
+      return b;
     }
   }
   return null;
 })()"##;
 
 const OAUTH_CONSENT_BTN_JS: &str = r##"(() => {
-  const preferred = document.querySelector('#submit_approve_access button, #submit_approve_access');
-  if (preferred) {
-    const r = preferred.getBoundingClientRect();
-    if (r.width >= 10 && r.height >= 10 && !preferred.disabled) return preferred;
+  const isBtnVis = (el) => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  };
+  const preferredSels = ['#submit_approve_access button', '#submit_approve_access'];
+  for (const s of preferredSels) {
+    for (const el of document.querySelectorAll(s)) {
+      if (isBtnVis(el)) return el;
+    }
   }
-  const exact = new Set(['continue', 'allow', 'sign in', 'yes, continue', '继续', '允许', '登录', '同意']);
+  const exact = new Set([
+    'continue', 'allow', 'sign in', 'yes, continue', "yes, i'm in",
+    'confirm', 'grant', 'authorize',
+    '继续', '继续使用', '允许', '登录', '同意', '确认', '确定', '授权',
+    '繼續', '允許', '登入', '確認'
+  ]);
   const candidates = [];
   for (const el of document.querySelectorAll('button, [role="button"], input[type="submit"]')) {
-    if (el.disabled || el.getAttribute('aria-hidden') === 'true') continue;
-    const st = getComputedStyle(el);
-    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 10 || r.height < 10) continue;
+    if (!isBtnVis(el)) continue;
     const text = (el.innerText || el.textContent || el.value || '').trim().replace(/\s+/g, ' ').toLowerCase();
     if (exact.has(text)) {
       candidates.push(el);
@@ -372,6 +411,7 @@ struct AccountTile {
     email: String,
     x: f64,
     y: f64,
+    out_of_viewport: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,6 +443,11 @@ struct PageSnapshot {
     use_another_account_box: Option<(f64, f64)>,
     has_oauth_consent: bool,
     oauth_btn_box: Option<(f64, f64)>,
+    oauth_btn_text: String,
+    has_unverified_app_warning: bool,
+    unverified_advanced_box: Option<(f64, f64)>,
+    unverified_proceed_box: Option<(f64, f64)>,
+    unchecked_oauth_checkboxes: usize,
     has_speedbump: bool,
     speedbump_btn_box: Option<(f64, f64)>,
     account_tiles: Vec<AccountTile>,
@@ -442,6 +487,7 @@ where
         on_step("preflight_check", "正在核验浏览器当前 Google 登录态...");
         match verify_google_session_on_cdp(cdp, &creds.email).await {
             Ok(matched_email) => {
+                leave_list_accounts_page_if_needed(cdp).await;
                 on_step("already_logged_in", "检测到目标账号已处于登录态");
                 return Ok(AutoLoginOutcome {
                     status: "already_logged_in".to_string(),
@@ -482,6 +528,7 @@ where
             cdp,
             creds,
             goal,
+            target_url,
             sms_service,
             control,
             &mut events_rx,
@@ -496,6 +543,7 @@ where
                     on_step("verify_session", "正在二次核验目标账号登录会话...");
                     match verify_session_with_brief_retry(cdp, &creds.email).await {
                         Ok(matched) => {
+                            leave_list_accounts_page_if_needed(cdp).await;
                             push_unique_step(&mut steps_completed, "session_verified");
                             outcome.steps_completed = steps_completed;
                             outcome.message = format!("账号 {} 已完成登录并通过会话核验", matched);
@@ -540,6 +588,7 @@ where
         match wait_for_human_takeover_and_scan(
             cdp,
             goal,
+            target_url,
             &outcome.step,
             &outcome.url,
             human_timeout,
@@ -553,6 +602,16 @@ where
                 oauth_callback_url,
             } => {
                 if let Some(cb_url) = oauth_callback_url {
+                    if let Some(err_code) = extract_oauth_callback_error(&cb_url) {
+                        return Ok(AutoLoginOutcome {
+                            status: "error".to_string(),
+                            step: "oauth_denied".to_string(),
+                            url: cb_url,
+                            message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
+                            oauth_callback_url: None,
+                            steps_completed,
+                        });
+                    }
                     push_unique_step(&mut steps_completed, "oauth_done");
                     on_human_resumed(&reason);
                     on_step("oauth_done", "检测到 OAuth 授权回调，登录完成");
@@ -613,15 +672,40 @@ where
     })
 }
 
+/// 若当前停留在 `accounts.google.com/ListAccounts` 原始 JSON 页，发一条非阻塞导航回 Google 账号主页，
+/// 避免留窗模式下把一坨原始 JSON 留给用户。
+async fn leave_list_accounts_page_if_needed(cdp: &CdpClient) {
+    let cur_url = cdp
+        .eval_string("String(location.href || '')", false)
+        .await
+        .unwrap_or_default();
+    if cur_url.to_ascii_lowercase().contains("/listaccounts") {
+        let _ = cdp
+            .send_with_timeout(
+                "Page.navigate",
+                json!({ "url": "https://myaccount.google.com/" }),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+}
+
 async fn verify_session_with_brief_retry(cdp: &CdpClient, email: &str) -> Result<String, String> {
-    match verify_google_session_on_cdp(cdp, email).await {
-        Ok(matched) => Ok(matched),
-        Err(err) if err.contains("BROWSER_ACCOUNT_MISMATCH:") => Err(err),
-        Err(_) => {
-            sleep(Duration::from_millis(1200)).await;
-            verify_google_session_on_cdp(cdp, email).await
+    let backoff_ms = [800u64, 1200, 1600];
+    let mut last_err = match verify_google_session_on_cdp(cdp, email).await {
+        Ok(matched) => return Ok(matched),
+        Err(err) if err.contains("BROWSER_ACCOUNT_MISMATCH:") => return Err(err),
+        Err(err) => err,
+    };
+    for delay_ms in backoff_ms {
+        sleep(Duration::from_millis(delay_ms)).await;
+        match verify_google_session_on_cdp(cdp, email).await {
+            Ok(matched) => return Ok(matched),
+            Err(err) if err.contains("BROWSER_ACCOUNT_MISMATCH:") => return Err(err),
+            Err(err) => last_err = err,
         }
     }
+    Err(last_err)
 }
 
 /// 单轮自动登录状态机（最多 110 轮）
@@ -630,6 +714,7 @@ async fn cdp_google_auto_login_pass<FStep>(
     cdp: &CdpClient,
     creds: &GoogleLoginCredentials,
     goal: LoginGoal,
+    target_url: &str,
     sms_service: Option<&SmsService>,
     control: &LoginControl,
     events_rx: &mut broadcast::Receiver<CdpEvent>,
@@ -639,6 +724,9 @@ async fn cdp_google_auto_login_pass<FStep>(
 where
     FStep: FnMut(&str, &str),
 {
+    let expected_oauth_cb = (goal == LoginGoal::OAuthAuthorize)
+        .then(|| extract_expected_oauth_redirect(target_url))
+        .flatten();
     let target_canonical = canonicalize_google_email(&creds.email);
     let has_totp_secret = creds
         .totp_secret
@@ -667,6 +755,11 @@ where
     let mut speedbump_clicks: u32 = 0;
     let mut oauth_consent_clicks: u32 = 0;
     let mut last_oauth_click_at: Option<Instant> = None;
+    let mut last_oauth_url = String::new();
+    let mut last_oauth_btn_text = String::new();
+    let mut unverified_advanced_clicks: u32 = 0;
+    let mut unverified_proceed_clicks: u32 = 0;
+    let mut oauth_checkbox_attempts: u32 = 0;
     let mut non_google_stable_hits: u32 = 0;
     let mut eval_failures: u32 = 0;
     let mut stalled_rounds: u32 = 0;
@@ -694,9 +787,22 @@ where
             });
         }
 
-        // 先消费挂起的 CDP 事件，第一时间捕捉 OAuth 回调重定向
+        // 先消费挂起的 CDP 事件，第一时间捕捉 OAuth 回调重定向（含 ?code= 与 ?error=）
         if goal == LoginGoal::OAuthAuthorize {
-            if let Some(cb_url) = drain_events_for_oauth_callback(events_rx) {
+            if let Some(cb_url) =
+                drain_events_for_oauth_callback(events_rx, expected_oauth_cb.as_ref())
+            {
+                if let Some(err_code) = extract_oauth_callback_error(&cb_url) {
+                    on_step("oauth_denied", "检测到 OAuth 授权回调返回错误");
+                    return Ok(AutoLoginOutcome {
+                        status: "error".to_string(),
+                        step: "oauth_denied".to_string(),
+                        url: cb_url,
+                        message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
+                        oauth_callback_url: None,
+                        steps_completed: steps_completed.clone(),
+                    });
+                }
                 push_unique_step(steps_completed, "oauth_done");
                 on_step("oauth_done", "已捕获 OAuth 授权回调");
                 return Ok(AutoLoginOutcome {
@@ -746,8 +852,21 @@ where
 
         last_url = snap.url.clone();
 
-        // 1) OAuth 回调直达检查
-        if goal == LoginGoal::OAuthAuthorize && is_oauth_callback_url(&snap.url) {
+        // 1) OAuth 回调直达检查（同时捕获 ?code= 与 ?error=）
+        if goal == LoginGoal::OAuthAuthorize
+            && is_oauth_callback_url(&snap.url, expected_oauth_cb.as_ref())
+        {
+            if let Some(err_code) = extract_oauth_callback_error(&snap.url) {
+                on_step("oauth_denied", "OAuth 授权回调返回错误");
+                return Ok(AutoLoginOutcome {
+                    status: "error".to_string(),
+                    step: "oauth_denied".to_string(),
+                    url: snap.url,
+                    message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
+                    oauth_callback_url: None,
+                    steps_completed: steps_completed.clone(),
+                });
+            }
             push_unique_step(steps_completed, "oauth_done");
             on_step("oauth_done", "已抵达 OAuth 授权回调地址");
             return Ok(AutoLoginOutcome {
@@ -833,7 +952,32 @@ where
 
         // 7) Step 4: OAuth 授权页处理（仅 OAuthAuthorize）
         if goal == LoginGoal::OAuthAuthorize && is_oauth_page_url(&snap.url) {
-            // 7a) 若为账号选择页，精准点击匹配 email 的磁贴
+            // 7a) 未验证应用警告页自动展开 Advanced -> 点击 Go to ... (unsafe)
+            if snap.has_unverified_app_warning {
+                if let Some((px, py)) = snap.unverified_proceed_box {
+                    if unverified_proceed_clicks < 2 {
+                        on_step("oauth_unverified_proceed", "在未验证应用提示页点击继续前往应用...");
+                        let _ = cdp.click_point(px, py).await;
+                        unverified_proceed_clicks += 1;
+                        stalled_rounds = 0;
+                        push_unique_step(steps_completed, "oauth_unverified_proceed");
+                        sleep(Duration::from_millis(1200)).await;
+                        continue;
+                    }
+                } else if let Some((ax, ay)) = snap.unverified_advanced_box {
+                    if unverified_advanced_clicks < 2 {
+                        on_step("oauth_unverified_advanced", "在未验证应用提示页展开「高级」选项...");
+                        let _ = cdp.click_point(ax, ay).await;
+                        unverified_advanced_clicks += 1;
+                        stalled_rounds = 0;
+                        push_unique_step(steps_completed, "oauth_unverified_advanced");
+                        sleep(Duration::from_millis(900)).await;
+                        continue;
+                    }
+                }
+            }
+
+            // 7b) 若为账号选择页，精准点击匹配 email 的磁贴（超视口时先滚入视口再取坐标）
             if !snap.account_tiles.is_empty() && !snap.has_oauth_consent {
                 if let Some(tile) = snap
                     .account_tiles
@@ -842,7 +986,8 @@ where
                 {
                     if account_tile_clicks < 3 {
                         on_step("oauth_select_account", "在 OAuth 页面选择目标 Google 账号...");
-                        let _ = cdp.click_point(tile.x, tile.y).await;
+                        let (tx, ty) = resolve_account_tile_click_point(cdp, tile).await;
+                        let _ = cdp.click_point(tx, ty).await;
                         account_tile_clicks += 1;
                         stalled_rounds = 0;
                         push_unique_step(steps_completed, "oauth_select_account");
@@ -861,15 +1006,37 @@ where
                 }
             }
 
-            // 7b) 若出现继续/允许/登录按钮，滚动稳态后点击（最多 3 次，每次间隔 >= 3s）
-            if snap.has_oauth_consent {
-                if let Some(last_at) = last_oauth_click_at {
-                    if last_at.elapsed() < OAUTH_CLICK_COOLDOWN {
-                        sleep(Duration::from_millis(500)).await;
+            // 7c) Granular Consent 权限复选框：在点击同意前先勾选未选中的 OAuth 权限项
+            if snap.unchecked_oauth_checkboxes > 0 && oauth_checkbox_attempts < 3 {
+                if let Ok(checked_count) = check_oauth_consent_checkboxes(cdp).await {
+                    if checked_count > 0 {
+                        on_step("oauth_check_scopes", "正在勾选 OAuth 授权范围复选框...");
+                        oauth_checkbox_attempts += 1;
+                        stalled_rounds = 0;
+                        push_unique_step(steps_completed, "oauth_check_scopes");
+                        sleep(Duration::from_millis(600)).await;
                         continue;
                     }
                 }
-                if oauth_consent_clicks < 3 {
+            }
+
+            // 7d) 若出现继续/允许/登录按钮，滚动稳态后点击（最多 5 次；URL/按钮文本变化时冷却降至 800ms）
+            if snap.has_oauth_consent {
+                if let Some(last_at) = last_oauth_click_at {
+                    let page_or_btn_changed = snap.url != last_oauth_url
+                        || (!snap.oauth_btn_text.is_empty()
+                            && snap.oauth_btn_text != last_oauth_btn_text);
+                    let required_cooldown = if page_or_btn_changed {
+                        OAUTH_CLICK_COOLDOWN_CHANGED
+                    } else {
+                        OAUTH_CLICK_COOLDOWN
+                    };
+                    if last_at.elapsed() < required_cooldown {
+                        sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                }
+                if oauth_consent_clicks < 5 {
                     on_step("oauth_consent", "正在点击 OAuth 授权同意按钮...");
                     let pt = match cdp.scroll_and_wait_stable_box(OAUTH_CONSENT_BTN_JS).await {
                         Some(p) => Some(p),
@@ -879,9 +1046,11 @@ where
                         let _ = cdp.click_point(bx, by).await;
                         oauth_consent_clicks += 1;
                         last_oauth_click_at = Some(Instant::now());
+                        last_oauth_url = snap.url.clone();
+                        last_oauth_btn_text = snap.oauth_btn_text.clone();
                         stalled_rounds = 0;
                         push_unique_step(steps_completed, "oauth_consent");
-                        sleep(Duration::from_millis(1200)).await;
+                        sleep(Duration::from_millis(1000)).await;
                         continue;
                     }
                 } else {
@@ -925,7 +1094,8 @@ where
             {
                 if account_tile_clicks < 3 {
                     on_step("select_account", "正在选择目标账号磁贴...");
-                    let _ = cdp.click_point(tile.x, tile.y).await;
+                    let (tx, ty) = resolve_account_tile_click_point(cdp, tile).await;
+                    let _ = cdp.click_point(tx, ty).await;
                     account_tile_clicks += 1;
                     stalled_rounds = 0;
                     push_unique_step(steps_completed, "select_account");
@@ -1364,15 +1534,20 @@ impl InputSignature {
 /// 人工接管只读扫描等待循环：
 /// - 绝不调用 `Page.bringToFront`，绝不向页面注入输入/点击
 /// - 1.2s 节拍只读轻扫描 + `manual_scan_notify` 立即唤醒 + `cdp_events` 实时监听 OAuth 回调
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_human_takeover_and_scan(
     cdp: &CdpClient,
     goal: LoginGoal,
+    target_url: &str,
     pause_reason: &str,
     pause_url: &str,
     human_timeout: Duration,
     control: &LoginControl,
     events_rx: &mut broadcast::Receiver<CdpEvent>,
 ) -> HumanWaitOutcome {
+    let expected_oauth_cb = (goal == LoginGoal::OAuthAuthorize)
+        .then(|| extract_expected_oauth_redirect(target_url))
+        .flatten();
     let deadline: Option<Instant> = if human_timeout.is_zero() {
         None
     } else {
@@ -1415,7 +1590,7 @@ async fn wait_for_human_takeover_and_scan(
                     match ev_res {
                         Ok(ev) => {
                             if goal == LoginGoal::OAuthAuthorize {
-                                if let Some(cb) = extract_oauth_callback_from_event(&ev) {
+                                if let Some(cb) = extract_oauth_callback_from_event(&ev, expected_oauth_cb.as_ref()) {
                                     return HumanWaitOutcome::Resumed {
                                         reason: "oauth_callback_event".to_string(),
                                         oauth_callback_url: Some(cb),
@@ -1449,7 +1624,7 @@ async fn wait_for_human_takeover_and_scan(
 
         // 清空积压事件并顺带检查是否已有 OAuth 回调
         if goal == LoginGoal::OAuthAuthorize {
-            if let Some(cb) = drain_events_for_oauth_callback(events_rx) {
+            if let Some(cb) = drain_events_for_oauth_callback(events_rx, expected_oauth_cb.as_ref()) {
                 return HumanWaitOutcome::Resumed {
                     reason: "oauth_callback_event".to_string(),
                     oauth_callback_url: Some(cb),
@@ -1470,7 +1645,9 @@ async fn wait_for_human_takeover_and_scan(
         };
 
         // 强信号终态：OAuth 回调地址已到达
-        if goal == LoginGoal::OAuthAuthorize && is_oauth_callback_url(&snap.url) {
+        if goal == LoginGoal::OAuthAuthorize
+            && is_oauth_callback_url(&snap.url, expected_oauth_cb.as_ref())
+        {
             return HumanWaitOutcome::Resumed {
                 reason: "oauth_callback_url".to_string(),
                 oauth_callback_url: Some(snap.url),
@@ -1512,7 +1689,7 @@ async fn wait_for_human_takeover_and_scan(
                 ev_res = events_rx.recv() => {
                     if let Ok(ev) = ev_res {
                         if goal == LoginGoal::OAuthAuthorize {
-                            if let Some(cb) = extract_oauth_callback_from_event(&ev) {
+                            if let Some(cb) = extract_oauth_callback_from_event(&ev, expected_oauth_cb.as_ref()) {
                                 return HumanWaitOutcome::Resumed {
                                     reason: "oauth_callback_event".to_string(),
                                     oauth_callback_url: Some(cb),
@@ -1532,7 +1709,9 @@ async fn wait_for_human_takeover_and_scan(
             continue;
         };
 
-        if goal == LoginGoal::OAuthAuthorize && is_oauth_callback_url(&snap2.url) {
+        if goal == LoginGoal::OAuthAuthorize
+            && is_oauth_callback_url(&snap2.url, expected_oauth_cb.as_ref())
+        {
             return HumanWaitOutcome::Resumed {
                 reason: "oauth_callback_url".to_string(),
                 oauth_callback_url: Some(snap2.url),
@@ -1741,6 +1920,53 @@ async fn type_and_submit_step(
     Ok(clicked)
 }
 
+/// 若账号磁贴超出当前视口，先滚动至视口中央并获取最新点击坐标
+async fn resolve_account_tile_click_point(cdp: &CdpClient, tile: &AccountTile) -> (f64, f64) {
+    if !tile.out_of_viewport {
+        return (tile.x, tile.y);
+    }
+    let email_json = serde_json::to_string(&tile.email).unwrap_or_else(|_| "\"\"".to_string());
+    let selector_js = format!(
+        r#"(() => {{
+            const target = ({email_json}).trim().toLowerCase();
+            for (const el of document.querySelectorAll('[data-email], [data-identifier]')) {{
+                const em = (el.getAttribute('data-email') || el.getAttribute('data-identifier') || '').trim().toLowerCase();
+                if (em === target) return el;
+            }}
+            return null;
+        }})()"#
+    );
+    cdp.scroll_and_wait_stable_box(&selector_js)
+        .await
+        .unwrap_or((tile.x, tile.y))
+}
+
+/// 勾选 OAuth 授权页中未选中的可见权限复选框（排除“记住”类无关勾选项）
+async fn check_oauth_consent_checkboxes(cdp: &CdpClient) -> Result<usize, String> {
+    const SCRIPT: &str = r##"(() => {
+  const ignoreWords = ['remember', 'stay signed in', 'keep me signed in', '记住', '保持登录', '記住', '保持登入'];
+  let clicked = 0;
+  for (const el of document.querySelectorAll('input[type="checkbox"]:not(:checked)')) {
+    if (el.disabled || el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) continue;
+    const st = getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const labelEl = el.closest('label') || el.parentElement;
+    const labelText = (labelEl ? (labelEl.innerText || labelEl.textContent || '') : '').trim().toLowerCase();
+    if (ignoreWords.some((w) => labelText.includes(w))) continue;
+    try {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    } catch (_) {}
+    el.click();
+    clicked += 1;
+  }
+  return clicked;
+})()"##;
+    let val = cdp.eval_json(SCRIPT).await?;
+    Ok(val.as_u64().unwrap_or(0) as usize)
+}
+
 /// 只读扫描当前页面结构化状态（不修改 DOM、不抢焦点、不触发点击）
 async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, String> {
     let script = format!(
@@ -1752,26 +1978,48 @@ async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, String> {
   const bodyText = (document.body && document.body.innerText) ? String(document.body.innerText) : '';
   const bodyLower = bodyText.toLowerCase();
 
-  // 红线检测：浏览器或应用可能不安全
+  // 红线检测：浏览器或应用可能不安全（含繁简中英文及 /signin/rejected 风控提示）
   const hasCouldnt = bodyLower.includes("couldn't sign you in")
     || bodyLower.includes("couldn\u2019t sign you in")
     || bodyLower.includes("无法让您登录")
-    || bodyLower.includes("无法登录");
+    || bodyLower.includes("无法登录")
+    || bodyLower.includes("無法讓您登入")
+    || bodyLower.includes("無法登入");
   const hasNotSecurePhrase = bodyLower.includes("browser or app may not be secure")
+    || bodyLower.includes("isn't secure")
+    || bodyLower.includes("isn\u2019t secure")
+    || bodyLower.includes("not secure")
     || bodyLower.includes("此浏览器或应用可能不安全")
+    || bodyLower.includes("该浏览器或应用可能不安全")
+    || bodyLower.includes("浏览器或应用可能不安全")
+    || bodyLower.includes("該瀏覽器或應用程式可能不安全")
+    || bodyLower.includes("這個瀏覽器或應用程式可能不安全")
+    || bodyLower.includes("此瀏覽器或應用程式可能不安全")
+    || bodyLower.includes("不安全")
     || bodyLower.includes("try using a different browser")
-    || bodyLower.includes("请尝试使用其他浏览器");
+    || bodyLower.includes("请尝试使用其他浏览器")
+    || bodyLower.includes("請嘗試使用其他瀏覽器");
   const hasBrowserNotSecure = (hasCouldnt && hasNotSecurePhrase)
     || bodyLower.includes("this browser or app may not be secure")
-    || bodyLower.includes("此浏览器或应用可能不安全");
+    || bodyLower.includes("browser or app may not be secure")
+    || bodyLower.includes("此浏览器或应用可能不安全")
+    || bodyLower.includes("该浏览器或应用可能不安全")
+    || bodyLower.includes("浏览器或应用可能不安全")
+    || bodyLower.includes("該瀏覽器或應用程式可能不安全")
+    || bodyLower.includes("這個瀏覽器或應用程式可能不安全")
+    || bodyLower.includes("此瀏覽器或應用程式可能不安全")
+    || (lowerUrl.includes('/signin/rejected') && (bodyLower.includes('not secure') || bodyLower.includes('不安全')));
 
-  // 账号停用/被拒检测
-  const hasAccountDisabled = lowerUrl.includes('/disabled/')
-    || lowerUrl.includes('/signin/rejected')
+  // 账号停用/被拒检测（安全拦截优先，不把纯 /signin/rejected 误当永久禁用账号）
+  const hasAccountDisabled = !hasBrowserNotSecure && (
+    lowerUrl.includes('/disabled/')
     || bodyLower.includes('account has been disabled')
     || bodyLower.includes('your google account was disabled')
     || bodyLower.includes('账号已被停用')
-    || bodyLower.includes('账户已被停用');
+    || bodyLower.includes('账户已被停用')
+    || bodyLower.includes('帳戶已被停用')
+    || bodyLower.includes('帳號已被停用')
+  );
 
   // 行内错误提取
   const errParts = [];
@@ -1870,50 +2118,114 @@ async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, String> {
   for (const el of document.querySelectorAll('li, [role="link"], button, [role="button"], div[tabindex="0"]')) {{
     if (!isShown(el)) continue;
     const t = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').toLowerCase();
-    if (t === 'use another account' || t === '使用其他账号' || t === '使用其他帐户') {{
+    if (t === 'use another account' || t === '使用其他账号' || t === '使用其他帐户' || t === '使用其他帳戶' || t === '使用其他帳號') {{
       const r = el.getBoundingClientRect();
       useAnotherAccount = {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
       break;
     }}
   }}
 
-  // 账号选择磁贴 [data-email]
+  // 账号选择磁贴 [data-email]（不受 vh + 800 截断，长账号列表完整收集并标记是否超视口）
+  const isTileVisible = (el) => {{
+    if (!el || el.disabled) return false;
+    if (el.getAttribute && (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]'))) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2;
+  }};
+  const vh = window.innerHeight || 1080;
   const accountTiles = [];
   const seenEmails = new Set();
   for (const el of document.querySelectorAll('[data-email], [data-identifier]')) {{
-    if (!isShown(el)) continue;
+    if (!isTileVisible(el)) continue;
     const em = (el.getAttribute('data-email') || el.getAttribute('data-identifier') || '').trim();
     if (!em || !em.includes('@')) continue;
     const key = em.toLowerCase();
     if (seenEmails.has(key)) continue;
     seenEmails.add(key);
     const r = el.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
     accountTiles.push({{
       email: em,
-      x: Math.round(r.left + r.width / 2),
-      y: Math.round(r.top + r.height / 2)
+      x: cx,
+      y: cy,
+      outOfViewport: cy < 0 || cy > vh
     }});
   }}
 
-  // OAuth 同意/继续按钮
+  // OAuth 同意/继续按钮、未验证应用警告页与 Granular Consent 复选框
   let oauthBtn = null;
+  let oauthBtnText = '';
+  let hasUnverifiedAppWarning = false;
+  let unverifiedAdvancedBox = null;
+  let unverifiedProceedBox = null;
+  let uncheckedOauthCheckboxes = 0;
+
   if (lowerUrl.includes('/signin/oauth') || lowerUrl.includes('/o/oauth2/')) {{
+    hasUnverifiedAppWarning = bodyLower.includes("google hasn't verified this app")
+      || bodyLower.includes("google hasn\u2019t verified this app")
+      || bodyLower.includes("此应用未经 google 验证")
+      || bodyLower.includes("這個應用程式未經 google 驗證");
+
+    if (hasUnverifiedAppWarning) {{
+      for (const el of document.querySelectorAll('a, button, [role="button"], [role="link"]')) {{
+        if (!isShown(el)) continue;
+        const t = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').toLowerCase();
+        const r = el.getBoundingClientRect();
+        if (!unverifiedAdvancedBox && (t === 'advanced' || t === '高级' || t === '進階')) {{
+          unverifiedAdvancedBox = {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+        }}
+        if (!unverifiedProceedBox && (
+          (t.includes('go to ') && t.includes('unsafe'))
+          || (t.includes('转至') && t.includes('不安全'))
+          || (t.includes('前往') && t.includes('不安全'))
+        )) {{
+          unverifiedProceedBox = {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+        }}
+      }}
+    }}
+
+    const ignoreCheckboxWords = ['remember', 'stay signed in', 'keep me signed in', '记住', '保持登录', '記住', '保持登入'];
+    for (const cb of document.querySelectorAll('input[type="checkbox"]:not(:checked)')) {{
+      if (cb.disabled || cb.getAttribute('aria-hidden') === 'true' || cb.closest('[aria-hidden="true"]')) continue;
+      const st = getComputedStyle(cb);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
+      const r = cb.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const labelEl = cb.closest('label') || cb.parentElement;
+      const labelText = (labelEl ? (labelEl.innerText || labelEl.textContent || '') : '').trim().toLowerCase();
+      if (ignoreCheckboxWords.some((w) => labelText.includes(w))) continue;
+      uncheckedOauthCheckboxes += 1;
+    }}
+
     const pref = document.querySelector('#submit_approve_access button, #submit_approve_access');
-    if (pref && isShown(pref)) {{
+    if (pref && isShown(pref) && pref.getAttribute('aria-disabled') !== 'true') {{
       const r = pref.getBoundingClientRect();
       oauthBtn = {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+      oauthBtnText = (pref.innerText || pref.textContent || pref.value || '').trim().replace(/\s+/g, ' ').toLowerCase();
     }} else {{
-      const exact = new Set(['continue', 'allow', 'sign in', 'yes, continue', '继续', '允许', '登录', '同意']);
+      const exact = new Set([
+        'continue', 'allow', 'sign in', 'yes, continue', "yes, i'm in",
+        'confirm', 'grant', 'authorize',
+        '继续', '继续使用', '允许', '登录', '同意', '确认', '确定', '授权',
+        '繼續', '允許', '登入', '確認'
+      ]);
       const matched = [];
       for (const el of document.querySelectorAll('button, [role="button"], input[type="submit"]')) {{
-        if (!isShown(el)) continue;
+        if (!isShown(el) || el.getAttribute('aria-disabled') === 'true') continue;
         const t = (el.innerText || el.textContent || el.value || '').trim().replace(/\s+/g, ' ').toLowerCase();
         if (exact.has(t)) {{
           const r = el.getBoundingClientRect();
-          matched.push({{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }});
+          matched.push({{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), text: t }});
         }}
       }}
-      if (matched.length > 0) oauthBtn = matched[matched.length - 1];
+      if (matched.length > 0) {{
+        const picked = matched[matched.length - 1];
+        oauthBtn = {{ x: picked.x, y: picked.y }};
+        oauthBtnText = picked.text;
+      }}
     }}
   }}
 
@@ -1925,11 +2237,13 @@ async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, String> {
     || lowerUrl.includes('/precollection')
     || lowerUrl.includes('/verification/selfie')
     || lowerUrl.includes('/gds/')
+    || lowerUrl.includes('gds.google.com')
     || lowerUrl.includes('/signin/chrome/sync');
   if (isInterstitialUrl) {{
     const skipSet = new Set([
       'not now', 'skip', 'no thanks', 'remind me later',
-      '暂不', '以后再说', '跳过', '暂时不用', '不用了', '稍后再说'
+      '暂不', '以后再说', '跳过', '暂时不用', '不用了', '稍后再说',
+      '暫不', '以後再說', '略過', '稍後再說'
     ]);
     for (const el of document.querySelectorAll('button, [role="button"], a')) {{
       if (!isShown(el)) continue;
@@ -1972,6 +2286,11 @@ async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, String> {
     useAnotherAccountBox: boxOf(useAnotherAccount),
     hasOauthConsent: !!oauthBtn,
     oauthBtnBox: boxOf(oauthBtn),
+    oauthBtnText,
+    hasUnverifiedAppWarning,
+    unverifiedAdvancedBox: boxOf(unverifiedAdvancedBox),
+    unverifiedProceedBox: boxOf(unverifiedProceedBox),
+    uncheckedOauthCheckboxes,
     hasSpeedbump: !!speedbumpBtn,
     speedbumpBtnBox: boxOf(speedbumpBtn),
     accountTiles
@@ -2002,7 +2321,16 @@ fn parse_page_snapshot(val: &serde_json::Value) -> PageSnapshot {
                     let email = item.get("email")?.as_str()?.to_string();
                     let x = item.get("x")?.as_f64()?;
                     let y = item.get("y")?.as_f64()?;
-                    Some(AccountTile { email, x, y })
+                    let out_of_viewport = item
+                        .get("outOfViewport")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some(AccountTile {
+                        email,
+                        x,
+                        y,
+                        out_of_viewport,
+                    })
                 })
                 .collect()
         })
@@ -2090,6 +2418,21 @@ fn parse_page_snapshot(val: &serde_json::Value) -> PageSnapshot {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         oauth_btn_box: val.get("oauthBtnBox").and_then(parse_point),
+        oauth_btn_text: val
+            .get("oauthBtnText")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        has_unverified_app_warning: val
+            .get("hasUnverifiedAppWarning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        unverified_advanced_box: val.get("unverifiedAdvancedBox").and_then(parse_point),
+        unverified_proceed_box: val.get("unverifiedProceedBox").and_then(parse_point),
+        unchecked_oauth_checkboxes: val
+            .get("uncheckedOauthCheckboxes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
         has_speedbump: val
             .get("hasSpeedbump")
             .and_then(|v| v.as_bool())
@@ -2099,7 +2442,45 @@ fn parse_page_snapshot(val: &serde_json::Value) -> PageSnapshot {
     }
 }
 
-fn is_oauth_callback_url(raw: &str) -> bool {
+#[derive(Debug, Clone)]
+struct ExpectedOAuthRedirect {
+    host: String,
+    port: Option<u16>,
+    path: String,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    )
+}
+
+fn extract_expected_oauth_redirect(authorize_url: &str) -> Option<ExpectedOAuthRedirect> {
+    let parsed = url::Url::parse(authorize_url.trim()).ok()?;
+    let redirect_raw = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .map(|(_, v)| v.into_owned())?;
+    let redirect_url = url::Url::parse(redirect_raw.trim()).ok()?;
+    let host = redirect_url.host_str()?.to_ascii_lowercase();
+    let path = redirect_url.path().trim_end_matches('/').to_string();
+    Some(ExpectedOAuthRedirect {
+        host,
+        port: redirect_url.port_or_known_default(),
+        path,
+    })
+}
+
+fn extract_oauth_callback_error(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, v)| k == "error" && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
+}
+
+fn is_oauth_callback_url(raw: &str, expected: Option<&ExpectedOAuthRedirect>) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
@@ -2107,19 +2488,34 @@ fn is_oauth_callback_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
-    let host_ok = matches!(
-        parsed.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
-    );
-    if !host_ok {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let target_ok = if let Some(exp) = expected {
+        let host_match = if is_loopback_host(&exp.host) && is_loopback_host(host) {
+            true
+        } else {
+            host.eq_ignore_ascii_case(&exp.host)
+        };
+        let port_match = exp.port.is_none() || parsed.port_or_known_default() == exp.port;
+        let path_norm = parsed.path().trim_end_matches('/');
+        let path_match = exp.path.is_empty() || path_norm == exp.path;
+        host_match && port_match && path_match
+    } else {
+        is_loopback_host(host)
+    };
+    if !target_ok {
         return false;
     }
     parsed
         .query_pairs()
-        .any(|(k, v)| k == "code" && !v.trim().is_empty())
+        .any(|(k, v)| (k == "code" || k == "error") && !v.trim().is_empty())
 }
 
-fn extract_oauth_callback_from_event(ev: &CdpEvent) -> Option<String> {
+fn extract_oauth_callback_from_event(
+    ev: &CdpEvent,
+    expected: Option<&ExpectedOAuthRedirect>,
+) -> Option<String> {
     match ev.method.as_str() {
         "Page.frameNavigated" => {
             let url = ev
@@ -2127,13 +2523,13 @@ fn extract_oauth_callback_from_event(ev: &CdpEvent) -> Option<String> {
                 .get("frame")
                 .and_then(|f| f.get("url"))
                 .and_then(|u| u.as_str())?;
-            if is_oauth_callback_url(url) {
+            if is_oauth_callback_url(url, expected) {
                 return Some(url.to_string());
             }
         }
         "Page.navigatedWithinDocument" | "Page.frameRequestedNavigation" => {
             let url = ev.params.get("url").and_then(|u| u.as_str())?;
-            if is_oauth_callback_url(url) {
+            if is_oauth_callback_url(url, expected) {
                 return Some(url.to_string());
             }
         }
@@ -2144,7 +2540,7 @@ fn extract_oauth_callback_from_event(ev: &CdpEvent) -> Option<String> {
                 .and_then(|r| r.get("url"))
                 .and_then(|u| u.as_str())
             {
-                if is_oauth_callback_url(url) {
+                if is_oauth_callback_url(url, expected) {
                     return Some(url.to_string());
                 }
             }
@@ -2157,7 +2553,7 @@ fn extract_oauth_callback_from_event(ev: &CdpEvent) -> Option<String> {
                 for (k, v) in headers {
                     if k.eq_ignore_ascii_case("location") {
                         if let Some(loc) = v.as_str() {
-                            if is_oauth_callback_url(loc) {
+                            if is_oauth_callback_url(loc, expected) {
                                 return Some(loc.to_string());
                             }
                         }
@@ -2172,11 +2568,12 @@ fn extract_oauth_callback_from_event(ev: &CdpEvent) -> Option<String> {
 
 fn drain_events_for_oauth_callback(
     events_rx: &mut broadcast::Receiver<CdpEvent>,
+    expected: Option<&ExpectedOAuthRedirect>,
 ) -> Option<String> {
     loop {
         match events_rx.try_recv() {
             Ok(ev) => {
-                if let Some(cb) = extract_oauth_callback_from_event(&ev) {
+                if let Some(cb) = extract_oauth_callback_from_event(&ev, expected) {
                     return Some(cb);
                 }
             }
@@ -2289,9 +2686,12 @@ fn looks_like_email_error(inline_error: &str) -> bool {
     lower.contains("couldn't find")
         || lower.contains("couldn’t find")
         || lower.contains("找不到")
+        || lower.contains("找不到您的 google 帳戶")
         || lower.contains("enter a valid")
         || lower.contains("无效")
+        || lower.contains("無效")
         || lower.contains("格式不正确")
+        || lower.contains("格式不正確")
 }
 
 fn looks_like_password_error(inline_error: &str) -> bool {
@@ -2300,10 +2700,16 @@ fn looks_like_password_error(inline_error: &str) -> bool {
     }
     let lower = inline_error.to_ascii_lowercase();
     lower.contains("wrong password")
+        || lower.contains("your password was changed")
+        || lower.contains("您的密码已更改")
+        || lower.contains("您的密碼已變更")
         || lower.contains("密码错误")
         || lower.contains("密码不正确")
+        || lower.contains("密碼錯誤")
+        || lower.contains("密碼不正確")
         || lower.contains("try again")
         || lower.contains("请重试")
+        || lower.contains("請重試")
 }
 
 fn classify_manual_stall(snap: &PageSnapshot, goal: LoginGoal) -> (&'static str, String) {

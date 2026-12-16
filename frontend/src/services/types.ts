@@ -954,6 +954,8 @@ export interface ColabOAuthConfigInput {
 export interface AccountProbeOptions {
   scope?: 'all' | 'antigravity' | 'colab';
   allowBrowserFallback?: boolean;
+  forceRefresh?: boolean;
+  runPreflight?: boolean;
 }
 
 export interface AccountProbeRunResult {

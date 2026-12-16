@@ -204,6 +204,9 @@ impl BrowserAutomationManager {
             if target_accounts.is_empty() {
                 return Err("没有可执行的账号".to_string());
             }
+            if mode == "full_probe" && !ai_quota::get_gemini_oauth_config(&conn).configured {
+                return Err("未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试".to_string());
+            }
 
             let effective = EffectiveJobConfig {
                 mode: mode.clone(),
@@ -948,6 +951,9 @@ async fn execute_automation_item(
         match conn {
             Ok(conn) => (|| -> Result<_, String> {
                 let account = database::get_account_by_id(&conn, account_id)?;
+                let prev_antigravity_status = assets_db::get_account_probe_by_id(&conn, account_id)
+                    .ok()
+                    .map(|p| p.antigravity_status);
                 let gemini_tokens = assets_db::resolve_account_gemini_tokens(&conn, account_id)?;
                 let colab_tokens = assets_db::get_account_colab_tokens(&conn, account_id)?;
                 let gemini_override = ai_quota::load_gemini_oauth_override(&conn);
@@ -958,6 +964,7 @@ async fn execute_automation_item(
                 };
                 Ok((
                     account,
+                    prev_antigravity_status,
                     gemini_tokens,
                     colab_tokens,
                     gemini_override,
@@ -971,6 +978,7 @@ async fn execute_automation_item(
 
     let (
         account_before,
+        prev_antigravity_status,
         gemini_tokens_opt,
         colab_tokens_opt,
         gemini_override,
@@ -1100,6 +1108,7 @@ async fn execute_automation_item(
                 account_id,
                 &email,
                 &old_status,
+                prev_antigravity_status.as_deref(),
                 gemini_tokens_opt,
                 gemini_override.as_ref(),
                 colab_tokens_opt,
@@ -1140,6 +1149,7 @@ async fn execute_automation_item(
                 account_id,
                 &email,
                 &old_status,
+                prev_antigravity_status.as_deref(),
                 &creds,
                 gemini_tokens_opt,
                 gemini_override.as_ref(),
@@ -1156,6 +1166,165 @@ async fn execute_automation_item(
     }
 }
 
+fn should_force_refresh_antigravity_token(
+    force_recheck: bool,
+    prev_antigravity_status: Option<&str>,
+) -> bool {
+    force_recheck
+        || matches!(
+            prev_antigravity_status,
+            Some("verify_required" | "banned" | "error" | "token_revoked" | "ineligible")
+        )
+}
+
+fn antigravity_probe_failure_reason(outcome: &ai_quota::CloudCodeProbeOutcome) -> Option<String> {
+    let status = outcome.health.status.as_str();
+    let is_fatal_health = matches!(status, "token_revoked" | "error");
+    let is_business_status = matches!(
+        status,
+        "verify_required" | "banned" | "region_blocked" | "ineligible"
+    );
+    if !is_fatal_health && !(outcome.usage.is_err() && !is_business_status) {
+        return None;
+    }
+
+    let reason_code = outcome
+        .health
+        .reason_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = outcome
+        .health
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            outcome
+                .usage
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or(reason_code);
+
+    let msg = match (reason_code, detail) {
+        (Some(code), Some(msg)) if msg != code => format!("反重力检测失败（{}）：{}", code, msg),
+        (Some(code), _) => format!("反重力检测失败（{}）", code),
+        (None, Some(msg)) => format!("反重力检测失败：{}", msg),
+        (None, None) => format!("反重力检测失败（{}）", status),
+    };
+    Some(msg)
+}
+
+fn format_gemini_oauth_start_error(err: &str) -> String {
+    let trimmed = err.trim();
+    if trimmed.starts_with("GEMINI_OAUTH_NOT_CONFIGURED:") {
+        "发起 Gemini OAuth 失败：未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试"
+            .to_string()
+    } else {
+        format!("发起 Gemini OAuth 失败：{}", trimmed)
+    }
+}
+
+fn format_browser_launch_error(err: &str) -> String {
+    let trimmed = err.trim();
+    if let Some(rest) = trimmed.strip_prefix("BROWSER_RUNNING:") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            "该账号独立浏览器窗口正在运行，请先关闭该账号的独立浏览器窗口后再执行自动化任务"
+                .to_string()
+        } else {
+            format!("{}（请先关闭该账号独立浏览器窗口后重试）", rest)
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_family_role_label(raw: &str) -> &str {
+    match raw.trim() {
+        "solo" => "独立账号",
+        "manager" => "家庭管理员",
+        "member" => "家庭成员",
+        "parent" => "家长",
+        "invited" | "pending_invitation" => "待接受邀请",
+        "in_family" => "家庭组中",
+        other => other,
+    }
+}
+
+fn format_membership_plan_label(raw: Option<&str>) -> &str {
+    match raw.map(str::trim) {
+        Some("ultra_lite") => "Ultra Lite",
+        Some("ultra") => "Ultra",
+        Some("pro") => "Pro",
+        Some("inactive") => "普通账号",
+        Some(other) if !other.is_empty() => other,
+        _ => "未识别套餐",
+    }
+}
+
+fn format_antigravity_probe_note(outcome: &ai_quota::CloudCodeProbeOutcome) -> String {
+    let status = outcome.health.status.as_str();
+    if let Some(pf) = outcome
+        .preflight_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("反重力：{}（1-Token：{}）", status, pf)
+    } else if let Some(code) = outcome
+        .health
+        .reason_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("反重力：{}（{}）", status, code)
+    } else {
+        format!("反重力：{}", status)
+    }
+}
+
+fn format_antigravity_probe_detail_log(outcome: &ai_quota::CloudCodeProbeOutcome) -> Option<String> {
+    let mut parts: Vec<String> = vec![outcome.health.status.clone()];
+    if let Some(pf) = outcome
+        .preflight_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("1-Token:{}", pf));
+    }
+    if let Some(code) = outcome
+        .health
+        .reason_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(code.to_string());
+    }
+    if let Some(msg) = outcome
+        .health
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(msg.chars().take(180).collect());
+    }
+    if outcome.health.status != "normal" || outcome.preflight_status.is_some() {
+        Some(format!("反重力判定：{}", parts.join(" · ")))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_probe_fast_oauth(
     app: &AppHandle,
@@ -1166,6 +1335,7 @@ async fn execute_probe_fast_oauth(
     account_id: i64,
     email: &str,
     old_status: &str,
+    prev_antigravity_status: Option<&str>,
     gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
     colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
@@ -1218,10 +1388,14 @@ async fn execute_probe_fast_oauth(
             },
         );
 
+        let force_refresh = should_force_refresh_antigravity_token(
+            config.force_recheck,
+            prev_antigravity_status,
+        );
         let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
             tokens,
             gemini_override,
-            config.force_recheck,
+            force_refresh,
             config.enable_preflight,
         )
         .await;
@@ -1241,19 +1415,29 @@ async fn execute_probe_fast_oauth(
             }
         };
 
+        if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    push_item_log(it, &detail_log);
+                },
+            );
+        }
+
         match persist_res {
             Ok(Some(warn)) => summary_parts.push(warn),
             Ok(None) => {
-                if let Err(ref err) = outcome.usage {
-                    if outcome.health.status == "token_revoked"
-                        || outcome.health.status == "error"
-                    {
-                        errors.push(format!("反重力检测失败：{}", err));
-                    } else {
-                        summary_parts.push(format!("反重力：{}", outcome.health.status));
-                    }
+                if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                    errors.push(fail_msg);
                 } else {
-                    summary_parts.push(format!("反重力：{}", outcome.health.status));
+                    summary_parts.push(format_antigravity_probe_note(&outcome));
                 }
             }
             Err(err) => errors.push(err),
@@ -1280,8 +1464,12 @@ async fn execute_probe_fast_oauth(
             );
 
             let checked_at = Utc::now().to_rfc3339();
-            let (updated_tokens, res) =
-                colab_probe::fetch_colab_usage_oauth(tokens, colab_override).await;
+            let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
+                tokens,
+                colab_override,
+                config.force_recheck,
+            )
+            .await;
             let patch = match res {
                 Ok(r) => {
                     summary_parts.push(match r.compute_units {
@@ -1370,6 +1558,24 @@ async fn execute_probe_fast_oauth(
     );
 }
 
+/// 若当前主标签页停留在 `accounts.google.com/ListAccounts` 原始 JSON 页，
+/// 在留窗交还给用户前切回干净的 Google 账号主页（人工介入卡点时不调用）。
+async fn leave_list_accounts_page_if_needed(cdp_client: &CdpClient) {
+    let cur_url = cdp_client
+        .eval_string("String(location.href || '')", false)
+        .await
+        .unwrap_or_default();
+    if cur_url.to_ascii_lowercase().contains("/listaccounts") {
+        let _ = cdp_client
+            .send_with_timeout(
+                "Page.navigate",
+                serde_json::json!({ "url": "https://myaccount.google.com/" }),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_login_only(
     app: &AppHandle,
@@ -1414,6 +1620,7 @@ async fn execute_login_only(
     ) {
         Ok(p) => p,
         Err(err) => {
+            let err_msg = format_browser_launch_error(&err);
             let now = Utc::now().to_rfc3339();
             update_item_state(
                 app,
@@ -1427,10 +1634,10 @@ async fn execute_login_only(
                 |it| {
                     it.status = "failed".to_string();
                     it.step = "launch_failed".to_string();
-                    it.message = Some(err.clone());
+                    it.message = Some(err_msg.clone());
                     it.finished_at = Some(now);
                     it.window_open = false;
-                    push_item_log(it, &format!("启动浏览器失败：{}", err));
+                    push_item_log(it, &format!("启动浏览器失败：{}", err_msg));
                 },
             );
             return;
@@ -1592,6 +1799,7 @@ async fn execute_login_only(
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
                     } else {
+                        leave_list_accounts_page_if_needed(&cdp_client).await;
                         managed_proc.set_keep_open(true);
                         final_window_open = true;
                     }
@@ -1615,6 +1823,7 @@ async fn execute_login_only(
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
                     } else {
+                        leave_list_accounts_page_if_needed(&cdp_client).await;
                         managed_proc.set_keep_open(true);
                         final_window_open = true;
                     }
@@ -1695,6 +1904,7 @@ async fn execute_full_probe(
     account_id: i64,
     email: &str,
     old_status: &str,
+    prev_antigravity_status: Option<&str>,
     creds: &GoogleLoginCredentials,
     gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
@@ -1732,10 +1942,14 @@ async fn execute_full_probe(
             },
         );
 
+        let force_refresh = should_force_refresh_antigravity_token(
+            config.force_recheck,
+            prev_antigravity_status,
+        );
         let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
             tokens,
             gemini_override,
-            config.force_recheck,
+            force_refresh,
             config.enable_preflight,
         )
         .await;
@@ -1755,13 +1969,52 @@ async fn execute_full_probe(
             }
         };
 
+        if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    push_item_log(it, &detail_log);
+                },
+            );
+        }
+
         match persist_res {
-            Ok(_) => {
-                agy_done = outcome.health.status != "token_revoked";
-                if agy_done {
-                    notes.push(format!("反重力：{}", outcome.health.status));
-                } else {
+            Ok(warn_opt) => {
+                if let Some(warn) = warn_opt.as_ref() {
+                    notes.push(warn.clone());
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, warn);
+                        },
+                    );
+                }
+                let need_reauth = outcome.health.status == "token_revoked"
+                    || outcome.health.reason_code.as_deref() == Some("OAUTH_CLIENT_MISMATCH");
+                if need_reauth {
+                    agy_done = false;
                     notes.push("原有 Gemini OAuth 已失效，将自动重新授权".to_string());
+                } else {
+                    agy_done = true;
+                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                        errors.push(fail_msg);
+                    } else if warn_opt.is_none() {
+                        notes.push(format_antigravity_probe_note(&outcome));
+                    }
                 }
             }
             Err(err) => {
@@ -1790,8 +2043,12 @@ async fn execute_full_probe(
             );
 
             let checked_at = Utc::now().to_rfc3339();
-            let (updated_tokens, res) =
-                colab_probe::fetch_colab_usage_oauth(tokens, colab_override).await;
+            let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
+                tokens,
+                colab_override,
+                config.force_recheck,
+            )
+            .await;
             let patch = match res {
                 Ok(r) => {
                     colab_done = true;
@@ -1940,6 +2197,7 @@ async fn execute_full_probe(
     ) {
         Ok(p) => p,
         Err(err) => {
+            let err_msg = format_browser_launch_error(&err);
             let (probe, account, status_synced) =
                 read_final_account_and_probe(db, account_id, old_status);
             let now = Utc::now().to_rfc3339();
@@ -1955,10 +2213,10 @@ async fn execute_full_probe(
                 |it| {
                     it.status = "failed".to_string();
                     it.step = "launch_failed".to_string();
-                    it.message = Some(err.clone());
+                    it.message = Some(err_msg.clone());
                     it.finished_at = Some(now);
                     it.window_open = false;
-                    push_item_log(it, &format!("启动浏览器失败：{}", err));
+                    push_item_log(it, &format!("启动浏览器失败：{}", err_msg));
                 },
             );
             return;
@@ -2368,9 +2626,51 @@ async fn execute_full_probe(
                                     Err(e) => Err(e),
                                 }
                             };
+                            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+                                update_item_state(
+                                    app,
+                                    inner,
+                                    job_id,
+                                    account_id,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    |it| {
+                                        push_item_log(it, &detail_log);
+                                    },
+                                );
+                            }
                             match persist_res {
-                                Ok(_) => {
-                                    notes.push(format!("反重力：{}", outcome.health.status));
+                                Ok(Some(warn)) => {
+                                    notes.push(warn.clone());
+                                    update_item_state(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        account_id,
+                                        None,
+                                        None,
+                                        false,
+                                        false,
+                                        |it| {
+                                            push_item_log(it, &warn);
+                                        },
+                                    );
+                                    if let Some(fail_msg) =
+                                        antigravity_probe_failure_reason(&outcome)
+                                    {
+                                        errors.push(fail_msg);
+                                    }
+                                }
+                                Ok(None) => {
+                                    if let Some(fail_msg) =
+                                        antigravity_probe_failure_reason(&outcome)
+                                    {
+                                        errors.push(fail_msg);
+                                    } else {
+                                        notes.push(format_antigravity_probe_note(&outcome));
+                                    }
                                 }
                                 Err(err) => errors.push(err),
                             }
@@ -2383,7 +2683,7 @@ async fn execute_full_probe(
                     }
                 }
                 Err(err) => {
-                    errors.push(format!("发起 Gemini OAuth 失败：{}", err));
+                    errors.push(format_gemini_oauth_start_error(&err));
                 }
             }
         }
@@ -2420,7 +2720,18 @@ async fn execute_full_probe(
             .await
             {
                 Ok(mem) => {
-                    if mem.family_status != "not_logged_in" {
+                    if mem.family_status == "not_logged_in" {
+                        errors.push("家庭组探测提示未登录".to_string());
+                    } else if mem.family_status == "error" {
+                        errors.push(format!(
+                            "家庭组/会员扫描失败：{}",
+                            mem.error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("未能解析家庭组页面")
+                        ));
+                    } else {
                         let patch = AccountMembershipPatch {
                             membership_plan: mem.membership_plan.clone(),
                             family_role: mem.family_role.clone(),
@@ -2455,20 +2766,47 @@ async fn execute_full_probe(
                         };
                         match save_res {
                             Ok(()) => {
-                                let role_label = mem
+                                let role_raw = mem
                                     .family_role
                                     .as_deref()
                                     .unwrap_or(mem.family_status.as_str());
-                                let plan_label = mem
-                                    .membership_plan
+                                let role_label = format_family_role_label(role_raw);
+                                let plan_label =
+                                    format_membership_plan_label(mem.membership_plan.as_deref());
+                                if let Some(warn_msg) = mem
+                                    .error
                                     .as_deref()
-                                    .unwrap_or("未识别套餐");
-                                notes.push(format!("会员：{} / 家庭：{}", plan_label, role_label));
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let log_line =
+                                        format!("会员补充探测提示：{}", warn_msg);
+                                    update_item_state(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        account_id,
+                                        None,
+                                        None,
+                                        false,
+                                        false,
+                                        |it| {
+                                            push_item_log(it, &log_line);
+                                        },
+                                    );
+                                    notes.push(format!(
+                                        "会员：{} / 家庭：{}（补充提示：{}）",
+                                        plan_label, role_label, warn_msg
+                                    ));
+                                } else {
+                                    notes.push(format!(
+                                        "会员：{} / 家庭：{}",
+                                        plan_label, role_label
+                                    ));
+                                }
                             }
                             Err(err) => errors.push(err),
                         }
-                    } else {
-                        errors.push("家庭组探测提示未登录".to_string());
                     }
                 }
                 Err(err) => {
@@ -2558,6 +2896,9 @@ async fn execute_full_probe(
         && !inner.stopping.load(Ordering::SeqCst)
         && verified_email_opt.is_some();
     let final_window_open = if keep_window_open_for_human || should_keep_by_config {
+        if should_keep_by_config && !keep_window_open_for_human {
+            leave_list_accounts_page_if_needed(&cdp_client).await;
+        }
         managed_proc.set_keep_open(true);
         true
     } else {

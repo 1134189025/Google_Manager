@@ -617,10 +617,11 @@ async fn request_colab_endpoint(
     Ok((status, body))
 }
 
-/// 通过 Colab OAuth 令牌纯后台静默查询剩余计算单元
-pub async fn fetch_colab_usage_oauth(
+/// 通过 Colab OAuth 令牌纯后台静默查询剩余计算单元（支持强制刷新令牌）
+pub async fn fetch_colab_usage_oauth_with_options(
     tokens: StoredOAuthTokens,
     colab_override: Option<&GeminiOAuthOverride>,
+    force_refresh: bool,
 ) -> (StoredOAuthTokens, Result<ColabProbeResult, String>) {
     let checked_at = Utc::now().to_rfc3339();
     let p = match get_provider_with_override("colab", colab_override) {
@@ -637,11 +638,17 @@ pub async fn fetch_colab_usage_oauth(
     };
 
     let mut current = tokens;
-    let needs_refresh = DateTime::parse_from_rfc3339(&current.token_expires_at)
-        .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
-        .unwrap_or(true);
+    let has_refresh_token = current
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let needs_refresh = force_refresh
+        || DateTime::parse_from_rfc3339(&current.token_expires_at)
+            .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
+            .unwrap_or(true);
 
-    if needs_refresh && current.refresh_token.is_some() {
+    if needs_refresh && has_refresh_token {
         match refresh_oauth_tokens(&client, "colab", &p, &current).await {
             Ok(updated) => current = updated,
             Err(e) => return (current, Err(e)),
@@ -659,7 +666,7 @@ pub async fn fetch_colab_usage_oauth(
                     parse_colab_response_text(&body, "colab_oauth", &checked_at),
                 );
             }
-            Ok((401, _)) if attempt == 0 && current.refresh_token.is_some() => {
+            Ok((401, _)) if attempt == 0 && has_refresh_token => {
                 match refresh_oauth_tokens(&client, "colab", &p, &current).await {
                     Ok(updated) => {
                         current = updated;
@@ -708,6 +715,15 @@ pub async fn fetch_colab_usage_oauth(
         ),
         Err(e) => (current, Err(e)),
     }
+}
+
+/// 通过 Colab OAuth 令牌纯后台静默查询剩余计算单元
+#[allow(dead_code)]
+pub async fn fetch_colab_usage_oauth(
+    tokens: StoredOAuthTokens,
+    colab_override: Option<&GeminiOAuthOverride>,
+) -> (StoredOAuthTokens, Result<ColabProbeResult, String>) {
+    fetch_colab_usage_oauth_with_options(tokens, colab_override, false).await
 }
 
 #[cfg(test)]

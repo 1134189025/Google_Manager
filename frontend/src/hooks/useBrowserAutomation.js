@@ -28,11 +28,12 @@ const RUNNING_ITEM_STATUSES = new Set([
 ]);
 const LOGIN_STATE_TOUCHING_STATUSES = new Set([
     'launching',
-    'logging_in',
+    'logged_in',
+    'already_logged_in',
     'waiting_human',
-    'resuming',
     'succeeded',
     'failed',
+    'cancelled',
     'skipped',
 ]);
 
@@ -177,8 +178,10 @@ export default function useBrowserAutomation({
                     if (payload.probe && typeof payload.probe === 'object') {
                         onProbeUpdatedRef.current?.(payload.probe);
                     }
-                    if (payload.account && payload.statusSynced) {
+                    if (payload.account) {
                         onAccountSyncedRef.current?.(payload.account);
+                    } else if (payload.statusSynced) {
+                        onAccountSyncedRef.current?.(null);
                     }
                     const nextStatus = updatedItem?.status;
                     if (
@@ -307,6 +310,15 @@ export default function useBrowserAutomation({
         return res;
     }, []);
 
+    const applyLocalSettings = useCallback((nextSettings) => {
+        if (!nextSettings || typeof nextSettings !== 'object') return;
+        setSettings(prev => ({
+            ...DEFAULT_AUTOMATION_SETTINGS,
+            ...(prev || {}),
+            ...nextSettings,
+        }));
+    }, []);
+
     const updateSettings = useCallback(async (input) => {
         const res = await api.saveAutomationSettings?.(input);
         if (res?.success && res.data) {
@@ -350,6 +362,7 @@ export default function useBrowserAutomation({
         focusWindow,
         scanResumeItem,
         skipItem,
+        applyLocalSettings,
         updateSettings,
         refreshState,
         refreshSettings,

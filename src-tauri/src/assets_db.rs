@@ -3894,13 +3894,16 @@ pub fn save_account_membership_result(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    let is_cloud_code_source = existing_source
+    let is_authoritative_source = existing_source
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("cloud_code_oauth"));
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("cloud_code_oauth")
+                || s.eq_ignore_ascii_case("ai_subscription_sync")
+        });
 
     let should_apply_fallback =
-        fallback_status.is_some() && (!has_detected || !is_cloud_code_source);
+        fallback_status.is_some() && (!has_detected || !is_authoritative_source);
 
     let fallback_source = patch
         .entitlement_source

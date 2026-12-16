@@ -332,6 +332,53 @@ const AppShell = () => {
         }, 5000);
     }, []);
 
+    const upsertAccount = useCallback((updatedAccount) => {
+        if (!updatedAccount || updatedAccount.id == null) return;
+        const targetId = updatedAccount.id;
+        setAccounts((prev) => {
+            if (!Array.isArray(prev)) return prev;
+            const idx = prev.findIndex(acc => acc && acc.id === targetId);
+            if (idx < 0) return prev;
+            const next = [...prev];
+            next[idx] = { ...prev[idx], ...updatedAccount };
+            return next;
+        });
+        setAllKnownAccountsById((prev) => ({
+            ...prev,
+            [targetId]: prev[targetId]
+                ? { ...prev[targetId], ...updatedAccount }
+                : updatedAccount,
+        }));
+    }, []);
+
+    const refreshAccountsSilently = useCallback(async (searchValue = activeSearchRef.current) => {
+        const requestId = ++latestLoadRequestIdRef.current;
+        try {
+            const data = await api.getAccounts(searchValue);
+            if (requestId !== latestLoadRequestIdRef.current) return;
+            setAccounts(data);
+            const list = Array.isArray(data) ? data : [];
+            const hasSearch = Boolean(String(searchValue ?? '').trim());
+            setAllKnownAccountsById((prev) => {
+                if (!hasSearch) {
+                    const next = {};
+                    for (const acc of list) {
+                        if (acc && acc.id != null) next[acc.id] = acc;
+                    }
+                    return next;
+                }
+                const next = { ...prev };
+                for (const acc of list) {
+                    if (acc && acc.id != null) next[acc.id] = acc;
+                }
+                return next;
+            });
+        } catch (error) {
+            if (requestId !== latestLoadRequestIdRef.current) return;
+            console.error('静默刷新账号失败:', error);
+        }
+    }, []);
+
     const loadAccounts = useCallback(async (searchValue = activeSearchRef.current) => {
         const requestId = ++latestLoadRequestIdRef.current;
         try {
@@ -1044,6 +1091,8 @@ const AppShell = () => {
                                 onInlineEdit={handleInlineEdit}
                                 onInlineEditMany={handleInlineEditMany}
                                 onRefreshAccounts={loadAccounts}
+                                onUpsertAccount={upsertAccount}
+                                onSilentRefreshAccounts={refreshAccountsSilently}
                                 loading={loading}
                                 onNotify={showNotification}
                                 openBrowserSettings={openBrowserSettings}
@@ -1120,15 +1169,23 @@ const AppShell = () => {
                     className={`gm-toast toast glass ${
                         notification.type === 'error'
                             ? 'gm-toast-error is-error'
-                            : notification.type === 'info'
-                                ? 'gm-toast-info'
-                                : 'gm-toast-success'
+                            : notification.type === 'warning'
+                                ? 'gm-toast-warning is-warning'
+                                : notification.type === 'info'
+                                    ? 'gm-toast-info'
+                                    : 'gm-toast-success'
                     }`}
                     data-lens="cap"
                     role="status"
                 >
                     <FluentIcon
-                        name={notification.type === 'error' ? 'warning' : notification.type === 'info' ? 'alert' : 'checkCircle'}
+                        name={
+                            notification.type === 'error' || notification.type === 'warning'
+                                ? 'warning'
+                                : notification.type === 'info'
+                                    ? 'alert'
+                                    : 'checkCircle'
+                        }
                         filled
                         style={notification.type === 'info' ? { color: 'var(--accent)' } : undefined}
                     />

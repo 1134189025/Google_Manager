@@ -2137,6 +2137,48 @@ pub async fn probe_colab_via_browser(
     res
 }
 
+#[allow(dead_code)]
+fn is_transient_eval_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("cannot find default execution context")
+        || lower.contains("cannot find context with specified id")
+        || lower.contains("execution context was destroyed")
+        || lower.contains("execution context")
+        || lower.contains("inspected target navigated or closed")
+        || lower.contains("target closed")
+    {
+        return true;
+    }
+    lower.contains("-32000") && (lower.contains("context") || lower.contains("navigat"))
+}
+
+#[allow(dead_code)]
+async fn eval_string_with_transient_retry(
+    cdp: &crate::cdp::CdpClient,
+    expr: &str,
+    await_promise: bool,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> Result<String, String> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match cdp.eval_string(expr, await_promise).await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let transient = is_transient_eval_error(&err);
+                last_err = err;
+                if transient && attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delay).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// 在共享 `crate::cdp::CdpClient` 上执行 `ListAccounts` 会话核验，
 /// 返回规范化后的活跃目标邮箱，或 `BROWSER_NOT_LOGGED_IN` / `BROWSER_ACCOUNT_MISMATCH`。
 #[allow(dead_code)]
@@ -2144,10 +2186,15 @@ pub async fn verify_google_session_on_cdp(
     cdp: &crate::cdp::CdpClient,
     email: &str,
 ) -> Result<String, String> {
-    let cur_url = cdp
-        .eval_string("String(location.href || '')", false)
-        .await
-        .unwrap_or_default();
+    let cur_url = eval_string_with_transient_retry(
+        cdp,
+        "String(location.href || '')",
+        false,
+        3,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap_or_default();
 
     let url_js = serde_json::to_string(GOOGLE_LIST_ACCOUNTS_URL)
         .map_err(|e| format!("序列化核验地址失败: {}", e))?;
@@ -2172,36 +2219,45 @@ pub async fn verify_google_session_on_cdp(
         let nav_deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < nav_deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(raw) = cdp
+            match cdp
                 .eval_string(
                     "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })",
                     false,
                 )
                 .await
             {
-                if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let u = snap.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let ready = snap.get("ready").and_then(|v| v.as_str()).unwrap_or("");
-                    let body = snap.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    if is_exact_https_host(u, "accounts.google.com") {
-                        if !body.trim().is_empty() {
-                            if let Ok(matched) = verify_list_accounts_payload(body, email) {
-                                return Ok(matched);
+                Ok(raw) => {
+                    if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let u = snap.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let ready = snap.get("ready").and_then(|v| v.as_str()).unwrap_or("");
+                        let body = snap.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        if is_exact_https_host(u, "accounts.google.com") {
+                            if !body.trim().is_empty() {
+                                if let Ok(matched) = verify_list_accounts_payload(body, email) {
+                                    return Ok(matched);
+                                }
                             }
-                        }
-                        if ready == "complete" || ready == "interactive" {
-                            break;
+                            if ready == "complete" || ready == "interactive" {
+                                break;
+                            }
                         }
                     }
                 }
+                Err(err) if is_transient_eval_error(&err) => continue,
+                Err(_) => continue,
             }
         }
     }
 
-    let final_url = cdp
-        .eval_string("String(location.href || '')", false)
-        .await
-        .unwrap_or_default();
+    let final_url = eval_string_with_transient_retry(
+        cdp,
+        "String(location.href || '')",
+        false,
+        3,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap_or_default();
     let final_url_trimmed = final_url.trim();
     let final_url_lower = final_url_trimmed.to_ascii_lowercase();
     if final_url_trimmed.is_empty()
@@ -2220,9 +2276,15 @@ pub async fn verify_google_session_on_cdp(
     let expr = format!(
         "(async () => {{ try {{ const r = await fetch({url_js}, {{ method: 'POST', credentials: 'include', redirect: 'manual' }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
     );
-    let raw_resp = cdp.eval_string(&expr, true).await.map_err(|_| {
-        "无法核验 Google 登录账号（请检查网络或代理设置）".to_string()
-    })?;
+    let raw_resp = eval_string_with_transient_retry(
+        cdp,
+        &expr,
+        true,
+        3,
+        Duration::from_millis(300),
+    )
+    .await
+    .map_err(|_| "无法核验 Google 登录账号（请检查网络或代理设置）".to_string())?;
     let snap: serde_json::Value = serde_json::from_str(&raw_resp)
         .map_err(|_| "无法核验 Google 登录账号（请检查网络或代理设置）".to_string())?;
     let fetch_err = snap
@@ -2309,51 +2371,116 @@ async fn probe_colab_in_target_tab(
     let _ = tab_cdp.send("Page.enable", serde_json::json!({})).await;
     let _ = tab_cdp.send("Runtime.enable", serde_json::json!({})).await;
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    const SNAP_EXPR: &str = "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })";
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut final_url = String::new();
     let mut body_text = String::new();
+    let mut interactive_login_hits: u8 = 0;
 
     while Instant::now() < deadline {
-        if let Ok(raw) = tab_cdp
-            .eval_string(
-                "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })",
-                false,
-            )
-            .await
-        {
-            if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let url = snap
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let ready = snap
-                    .get("ready")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let text = snap
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+        if tab_cdp.is_closed() {
+            return Err("Colab 采集标签页已被提前关闭".to_string());
+        }
+        match tab_cdp.eval_string(SNAP_EXPR, false).await {
+            Ok(raw) => {
+                if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let url = snap
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let ready = snap
+                        .get("ready")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let text = snap
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
 
-                if !url.is_empty() && !url.eq_ignore_ascii_case("about:blank") {
-                    final_url = url.clone();
-                    body_text = text.clone();
-                }
+                    if !url.is_empty() && !url.eq_ignore_ascii_case("about:blank") {
+                        final_url = url.clone();
+                        body_text = text.clone();
+                    }
 
-                if is_exact_https_host(&url, "colab.research.google.com") {
-                    if let Ok(parsed) =
-                        colab_probe::parse_colab_response_text(&text, "browser_probe", checked_at)
+                    if url.is_empty()
+                        || url.eq_ignore_ascii_case("about:blank")
+                        || is_google_passive_auth_url(&url)
                     {
-                        return Ok(parsed);
+                        interactive_login_hits = 0;
+                    } else if is_exact_https_host(&url, "colab.research.google.com") {
+                        interactive_login_hits = 0;
+                        if let Ok(parsed) =
+                            colab_probe::parse_colab_response_text(&text, "browser_probe", checked_at)
+                        {
+                            return Ok(parsed);
+                        }
+                        if ready == "complete" {
+                            // 稳定确认期 250ms，确认仍停留在 colab.research.google.com 再跳出进入同源 fetch 兜底
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if let Ok(confirm_raw) = eval_string_with_transient_retry(
+                                &tab_cdp,
+                                SNAP_EXPR,
+                                false,
+                                2,
+                                Duration::from_millis(150),
+                            )
+                            .await
+                            {
+                                if let Ok(csnap) =
+                                    serde_json::from_str::<serde_json::Value>(&confirm_raw)
+                                {
+                                    let curl = csnap
+                                        .get("url")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let ctext = csnap
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if !curl.is_empty() && !curl.eq_ignore_ascii_case("about:blank") {
+                                        final_url = curl.clone();
+                                        body_text = ctext.clone();
+                                    }
+                                    if is_exact_https_host(&curl, "colab.research.google.com") {
+                                        if let Ok(parsed) = colab_probe::parse_colab_response_text(
+                                            &ctext,
+                                            "browser_probe",
+                                            checked_at,
+                                        ) {
+                                            return Ok(parsed);
+                                        }
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    } else if is_interactive_google_login_url(&url) && ready == "complete" {
+                        interactive_login_hits = interactive_login_hits.saturating_add(1);
+                        if interactive_login_hits >= 2 {
+                            return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+                        }
+                    } else {
+                        interactive_login_hits = 0;
                     }
-                    if ready == "complete" && !text.trim().is_empty() {
-                        break;
-                    }
-                } else if is_interactive_google_login_url(&url) && ready == "complete" {
-                    return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+                }
+            }
+            Err(err) if is_transient_eval_error(&err) => {
+                // 页面跳转或执行上下文瞬态重建，继续轮询等待
+                if tab_cdp.is_closed() {
+                    return Err("Colab 采集标签页已被提前关闭".to_string());
+                }
+            }
+            Err(_) => {
+                if tab_cdp.is_closed() {
+                    return Err("Colab 采集标签页已被提前关闭".to_string());
                 }
             }
         }
@@ -2367,7 +2494,10 @@ async fn probe_colab_in_target_tab(
     {
         return Err("未能打开 Colab 采集标签页（请检查网络或代理设置）".to_string());
     }
-    if is_google_login_url(&final_url) {
+    if is_google_passive_auth_url(&final_url) {
+        return Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string());
+    }
+    if is_interactive_google_login_url(&final_url) {
         return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
     }
     if !is_exact_https_host(&final_url, "colab.research.google.com") {
@@ -2380,33 +2510,91 @@ async fn probe_colab_in_target_tab(
         return Ok(parsed);
     }
 
-    // 同源 fetch 兜底
+    // 同源 fetch 兜底（瞬态执行上下文错误最多重试 3 次）
     let ccu_url_js = serde_json::to_string(ccu_url)
         .map_err(|e| format!("序列化 Colab 探测地址失败: {}", e))?;
     let expr = format!(
         "(async () => {{ try {{ const r = await fetch({ccu_url_js}, {{ credentials: 'include', redirect: 'manual', headers: {{ 'Accept': 'application/json' }} }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
     );
-    let txt = tab_cdp.eval_string(&expr, true).await.map_err(|_| {
-        "未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string()
-    })?;
-    let snap: serde_json::Value =
-        serde_json::from_str(&txt).unwrap_or_else(|_| serde_json::json!({}));
-    let fetch_err = snap
-        .get("fetchError")
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if !fetch_err.is_empty() {
-        return Err("未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string());
-    }
-    let resp_type = snap.get("type").and_then(|s| s.as_str()).unwrap_or("");
-    if resp_type == "opaqueredirect" {
-        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+    let mut snap: serde_json::Value = serde_json::json!({});
+    let mut opaque_retried = false;
+    loop {
+        if tab_cdp.is_closed() {
+            return Err("Colab 采集标签页已被提前关闭".to_string());
+        }
+        let txt = eval_string_with_transient_retry(
+            &tab_cdp,
+            &expr,
+            true,
+            3,
+            Duration::from_millis(350),
+        )
+        .await
+        .map_err(|_| {
+            if tab_cdp.is_closed() {
+                "Colab 采集标签页已被提前关闭".to_string()
+            } else {
+                "未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string()
+            }
+        })?;
+        snap = serde_json::from_str(&txt).unwrap_or_else(|_| serde_json::json!({}));
+        let fetch_err = snap
+            .get("fetchError")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !fetch_err.is_empty() {
+            return Err("未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string());
+        }
+        let resp_type = snap.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        if resp_type != "opaqueredirect" {
+            break;
+        }
+
+        // 检查当前标签页是否处于被动会话跳转或明确交互登录页
+        let cur_href = eval_string_with_transient_retry(
+            &tab_cdp,
+            "String(location.href || '')",
+            false,
+            2,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_or_default();
+        if is_google_passive_auth_url(cur_href.trim()) {
+            return Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string());
+        }
+        if is_interactive_google_login_url(cur_href.trim()) {
+            return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+        }
+        if opaque_retried {
+            return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+        }
+        opaque_retried = true;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if tab_cdp.is_closed() {
+            return Err("Colab 采集标签页已被提前关闭".to_string());
+        }
+        let recheck_href = eval_string_with_transient_retry(
+            &tab_cdp,
+            "String(location.href || '')",
+            false,
+            2,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_or_default();
+        if is_google_passive_auth_url(recheck_href.trim()) {
+            return Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string());
+        }
+        if is_interactive_google_login_url(recheck_href.trim()) {
+            return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+        }
     }
     let st = snap.get("status").and_then(|s| s.as_u64()).unwrap_or(0);
     let u = snap.get("url").and_then(|s| s.as_str()).unwrap_or("");
     let t = snap.get("text").and_then(|s| s.as_str()).unwrap_or("");
-    if st == 401 || is_google_login_url(u) {
+    if st == 401 || is_interactive_google_login_url(u) {
         Err(map_colab_http_status_error(401))
     } else if st == 403 {
         Err(map_colab_http_status_error(403))

@@ -137,22 +137,52 @@ export function formatFamilyRoleLabel(role) {
 export function formatPreflightStatusLabel(status) {
     switch (String(status || '').trim().toLowerCase()) {
         case 'passed':
-            return '推理通过';
+            return '1-Token 通过';
         case 'banned':
-            return '推理封禁';
-        case 'verify_required':
-            return '需账号验证';
+            return '1-Token 命中封禁';
         case 'age_verify':
-            return '需年龄验证';
+            return '1-Token 需年龄验证';
+        case 'verify_required':
+            return '1-Token 需账号验证';
         case 'rate_limited':
-            return '配额冷却';
+            return '1-Token 暂时限流';
         case 'subscription_required':
-            return '未订阅';
+            return '1-Token 缺订阅';
+        case 'auth_expired':
+            return '1-Token 授权过期';
+        case 'region_blocked':
+            return '1-Token 地区受限';
+        case 'ineligible':
+            return '1-Token 资格受限';
+        case 'error':
+            return '1-Token 预检失败';
         case 'skipped':
             return '已跳过';
         default:
             return status ? String(status) : '';
     }
+}
+
+export function formatMembershipPlanLabel(plan) {
+    const raw = String(plan || '').trim();
+    if (!raw) return '';
+    const lower = raw.toLowerCase();
+    if (lower === 'inactive' || lower === 'free' || lower === 'none') return '普通账号';
+    if (lower === 'pro') return 'Pro';
+    if (lower === 'ultra_lite' || lower === 'ultralite' || lower === 'ultra lite' || lower === 'ultra-lite') {
+        return 'Ultra Lite';
+    }
+    if (lower === 'ultra') return 'Ultra';
+    return raw;
+}
+
+export function extractPrimaryRecoveryEmail(raw) {
+    const parts = String(raw || '')
+        .split(/[\r\n,;，；]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+    if (parts.length === 0) return '';
+    return parts.find(item => item.includes('@')) || parts[0];
 }
 
 export function formatBrowserLoginStatusLabel(status) {

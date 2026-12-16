@@ -2473,12 +2473,13 @@ mod win {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GW_OWNER, HWND_MESSAGE,
-        SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+        BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow,
+        GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+        SetForegroundWindow, ShowWindow, GW_OWNER, HWND_MESSAGE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
     };
 
     const MESSAGE_WINDOW_CLASS: &str = "Chrome_MessageWindow";
@@ -2583,11 +2584,31 @@ mod win {
             if IsIconic(ctx.found) != 0 {
                 ShowWindow(ctx.found, SW_RESTORE);
             }
+            BringWindowToTop(ctx.found);
             if SetForegroundWindow(ctx.found) == 0 {
-                // 系统焦点规则拒绝时（例如管理器本身不在前台），
-                // 最小化后再还原会让窗口重新激活到前台（已在本机实测）
-                ShowWindow(ctx.found, SW_MINIMIZE);
-                ShowWindow(ctx.found, SW_RESTORE);
+                // 系统焦点规则拒绝时，先尝试临时附加到当前前台线程的输入队列再置前
+                let fg_hwnd = GetForegroundWindow();
+                let fg_tid = if fg_hwnd.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+                };
+                let cur_tid = GetCurrentThreadId();
+                let mut focused = false;
+                if fg_tid != 0 && fg_tid != cur_tid {
+                    if AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+                        BringWindowToTop(ctx.found);
+                        focused = SetForegroundWindow(ctx.found) != 0;
+                        AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
+                }
+                if !focused {
+                    // 仍被拒绝时，最小化后再还原会让窗口重新激活到前台（已在本机实测）
+                    ShowWindow(ctx.found, SW_MINIMIZE);
+                    ShowWindow(ctx.found, SW_RESTORE);
+                    BringWindowToTop(ctx.found);
+                    let _ = SetForegroundWindow(ctx.found);
+                }
             }
         }
         true

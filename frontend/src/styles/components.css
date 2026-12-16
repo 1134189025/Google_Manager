@@ -1370,6 +1370,7 @@
 }
 
 .gm-toast-success > svg { color: var(--green-dot); }
+.gm-toast-warning > svg { color: #f59e0b; }
 .gm-toast-error > svg { color: var(--red-dot); }
 
 .gm-toast-bar {
@@ -1385,6 +1386,7 @@
 }
 
 .gm-toast-success .gm-toast-bar { background: var(--green-dot); }
+.gm-toast-warning .gm-toast-bar { background: #f59e0b; }
 .gm-toast-error .gm-toast-bar { background: var(--red-dot); }
 
 .gm-toast-action {

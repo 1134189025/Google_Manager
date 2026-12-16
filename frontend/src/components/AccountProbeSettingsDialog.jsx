@@ -154,7 +154,10 @@ const AccountProbeSettingsDialog = ({
                     : Promise.resolve({ success: true }),
             ]);
             if (res?.success && res.data && autoRes?.success !== false) {
-                onSaved?.(res.data);
+                onSaved?.({
+                    probeSettings: res.data,
+                    automationSettings: autoRes?.data || null,
+                });
                 onNotify?.('已保存账号检测与自动化设置');
                 onClose?.();
             } else {

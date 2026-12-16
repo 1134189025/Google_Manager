@@ -39,13 +39,14 @@ function stripErrorCodePrefix(text) {
  * 综合评估单次 probeAccount 结果：区分全部成功、部分失败与全部失败，
  * 避免后端返回 Ok(AccountProbeRunResult) 但实际探测出错时误报绿色成功。
  */
-function analyzeProbeOutcome(data, options = {}) {
+function analyzeProbeOutcome(data, options = {}, prevProbe = null) {
     const scope = String(options?.scope || 'all').trim().toLowerCase();
     const runAgy = scope === '' || scope === 'all' || scope === 'antigravity';
     const runColab = scope === '' || scope === 'all' || scope === 'colab';
     const probe = data?.probe || {};
     const rawWarnings = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
-    const colabSkipped = rawWarnings.some(w => w.startsWith('COLAB_OAUTH_REQUIRED:'));
+    const colabSkippedWarn = rawWarnings.find(w => w.startsWith('COLAB_OAUTH_REQUIRED:'));
+    const colabSkipped = Boolean(colabSkippedWarn);
     const actionableWarnings = rawWarnings.filter(w => !w.startsWith('COLAB_OAUTH_REQUIRED:'));
 
     let agyFailed = false;
@@ -58,11 +59,22 @@ function analyzeProbeOutcome(data, options = {}) {
             agyErrorMsg = stripErrorCodePrefix(missingOauthWarn);
         } else if (probe.antigravityStatus === 'error' || probe.antigravityStatus === 'token_revoked') {
             agyFailed = true;
-            agyErrorMsg = stripErrorCodePrefix(probe.antigravityMessage || probe.lastError || '反重力检测失败');
+            agyErrorMsg = stripErrorCodePrefix(
+                probe.antigravityMessage
+                || probe.lastError
+                || (probe.antigravityStatus === 'token_revoked' ? 'OAuth 授权已失效，请重新授权' : '反重力检测失败'),
+            );
         } else if (probe.antigravityStatus && probe.antigravityStatus !== 'unknown') {
             agySucceeded = true;
         }
     }
+
+    const colabStaleFromPrev = Boolean(
+        prevProbe
+        && prevProbe.colabCheckedAt
+        && probe.colabCheckedAt === prevProbe.colabCheckedAt
+        && probe.colabComputeUnits === prevProbe.colabComputeUnits,
+    );
 
     let colabFailed = false;
     let colabSucceeded = false;
@@ -72,7 +84,7 @@ function analyzeProbeOutcome(data, options = {}) {
         if (probe.colabError || colabWarn) {
             colabFailed = true;
             colabErrorMsg = stripErrorCodePrefix(probe.colabError || colabWarn || 'Colab 探测失败');
-        } else if (probe.colabComputeUnits != null || probe.colabCheckedAt) {
+        } else if (!colabStaleFromPrev && (probe.colabComputeUnits != null || probe.colabCheckedAt)) {
             colabSucceeded = true;
         }
     }
@@ -82,15 +94,44 @@ function analyzeProbeOutcome(data, options = {}) {
         errors.push(stripErrorCodePrefix(actionableWarnings[0]));
     }
 
+    const agyNotRefreshed = !probe.antigravityCheckedAt
+        || Boolean(prevProbe && prevProbe.antigravityCheckedAt && probe.antigravityCheckedAt === prevProbe.antigravityCheckedAt);
+
+    const agyUnknownWithoutSuccess = runAgy
+        && (!probe.antigravityStatus || probe.antigravityStatus === 'unknown')
+        && !agySucceeded
+        && !colabSucceeded;
+
+    const agyStaleWithStaleColab = runAgy
+        && (!probe.antigravityStatus || probe.antigravityStatus === 'unknown')
+        && agyNotRefreshed
+        && colabStaleFromPrev;
+
+    if ((agyUnknownWithoutSuccess || agyStaleWithStaleColab) && errors.length === 0) {
+        errors.push(stripErrorCodePrefix(probe.antigravityMessage || probe.lastError || '未获取到有效检测结果'));
+    }
+
     const anySucceeded = agySucceeded || colabSucceeded;
-    const anyFailed = agyFailed || colabFailed || (!anySucceeded && actionableWarnings.length > 0);
-    const allFailed = anyFailed && !anySucceeded;
+    const colabSkippedOnly = colabSkipped && !anySucceeded && !agyFailed && !colabFailed && !agyUnknownWithoutSuccess;
+    const anyFailed = agyFailed
+        || colabFailed
+        || agyUnknownWithoutSuccess
+        || agyStaleWithStaleColab
+        || (!anySucceeded && actionableWarnings.length > 0);
+    const allFailed = anyFailed && !anySucceeded && !agyStaleWithStaleColab;
+    const warnOnly = colabSkippedOnly || agyStaleWithStaleColab;
 
     return {
         anySucceeded,
         anyFailed,
         allFailed,
+        warnOnly,
+        agyError: agyFailed,
         colabSkipped,
+        colabSkippedOnly,
+        colabSkippedMessage: colabSkippedWarn
+            ? (stripErrorCodePrefix(colabSkippedWarn) || '未绑定 Colab OAuth，已跳过检测')
+            : '',
         firstError: errors[0] || '',
     };
 }
@@ -187,23 +228,35 @@ export default function useAccountProbes({
             return { success: false, message: '当前环境不支持账号自动探测' };
         }
         setRowProbing(accountId, true);
+        const prevProbe = probesRef.current?.[accountId] || null;
         try {
             const res = await api.probeAccount(accountId, options);
             if (res?.success && res.data) {
                 if (res.data.probe) upsertProbe(res.data.probe);
-                if (res.data.statusSynced && res.data.account) {
+                if (res.data.account) {
                     onAccountSyncedRef.current?.(res.data.account);
                 }
                 if (!silent) {
-                    const summary = analyzeProbeOutcome(res.data, options);
-                    if (summary.allFailed && summary.firstError) {
-                        onNotifyRef.current?.(summary.firstError, 'error');
-                    } else if (summary.anyFailed && summary.firstError) {
+                    const summary = analyzeProbeOutcome(res.data, options, prevProbe);
+                    if (summary.allFailed) {
+                        onNotifyRef.current?.(summary.firstError || '账号检测失败', 'error');
+                    } else if (summary.colabSkippedOnly) {
+                        onNotifyRef.current?.(
+                            summary.colabSkippedMessage || '未绑定 Colab OAuth，已跳过检测',
+                            'warning',
+                        );
+                    } else if (summary.warnOnly) {
+                        onNotifyRef.current?.(
+                            summary.firstError || '未获取到有效检测结果',
+                            'warning',
+                        );
+                    } else if (summary.anyFailed) {
+                        const detail = summary.firstError || '部分通道未返回有效结果';
                         onNotifyRef.current?.(
                             res.data.statusSynced
-                                ? `状态已同步，但部分检测失败：${summary.firstError}`
-                                : `部分检测失败：${summary.firstError}`,
-                            'error',
+                                ? `状态已同步，但部分检测异常：${detail}`
+                                : `部分检测异常：${detail}`,
+                            'warning',
                         );
                     } else if (res.data.statusSynced) {
                         onNotifyRef.current?.('检测完成，账号状态已自动同步');
@@ -267,6 +320,7 @@ export default function useAccountProbes({
                 });
 
                 const runOpts = { scope, allowBrowserFallback: Boolean(allowBrowserFallback) };
+                const prevProbe = probesRef.current?.[accountId] || null;
                 const res = await probeAccountRef.current(
                     accountId,
                     runOpts,
@@ -274,12 +328,16 @@ export default function useAccountProbes({
                 );
                 if (res?.success && res.data) {
                     if (res.data.statusSynced) synced += 1;
-                    const summary = analyzeProbeOutcome(res.data, runOpts);
+                    const summary = analyzeProbeOutcome(res.data, runOpts, prevProbe);
                     if (summary.colabSkipped) {
                         colabOauthSkipped += 1;
                     }
                     if (summary.allFailed) {
                         failed += 1;
+                    } else if (summary.warnOnly && !summary.anySucceeded) {
+                        if (!summary.colabSkippedOnly) {
+                            failed += 1;
+                        }
                     } else if (summary.anyFailed) {
                         succeeded += 1;
                         partialFailed += 1;
@@ -317,7 +375,12 @@ export default function useAccountProbes({
         if (colabOauthSkipped > 0 && !allowBrowserFallback) {
             parts.push(`${colabOauthSkipped} 个未授权 Colab OAuth 已跳过无头浏览器`);
         }
-        onNotifyRef.current?.(parts.join('，'), failed > 0 && succeeded === 0 ? 'error' : 'success');
+        const notifyLevel = failed > 0 && succeeded === 0
+            ? 'error'
+            : (partialFailed > 0 || failed > 0 || (colabOauthSkipped > 0 && succeeded === 0))
+                ? 'warning'
+                : 'success';
+        onNotifyRef.current?.(parts.join('，'), notifyLevel);
 
         return { succeeded, partialFailed, failed, synced, colabOauthSkipped, stoppedEarly };
     }, []);

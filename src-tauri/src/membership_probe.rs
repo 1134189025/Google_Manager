@@ -209,7 +209,17 @@ async fn run_probe_in_tab(
                                 .await
                                 {
                                     Ok(one_val) => {
-                                        if let Some(plan) = parse_google_one_plan(&one_val) {
+                                        if one_val
+                                            .get("not_logged_in")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false)
+                                        {
+                                            if result.error.is_none() {
+                                                result.error = Some(
+                                                    "Google One 页面未登录，无法探测会员套餐".to_string(),
+                                                );
+                                            }
+                                        } else if let Some(plan) = parse_google_one_plan(&one_val) {
                                             result.membership_plan = Some(plan);
                                             result.plan_source = Some("google_one".to_string());
                                         }
@@ -592,14 +602,117 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
   const bodyText = (document.body && document.body.innerText) ? String(document.body.innerText) : '';
   const bodyLower = bodyText.toLowerCase();
 
-  // 从页面文本识别家庭共享套餐（先判 ultra_lite，再判 ultra，最后判 pro）
-  let planHint = null;
-  if (bodyLower.includes('google ai ultra lite') || bodyLower.includes('google ai ultra-lite') || bodyLower.includes('ai ultra lite')) {
-    planHint = 'ultra_lite';
-  } else if (bodyLower.includes('google ai ultra')) {
-    planHint = 'ultra';
-  } else if (bodyLower.includes('google ai pro') || bodyLower.includes('google one ai premium')) {
-    planHint = 'pro';
+  // 仅在排除升级/推销广告文案的局部块内提取家庭共享套餐，避免整页底部的 Google One 升级广告条误判
+  const FAMILY_PROMO_MARKERS = [
+    'upgrade to', 'upgrade now', 'upgrade', 'try google ai', 'try ', 'get offer',
+    'get more storage', 'start trial', 'free trial', 'get started', 'explore plans',
+    'learn more', 'subscribe', 'buy now', 'choose plan', '立即升级', '升级到',
+    '升级', '免费试用', '试用', '查看方案', '了解更多', '立即订阅', '订阅',
+    '立即购买', '選擇方案', '升級', '免費試用', '試用', '訂閱'
+  ];
+  const FAMILY_SHARED_CONTEXT_MARKERS = [
+    'shared with family', 'sharing with family', 'shared with your family',
+    'share with your family', 'family plan', 'family storage', 'family benefits',
+    'your family', 'google one', '已共享', '共享', '與家人共享', '与家人共享',
+    '家庭方案', '家庭群组', '家庭群組', '家庭共享'
+  ];
+  const FAMILY_PROMO_CONTAINER_TAGS = new Set([
+    'SECTION', 'ARTICLE', 'ASIDE', 'FOOTER', 'LI', 'DIV'
+  ]);
+  const FAMILY_PROMO_CONTAINER_ROLES = new Set([
+    'region', 'banner', 'listitem'
+  ]);
+
+  function isFamilyPromoContainer(node) {
+    if (!node || !node.tagName) return false;
+    if (FAMILY_PROMO_CONTAINER_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute && node.getAttribute('role') || '').toLowerCase();
+    return FAMILY_PROMO_CONTAINER_ROLES.has(role);
+  }
+
+  function isInsideFamilyPromoContainer(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth <= 5; depth++) {
+      if (cur === document.body || cur === document.documentElement || cur.tagName === 'MAIN') {
+        break;
+      }
+      if (isFamilyPromoContainer(cur)) {
+        const text = (cur.innerText || '').trim();
+        if (text.length > 0 && text.length <= 600) {
+          const lower = text.toLowerCase();
+          if (FAMILY_PROMO_MARKERS.some((m) => lower.includes(m))) {
+            return true;
+          }
+          const promoLinks = cur.querySelectorAll('a[href*="one.google.com"], button');
+          for (const link of promoLinks) {
+            const lhref = String(link.getAttribute && link.getAttribute('href') || '').toLowerCase();
+            const ltext = (link.innerText || link.textContent || '').trim().toLowerCase();
+            if ((lhref.includes('one.google.com') || link.tagName === 'BUTTON')
+                && FAMILY_PROMO_MARKERS.some((m) => ltext.includes(m))) {
+              return true;
+            }
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function detectFamilyPlan(lower) {
+    if (lower.includes('google ai ultra lite') || lower.includes('google ai ultra-lite') || lower.includes('ai ultra lite')) {
+      return 'ultra_lite';
+    }
+    const withoutUltraLite = lower
+      .replace(/google ai ultra[\s-]*lite/g, '')
+      .replace(/ai ultra[\s-]*lite/g, '');
+    if (withoutUltraLite.includes('google ai ultra') || withoutUltraLite.includes('ai 超级版') || withoutUltraLite.includes('ai 超級版')) {
+      return 'ultra';
+    }
+    if (lower.includes('google ai pro') || lower.includes('google one ai premium')
+        || lower.includes('ai 进阶版') || lower.includes('ai 進階版')) {
+      return 'pro';
+    }
+    return null;
+  }
+
+  function extractFamilyPlanHint() {
+    const blocks = Array.from(document.querySelectorAll('section, article, [role="region"], [role="listitem"], li, p, h1, h2, h3, div'));
+    const candidates = [];
+    for (const el of blocks) {
+      if (el.tagName === 'DIV' && el.querySelector('section, article')) continue;
+      const raw = (el.innerText || '').trim();
+      if (raw.length < 10 || raw.length > 420) continue;
+      const lower = raw.toLowerCase();
+      if (FAMILY_PROMO_MARKERS.some((m) => lower.includes(m))) continue;
+      if (isInsideFamilyPromoContainer(el)) continue;
+      const plan = detectFamilyPlan(lower);
+      if (!plan) continue;
+      const hasSharedContext = FAMILY_SHARED_CONTEXT_MARKERS.some((m) => lower.includes(m));
+      // 若自身不含已共享/家庭语境，向上检查紧凑父容器是否处于共享服务/家庭方案语境
+      let parentSharedContext = false;
+      if (!hasSharedContext) {
+        let p = el.parentElement;
+        for (let d = 0; p && d < 3; d++) {
+          if (p === document.body || p === document.documentElement || p.tagName === 'MAIN') break;
+          const pt = (p.innerText || '').trim();
+          if (pt.length > 0 && pt.length <= 420) {
+            const pl = pt.toLowerCase();
+            if (FAMILY_PROMO_MARKERS.some((m) => pl.includes(m))) break;
+            if (FAMILY_SHARED_CONTEXT_MARKERS.some((m) => pl.includes(m))) {
+              parentSharedContext = true;
+              break;
+            }
+          }
+          p = p.parentElement;
+        }
+      }
+      if (!hasSharedContext && !parentSharedContext) continue;
+      candidates.push({ plan, score: hasSharedContext ? 2 : 1, len: raw.length });
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => (b.score - a.score) || (a.len - b.len));
+    return candidates[0].plan;
   }
 
   function normalizeRole(rawRole, isPending) {
@@ -831,7 +944,7 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
       url: finalHref,
       members,
       dom_member_link_count: memberAnchors.length,
-      plan_hint: planHint,
+      plan_hint: extractFamilyPlanHint(),
       error: null
     };
   }
@@ -850,7 +963,8 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
         || invLower.includes('join family')
         || invLower.includes('invited you to join')
         || invLower.includes('family/invitation/')
-        || invLower.includes('接受邀请'))
+        || invLower.includes('接受邀请')
+        || invLower.includes('接受邀請'))
         && !invLower.includes('no pending invitations')
         && !invLower.includes('don\'t have any pending invitations');
       if (hasInvitation) {
@@ -859,7 +973,7 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
           url: finalHref,
           members: [],
           dom_member_link_count: 0,
-          plan_hint: planHint,
+          plan_hint: null,
           error: null
         };
       }
@@ -873,7 +987,13 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     || bodyLower.includes('get started with a family group')
     || bodyLower.includes('your family on google')
     || bodyLower.includes('创建家庭群组')
-    || bodyLower.includes('开始使用家庭群组');
+    || bodyLower.includes('开始使用家庭群组')
+    || bodyLower.includes('创建家庭组')
+    || bodyLower.includes('开始使用家庭组')
+    || bodyLower.includes('建立家庭群組')
+    || bodyLower.includes('開始使用家庭群組')
+    || bodyLower.includes('尚未加入家庭群組')
+    || bodyLower.includes('您不在家庭群組中');
 
   if (hasCreateLink || hasSoloPhrase) {
     return {
@@ -881,7 +1001,7 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
       url: finalHref,
       members: [],
       dom_member_link_count: 0,
-      plan_hint: planHint,
+      plan_hint: null,
       error: null
     };
   }
@@ -891,14 +1011,14 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     url: finalHref,
     members: [],
     dom_member_link_count: 0,
-    plan_hint: planHint,
+    plan_hint: null,
     error: '未能从 Google 家庭组页面识别明确的家庭组状态'
   };
 })()"##;
 
 /// Google One 设置页补充探测脚本：
 /// 仅在包含当前方案上下文标记的区域（current plan / your plan / 当前方案 / 已订阅 / manage 等）中匹配，
-/// 严格过滤页面底部的升级/推销广告卡片，宁可返回 null 也绝不误判已订阅。
+/// 严格过滤页面底部的升级/推销广告卡片与混合容器，宁可返回 null 也绝不误判已订阅。
 const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -965,6 +1085,11 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     return { not_logged_in: true, plan: null };
   }
 
+  let pathname = '';
+  try {
+    pathname = new URL(href).pathname.toLowerCase();
+  } catch (_) {}
+
   function isVisible(el) {
     if (!el) return false;
     const st = window.getComputedStyle(el);
@@ -983,7 +1108,10 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     '当前方案',
     '当前套餐',
     '您的方案',
-    '已订阅'
+    '已订阅',
+    '目前方案',
+    '目前的方案',
+    '目前計劃'
   ];
 
   const MANAGE_MARKERS = [
@@ -995,10 +1123,12 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     '管理',
     '活跃',
     '续订',
-    '取消会员'
+    '取消会员',
+    '續訂',
+    '取消會員'
   ];
 
-  const PROMO_MARKERS = [
+  const HARD_PROMO_MARKERS = [
     'upgrade to',
     'upgrade now',
     'try google ai',
@@ -1006,52 +1136,168 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     'start trial',
     'free trial',
     'get started',
-    'explore plans',
+    'buy now',
+    'get plan',
+    'subscribe',
     '立即升级',
     '升级到',
     '免费试用',
-    '查看方案'
+    '免費試用',
+    '立即购买',
+    '立即订阅',
+    '订阅',
+    '訂閱',
+    '升級',
+    '获取'
   ];
 
-  function detectPlanInBlock(textLower) {
-    if (textLower.includes('google ai ultra lite') || textLower.includes('google ai ultra-lite') || textLower.includes('ai ultra lite')) {
-      return 'ultra_lite';
+  const SOFT_NAV_MARKERS = [
+    'switch plan',
+    'explore plans',
+    'choose plan',
+    'learn more',
+    '查看方案',
+    '选择方案',
+    '了解更多'
+  ];
+
+  const FREE_MARKERS = ['15 gb', '15gb', 'free', '免费', '免費', '0/'];
+
+  const NON_AI_PLAN_MARKERS = [
+    '15 gb',
+    '15gb',
+    '100 gb',
+    '100gb',
+    '200 gb',
+    '200gb',
+    'basic',
+    'standard',
+    '基础方案',
+    '基本方案',
+    '标准方案',
+    '基礎方案',
+    '標準方案',
+    'free',
+    '免费',
+    '免費',
+    '0/'
+  ];
+
+  const bodyLower = ((document.body && document.body.innerText) ? String(document.body.innerText) : '').toLowerCase();
+  const isPureMarketingPath = pathname.includes('/about') || pathname.includes('/getstarted');
+  if (isPureMarketingPath) {
+    const pageHasCurrentOrManage = CURRENT_MARKERS.some((m) => bodyLower.includes(m))
+      || MANAGE_MARKERS.some((m) => bodyLower.includes(m));
+    if (!pageHasCurrentOrManage) {
+      return { not_logged_in: false, plan: null };
     }
-    if (textLower.includes('google ai ultra')) {
-      return 'ultra';
-    }
-    if (textLower.includes('google ai pro') || textLower.includes('ai premium')) {
-      return 'pro';
-    }
-    return null;
   }
 
-  // 逐块扫描卡片/区块容器，只接受明确带“当前方案”上下文且非推销块的命中
-  const blocks = Array.from(document.querySelectorAll('section, article, [role="region"], [role="listitem"], main div'));
+  function detectPlansInBlock(textLower) {
+    const matched = [];
+    if (textLower.includes('google ai ultra lite') || textLower.includes('google ai ultra-lite') || textLower.includes('ai ultra lite')) {
+      matched.push('ultra_lite');
+    }
+    // 排除 ultra lite 命中后再判断 ultra，避免重复误报两个套餐
+    const withoutUltraLite = textLower
+      .replace(/google ai ultra[\s-]*lite/g, '')
+      .replace(/ai ultra[\s-]*lite/g, '');
+    if (withoutUltraLite.includes('google ai ultra')
+        || withoutUltraLite.includes('ai 超级版')
+        || withoutUltraLite.includes('ai 超級版')) {
+      matched.push('ultra');
+    }
+    if (textLower.includes('google ai pro')
+        || textLower.includes('ai premium')
+        || textLower.includes('ai 进阶版')
+        || textLower.includes('ai 進階版')) {
+      matched.push('pro');
+    }
+    return matched;
+  }
+
+  function isSplitMultiPlanContainer(container) {
+    if (!container || container.tagName !== 'DIV') return false;
+    const directChildren = Array.from(container.children || []).filter((child) => isVisible(child));
+    if (directChildren.length < 2) return false;
+    let hasCurrentOnlyChild = false;
+    let hasPlanOnlyChild = false;
+    for (const child of directChildren) {
+      const cText = (child.innerText || '').trim().toLowerCase();
+      if (!cText) continue;
+      const cHasCurrent = CURRENT_MARKERS.some((m) => cText.includes(m));
+      const cPlans = detectPlansInBlock(cText);
+      if (cHasCurrent && cPlans.length === 0) {
+        hasCurrentOnlyChild = true;
+      } else if (!cHasCurrent && cPlans.length > 0) {
+        hasPlanOnlyChild = true;
+      }
+    }
+    return hasCurrentOnlyChild && hasPlanOnlyChild;
+  }
+
+  // 只扫描语义块与不含子 section/article 的紧凑 div，彻底避免宽泛祖先容器打包免费卡与推广卡
+  const semanticBlocks = Array.from(document.querySelectorAll('section, article, [role="region"], [role="listitem"], [role="article"]'));
+  const compactDivs = Array.from(document.querySelectorAll('div')).filter((el) => {
+    if (el.querySelector('section, article')) return false;
+    const len = (el.innerText || '').trim().length;
+    return len >= 12 && len <= 420;
+  });
+  const blockSet = new Set([...semanticBlocks, ...compactDivs]);
+  const blocks = Array.from(blockSet);
+
   const candidates = [];
+  let hasFreeCurrentCard = false;
+
   for (const el of blocks) {
     if (!isVisible(el)) continue;
     const raw = (el.innerText || '').trim();
     if (raw.length < 12 || raw.length > 900) continue;
     const lower = raw.toLowerCase();
-    const plan = detectPlanInBlock(lower);
-    if (!plan) continue;
 
+    const plans = detectPlansInBlock(lower);
     const hasCurrent = CURRENT_MARKERS.some((m) => lower.includes(m));
     const hasManage = MANAGE_MARKERS.some((m) => lower.includes(m));
-    const hasPromo = PROMO_MARKERS.some((m) => lower.includes(m));
+    const hasHardPromo = HARD_PROMO_MARKERS.some((m) => lower.includes(m));
+    const hasSoftNav = SOFT_NAV_MARKERS.some((m) => lower.includes(m));
+    const hasFreeMarker = FREE_MARKERS.some((m) => lower.includes(m));
+    const hasNonAiPlanMarker = NON_AI_PLAN_MARKERS.some((m) => lower.includes(m));
 
-    // 必须包含明确的当前方案标记；若无当前方案标记，仅在含管理/续订状态且完全不含推销文案的小卡片内放行
-    if (hasCurrent && !hasPromo) {
+    // 检测当前免费方案卡片（无付费套餐名，含当前方案标记与免费存储标记）
+    if (plans.length === 0) {
+      if (hasCurrent && hasFreeMarker && raw.length <= 420) {
+        hasFreeCurrentCard = true;
+      }
+      continue;
+    }
+
+    // 排除同时出现多个不同方案名、混合非 AI 存储档标记，或将当前方案与 AI 方案分裂在不同兄弟子树的父容器
+    if (plans.length > 1 || hasNonAiPlanMarker || isSplitMultiPlanContainer(el)) {
+      continue;
+    }
+
+    // 命中纯拉新推销词绝不采信
+    if (hasHardPromo) {
+      continue;
+    }
+
+    const plan = plans[0];
+
+    if (hasCurrent && !hasSoftNav) {
       candidates.push({ plan, score: 3, len: raw.length });
     } else if (hasCurrent && hasManage) {
       candidates.push({ plan, score: 2, len: raw.length });
-    } else if (hasManage && !hasPromo && raw.length <= 320 && lowerHref.includes('/settings')) {
+    } else if (hasManage && !hasSoftNav && raw.length <= 320 && lowerHref.includes('/settings')) {
       candidates.push({ plan, score: 1, len: raw.length });
     }
   }
 
   if (candidates.length === 0) {
+    const isLoggedInSettingsOrStorage = !isPureMarketingPath
+      && (pathname.includes('/settings') || pathname.includes('/storage') || pathname.includes('/home'));
+    if (isLoggedInSettingsOrStorage && hasFreeCurrentCard) {
+      return { not_logged_in: false, plan: 'inactive' };
+    }
     return { not_logged_in: false, plan: null };
   }
 

@@ -27,10 +27,12 @@ import { formatDbTimestamp } from '../utils/timeUtils';
 import { computeLocalTotp } from '../utils/totpUtils';
 import { CountdownBar } from './glass';
 import {
+    extractPrimaryRecoveryEmail,
     formatBrowserLoginStatusLabel,
     formatColabTierLabel,
     formatColabUnits,
     formatFamilyRoleLabel,
+    formatMembershipPlanLabel,
     formatPreflightStatusLabel,
     formatProbeSourceLabel,
     getAntigravityStatusMeta,
@@ -71,6 +73,7 @@ const AccountProbeDialog = ({
     const [callbackInput, setCallbackInput] = useState('');
     const [completingManual, setCompletingManual] = useState(false);
     const [busyAction, setBusyAction] = useState('');
+    const [startingAutomation, setStartingAutomation] = useState(false);
     const [inlineError, setInlineError] = useState('');
     const [localTotp, setLocalTotp] = useState(null);
     const [copiedKey, setCopiedKey] = useState('');
@@ -110,6 +113,7 @@ const AccountProbeDialog = ({
         setLocalSmsEntry(null);
         setLocalSmsLoading(false);
         setBusyAction('');
+        setStartingAutomation(false);
         setStartingOauth(false);
         startingOauthRef.current = false;
         oauthSessionRef.current = null;
@@ -144,6 +148,7 @@ const AccountProbeDialog = ({
             setLocalSmsEntry(null);
             setLocalSmsLoading(false);
             setBusyAction('');
+            setStartingAutomation(false);
             setStartingOauth(false);
             startingOauthRef.current = false;
             const active = oauthSessionRef.current;
@@ -282,11 +287,9 @@ const AccountProbeDialog = ({
         : (localTotp?.secret === account.secret ? localTotp : computeLocalTotp(account.secret));
     const hasSecret = Boolean(String(account.secret || '').trim());
     const hasPassword = Boolean(String(account.password ?? '').length > 0);
-    const recoveryPrimary = String(account.recovery || '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .find(Boolean) || '';
+    const recoveryPrimary = extractPrimaryRecoveryEmail(account.recovery);
     const hasRecovery = Boolean(recoveryPrimary);
+    const membershipPlanLabel = formatMembershipPlanLabel(probe?.membershipPlan);
     const hasSmsUrl = Boolean(String(account.smsUrl || '').trim());
     const phoneText = String(account.phone || '').trim();
     const hasPhone = Boolean(phoneText);
@@ -729,6 +732,21 @@ const AccountProbeDialog = ({
         }
     };
 
+    const handleRunSingleAutomationClick = async () => {
+        if (startingAutomation || probing || isOauthBusy || typeof onRunSingleAutomation !== 'function') return;
+        const myEpoch = dialogEpochRef.current;
+        setStartingAutomation(true);
+        try {
+            await onRunSingleAutomation(account);
+        } catch (err) {
+            onNotifyRef.current?.(err?.message || '启动自动登录并检测失败', 'error');
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setStartingAutomation(false);
+            }
+        }
+    };
+
     return renderInBody(
         <div
             className="gm-overlay"
@@ -1060,7 +1078,11 @@ const AccountProbeDialog = ({
                             <button
                                 type="button"
                                 disabled={probing || isOauthBusy || accountAutomating}
-                                onClick={() => onProbeAccount?.(account.id, { scope: 'antigravity', allowBrowserFallback: false })}
+                                onClick={() => onProbeAccount?.(account.id, {
+                                    scope: 'antigravity',
+                                    allowBrowserFallback: false,
+                                    forceRefresh: true,
+                                })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                 title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                             >
@@ -1129,9 +1151,9 @@ const AccountProbeDialog = ({
                                         <span className="gm-text-3">未识别</span>
                                     )}
                                 </div>
-                                {probe?.membershipPlan && (
-                                    <div className="text-[10.5px] gm-text-3 mt-0.5 truncate" title={probe.membershipPlan}>
-                                        {probe.membershipPlan}
+                                {membershipPlanLabel && (
+                                    <div className="text-[10.5px] gm-text-3 mt-0.5 truncate" title={membershipPlanLabel}>
+                                        {membershipPlanLabel}
                                     </div>
                                 )}
                                 {probe?.membershipCheckedAt && (
@@ -1281,19 +1303,23 @@ const AccountProbeDialog = ({
                         ) : typeof onRunSingleAutomation === 'function' ? (
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy}
-                                onClick={() => onRunSingleAutomation(account)}
+                                disabled={probing || isOauthBusy || startingAutomation}
+                                onClick={handleRunSingleAutomationClick}
                                 className="gm-btn gm-btn-secondary text-xs"
                                 title="启动该账号的全自动浏览器登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
                             >
-                                <Bot size={13} />
-                                <span>全自动登录并检测</span>
+                                {startingAutomation ? <Loader2 size={13} className="animate-spin" /> : <Bot size={13} />}
+                                <span>{startingAutomation ? '正在启动…' : '全自动登录并检测'}</span>
                             </button>
                         ) : null}
                         <button
                             type="button"
                             disabled={probing || isOauthBusy || accountAutomating}
-                            onClick={() => onProbeAccount?.(account.id, { scope: 'all', allowBrowserFallback: true })}
+                            onClick={() => onProbeAccount?.(account.id, {
+                                scope: 'all',
+                                allowBrowserFallback: true,
+                                forceRefresh: true,
+                            })}
                             className="gm-btn gm-btn-primary text-xs"
                             title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                         >
