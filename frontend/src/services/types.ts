@@ -824,9 +824,101 @@ export interface AccountProbe {
   colabError: string | null;
   colabCheckedAt: string | null;
   manualStatusLocked: boolean;
+  browserLoginStatus: 'logged_in' | 'not_logged_in' | 'mismatch' | 'needs_human' | 'unknown' | null;
+  browserLoginCheckedAt: string | null;
+  antigravityPreflightStatus: string | null;
+  membershipPlan: string | null;
+  familyRole: string | null;
+  familyMemberCount: number | null;
+  membershipCheckedAt: string | null;
   lastCheckedAt: string | null;
   lastError: string | null;
   updatedAt: string | null;
+}
+
+export type AutomationJobMode = 'login_only' | 'full_probe' | 'probe_fast_oauth';
+
+export type AutomationJobStatus = 'idle' | 'running' | 'paused' | 'stopping' | 'completed' | 'stopped';
+
+export type AutomationItemStatus =
+  | 'pending'
+  | 'launching'
+  | 'logging_in'
+  | 'waiting_human'
+  | 'resuming'
+  | 'oauth'
+  | 'probing_antigravity'
+  | 'probing_membership'
+  | 'probing_colab'
+  | 'succeeded'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled';
+
+export interface AutomationSettings {
+  concurrency: number;
+  staggerMs: number;
+  itemDelayMs: number;
+  humanTimeoutSec: number;
+  maxWaitingHuman: number;
+  closeBrowserAfterLogin: boolean;
+  enablePreflight: boolean;
+  enableMembershipScan: boolean;
+  skipAlreadyLoggedIn: boolean;
+}
+
+export interface AutomationSettingsInput {
+  concurrency?: number;
+  staggerMs?: number;
+  itemDelayMs?: number;
+  humanTimeoutSec?: number;
+  maxWaitingHuman?: number;
+  closeBrowserAfterLogin?: boolean;
+  enablePreflight?: boolean;
+  enableMembershipScan?: boolean;
+  skipAlreadyLoggedIn?: boolean;
+}
+
+export interface StartAutomationJobRequest {
+  mode: AutomationJobMode;
+  accountIds?: number[] | null;
+  concurrency?: number | null;
+  closeBrowserAfterLogin?: boolean | null;
+  enablePreflight?: boolean | null;
+  enableMembershipScan?: boolean | null;
+  skipAlreadyLoggedIn?: boolean | null;
+  forceRecheck?: boolean | null;
+}
+
+export interface AutomationItemSnapshot {
+  accountId: number;
+  email: string;
+  status: AutomationItemStatus;
+  step: string;
+  message: string | null;
+  humanReason: string | null;
+  currentUrl: string | null;
+  windowOpen: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  logs: string[];
+}
+
+export interface AutomationJobSnapshot {
+  jobId: string;
+  mode: AutomationJobMode;
+  status: AutomationJobStatus;
+  concurrency: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+  total: number;
+  pending: number;
+  running: number;
+  waitingHuman: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  items: AutomationItemSnapshot[];
 }
 
 export interface AccountProbeSettings {
@@ -878,6 +970,7 @@ export interface ApplyDetectedStatusResult {
 
 export interface ApiAdapter {
   getAccounts(search?: string): Promise<Account[]>;
+  getAccountById?(id: number): Promise<Account | null>;
   getDeletedAccounts(): Promise<Account[]>;
   createAccount(account: AccountInput): Promise<Account>;
   updateAccount(id: number, account: Partial<AccountInput>): Promise<Account>;
@@ -1032,4 +1125,14 @@ export interface ApiAdapter {
   ): Promise<AccountProbeRunResult>;
   applyDetectedAccountStatus(accountId: number): Promise<ApplyDetectedStatusResult>;
   setAccountManualStatusLock(accountId: number, locked: boolean): Promise<AccountProbe>;
+  getAutomationSettings(): Promise<AutomationSettings>;
+  saveAutomationSettings(settings: AutomationSettingsInput): Promise<AutomationSettings>;
+  startAutomationJob(request: StartAutomationJobRequest): Promise<AutomationJobSnapshot>;
+  getAutomationJobState(): Promise<AutomationJobSnapshot | null>;
+  pauseAutomationJob(): Promise<AutomationJobSnapshot | null>;
+  resumeAutomationJob(): Promise<AutomationJobSnapshot | null>;
+  stopAutomationJob(): Promise<AutomationJobSnapshot | null>;
+  focusAutomationWindow(accountId: number): Promise<boolean>;
+  scanResumeAutomationItem(accountId: number): Promise<boolean>;
+  skipAutomationItem(accountId: number): Promise<boolean>;
 }

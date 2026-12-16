@@ -16,6 +16,20 @@ const api = {
         }
     },
 
+    // 按 ID 获取单个账号
+    async getAccountById(id) {
+        try {
+            if (typeof adapter.getAccountById !== 'function') {
+                return { success: false, data: null, message: '当前适配器不支持按 ID 获取账号' };
+            }
+            const account = await adapter.getAccountById(id);
+            return { success: Boolean(account), data: account || null };
+        } catch (error) {
+            console.error('Failed to get account by id:', error);
+            return { success: false, data: null, message: getErrorMessage(error) };
+        }
+    },
+
     // 获取回收站账号
     async getDeletedAccounts() {
         try {
@@ -1355,6 +1369,108 @@ const api = {
             return { success: true, data };
         } catch (error) {
             console.error('Failed to update manual status lock:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    // ─── 账号独立浏览器自动化 ──────────────────────────────────────
+
+    async getAutomationSettings() {
+        try {
+            const data = await adapter.getAutomationSettings();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get automation settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async saveAutomationSettings(settings) {
+        try {
+            const data = await adapter.saveAutomationSettings(settings);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to save automation settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async startAutomationJob(request) {
+        try {
+            const data = await adapter.startAutomationJob(request);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to start automation job:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async getAutomationJobState() {
+        try {
+            const data = await adapter.getAutomationJobState();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get automation job state:', error);
+            return { success: false, data: null, message: getErrorMessage(error) };
+        }
+    },
+
+    async pauseAutomationJob() {
+        try {
+            const data = await adapter.pauseAutomationJob();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to pause automation job:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async resumeAutomationJob() {
+        try {
+            const data = await adapter.resumeAutomationJob();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to resume automation job:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async stopAutomationJob() {
+        try {
+            const data = await adapter.stopAutomationJob();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to stop automation job:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async focusAutomationWindow(accountId) {
+        try {
+            const data = await adapter.focusAutomationWindow(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to focus automation window:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async scanResumeAutomationItem(accountId) {
+        try {
+            const data = await adapter.scanResumeAutomationItem(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to scan/resume automation item:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async skipAutomationItem(accountId) {
+        try {
+            const data = await adapter.skipAutomationItem(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to skip automation item:', error);
             return { success: false, message: getErrorMessage(error) };
         }
     }

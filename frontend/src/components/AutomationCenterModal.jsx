@@ -1,0 +1,1242 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    AlertTriangle,
+    Bot,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    Copy,
+    ExternalLink,
+    FastForward,
+    Globe,
+    Loader2,
+    MessageSquare,
+    Minimize2,
+    Pause,
+    Play,
+    RefreshCw,
+    RotateCcw,
+    ShieldCheck,
+    SkipForward,
+    Square,
+    UserCheck,
+    X,
+    Zap,
+} from 'lucide-react';
+import api from '../services/api';
+import { DEFAULT_AUTOMATION_SETTINGS } from '../hooks/useBrowserAutomation';
+import { confirmDialog } from '../utils/dialogs';
+import { renderInBody } from '../utils/portal';
+import { computeLocalTotp } from '../utils/totpUtils';
+import { CountdownBar } from './glass';
+import {
+    formatAutomationHumanReason,
+    getAutomationItemStatusMeta,
+} from '../utils/accountProbeUtils';
+
+function summarizeUrlHost(url) {
+    if (!url) return '';
+    try {
+        const parsed = new URL(url);
+        const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+        const compactPath = path.length > 28 ? `${path.slice(0, 28)}…` : path;
+        return `${parsed.host}${compactPath}`;
+    } catch {
+        const text = String(url);
+        return text.length > 48 ? `${text.slice(0, 48)}…` : text;
+    }
+}
+
+const MODE_CARDS = [
+    {
+        id: 'login_only',
+        title: '一键登录浏览器',
+        subtitle: '自动登录 Google 账号并保存独立配置登录态',
+        desc: '自动填写邮箱、密码、2FA 码与辅助邮箱；遇到人机验证码自动暂停等待人工接管，完成后后台无感扫描自动接续。',
+        icon: Globe,
+    },
+    {
+        id: 'full_probe',
+        title: '一键全面检测',
+        subtitle: '自动登录 + OAuth + 反重力验封 + 会员/家庭组 + Colab CU',
+        desc: '全流程自动化执行并自动同步普通 / Pro / Ultra Lite / Ultra 四档权益状态，支持多窗口并发与人工验证自动续跑。',
+        icon: ShieldCheck,
+    },
+    {
+        id: 'probe_fast_oauth',
+        title: '纯 OAuth 快速复检',
+        subtitle: '不弹浏览器窗口，零内存开销高速刷新',
+        desc: '仅对已完成 OAuth 授权的账号走纯后台接口复检反重力、1-Token 验封与 Colab 计算单元。',
+        icon: Zap,
+    },
+];
+
+const QUEUE_FILTERS = [
+    { id: 'all', label: '全部' },
+    { id: 'running', label: '运行中' },
+    { id: 'waiting_human', label: '待人工' },
+    { id: 'failed', label: '失败' },
+    { id: 'succeeded', label: '已完成' },
+];
+
+const RUNNING_STATUS_SET = new Set([
+    'launching',
+    'logging_in',
+    'resuming',
+    'oauth',
+    'probing_antigravity',
+    'probing_membership',
+    'probing_colab',
+]);
+
+const JOB_STATUS_LABELS = {
+    idle: '空闲',
+    running: '运行中',
+    paused: '已暂停',
+    stopping: '停止中',
+    completed: '已完成',
+    stopped: '已停止',
+};
+
+const MODE_LABELS = {
+    login_only: '一键登录浏览器',
+    full_probe: '一键全面检测',
+    probe_fast_oauth: '纯 OAuth 快速复检',
+};
+
+/**
+ * 后台运行悬浮进度胶囊：
+ * 弹窗收起但任务仍在运行，或仍有待人工接管项时，固定于右下角呼吸提醒。
+ */
+export const AutomationFloatingPill = ({
+    isModalOpen,
+    job,
+    isRunning,
+    isPaused,
+    waitingHumanItems = [],
+    liftAboveFloatbar = false,
+    onOpenModal,
+}) => {
+    const waitingCount = waitingHumanItems.length;
+    const shouldShow = !isModalOpen && Boolean(job) && (isRunning || waitingCount > 0);
+    if (!shouldShow) return null;
+
+    const total = Number(job?.total || 0);
+    const done = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
+    const isHumanAlert = waitingCount > 0;
+
+    return renderInBody(
+        <button
+            type="button"
+            onClick={onOpenModal}
+            className={`gm-auto-pill glass ${isHumanAlert ? 'is-human-alert' : ''} ${liftAboveFloatbar ? 'is-lifted' : ''}`}
+            data-lens="cap"
+            title="点击打开浏览器自动化任务中心"
+        >
+            <span className="gm-auto-pill-indicator" aria-hidden="true">
+                {isHumanAlert ? (
+                    <span className="gm-auto-pulse-dot" />
+                ) : isPaused ? (
+                    <Pause size={13} />
+                ) : (
+                    <Loader2 size={13} className="animate-spin" />
+                )}
+            </span>
+            <span className="gm-auto-pill-text">
+                <span className="font-semibold">
+                    {isHumanAlert
+                        ? `待人工验证 ${waitingCount} 个`
+                        : isPaused
+                            ? '自动化已暂停'
+                            : '浏览器自动化'}
+                </span>
+                <span className="font-mono text-[11px] opacity-80">
+                    {done}/{total}
+                </span>
+            </span>
+        </button>,
+    );
+};
+
+/**
+ * 浏览器自动化任务中心弹窗
+ */
+const AutomationCenterModal = ({
+    isOpen,
+    onClose,
+    initialMode = 'full_probe',
+    initialScope = 'filtered', // 'selected' | 'filtered' | 'all'
+    selectedIds = [],
+    filteredIds = [],
+    allIds = [],
+    accountsById = {},
+    probesById = {},
+    smsCodes = {},
+    onSmsRefresh,
+    onCopy,
+    onNotify,
+    automation,
+}) => {
+    const {
+        job,
+        settings,
+        isRunning,
+        isPaused,
+        waitingHumanItems = [],
+        startJob,
+        pauseJob,
+        resumeJob,
+        stopJob,
+        focusWindow,
+        scanResumeItem,
+        skipItem,
+    } = automation || {};
+
+    const [viewMode, setViewMode] = useState('auto'); // 'auto' | 'config' | 'monitor'
+    const [mode, setMode] = useState(initialMode);
+    const [scope, setScope] = useState(initialScope);
+    const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
+    const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
+    const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
+        settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
+    );
+    const [skipAlreadyLoggedIn, setSkipAlreadyLoggedIn] = useState(settings?.skipAlreadyLoggedIn !== false);
+    const [enablePreflight, setEnablePreflight] = useState(settings?.enablePreflight !== false);
+    const [enableMembershipScan, setEnableMembershipScan] = useState(settings?.enableMembershipScan !== false);
+    const [forceRecheck, setForceRecheck] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
+
+    const [queueFilter, setQueueFilter] = useState('all');
+    const [expandedLogIds, setExpandedLogIds] = useState(() => new Set());
+    const [copiedKey, setCopiedKey] = useState('');
+    const [localSmsMap, setLocalSmsMap] = useState({});
+    const [localSmsLoadingMap, setLocalSmsLoadingMap] = useState({});
+    const [fetchedAccountsMap, setFetchedAccountsMap] = useState({});
+    const [totpTick, setTotpTick] = useState(() => Math.floor(Date.now() / 1000));
+
+    const copiedTimerRef = useRef(null);
+    const wasOpenRef = useRef(false);
+    const userEditedConfigRef = useRef(false);
+    const fetchingAccountIdsRef = useRef(new Set());
+    const onCloseRef = useRef(onClose);
+    onCloseRef.current = onClose;
+
+    const markConfigEdited = useCallback(() => {
+        userEditedConfigRef.current = true;
+    }, []);
+
+    // 仅在弹窗打开沿（!wasOpenRef.current && isOpen）初始化模式、范围、视图与配置
+    useEffect(() => {
+        const openedNow = !wasOpenRef.current && isOpen;
+        wasOpenRef.current = isOpen;
+        if (!openedNow) return;
+
+        userEditedConfigRef.current = false;
+        setMode(initialMode || 'full_probe');
+        if (initialScope === 'selected' && selectedIds.length > 0) {
+            setScope('selected');
+        } else if (initialScope === 'filtered') {
+            setScope('filtered');
+        } else if (initialScope === 'all') {
+            setScope('all');
+        } else {
+            setScope(selectedIds.length > 0 ? 'selected' : 'filtered');
+        }
+        setConcurrency(Math.max(1, Math.min(8, Number(settings?.concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)));
+        setCloseBrowserAfterLogin(settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
+        setSkipAlreadyLoggedIn(settings?.skipAlreadyLoggedIn !== false);
+        setEnablePreflight(settings?.enablePreflight !== false);
+        setEnableMembershipScan(settings?.enableMembershipScan !== false);
+        setOnlyUnprocessed(false);
+        setForceRecheck(false);
+        setQueueFilter('all');
+        setViewMode('auto');
+    }, [isOpen, initialMode, initialScope, selectedIds.length, settings]);
+
+    // settings 异步加载更新时，仅在弹窗打开且用户尚未手动修改配置时同步表单字段，绝不覆盖 viewMode
+    useEffect(() => {
+        if (!isOpen || userEditedConfigRef.current || !settings) return;
+        setConcurrency(Math.max(1, Math.min(8, Number(settings.concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)));
+        setCloseBrowserAfterLogin(settings.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
+        setSkipAlreadyLoggedIn(settings.skipAlreadyLoggedIn !== false);
+        setEnablePreflight(settings.enablePreflight !== false);
+        setEnableMembershipScan(settings.enableMembershipScan !== false);
+    }, [isOpen, settings]);
+
+    // 弹窗打开期间注册 Escape 关闭监听
+    useEffect(() => {
+        if (!isOpen) return undefined;
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                onCloseRef.current?.();
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isOpen]);
+
+    // 双保险兜底：待人工区账号若不在 accountsById 中，自动异步按 ID 拉取一次缓存
+    useEffect(() => {
+        if (!isOpen || waitingHumanItems.length === 0) return undefined;
+        if (typeof api?.getAccountById !== 'function') return undefined;
+        let cancelled = false;
+        for (const item of waitingHumanItems) {
+            const id = item?.accountId;
+            if (id == null) continue;
+            if (accountsById[id] || fetchedAccountsMap[id] || fetchingAccountIdsRef.current.has(id)) {
+                continue;
+            }
+            fetchingAccountIdsRef.current.add(id);
+            Promise.resolve(api.getAccountById(id))
+                .then((res) => {
+                    if (cancelled) return;
+                    const acc = res && typeof res === 'object' && 'data' in res ? res.data : res;
+                    if (acc && acc.id != null) {
+                        setFetchedAccountsMap(prev => ({ ...prev, [acc.id]: acc }));
+                    }
+                })
+                .catch(() => {
+                    // 静默忽略单次兜底拉取失败
+                })
+                .finally(() => {
+                    fetchingAccountIdsRef.current.delete(id);
+                });
+        }
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen, waitingHumanItems, accountsById, fetchedAccountsMap]);
+
+    useEffect(() => () => {
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    }, []);
+
+    // 待人工区实时 2FA 每秒刷新
+    useEffect(() => {
+        if (!isOpen || waitingHumanItems.length === 0) return undefined;
+        setTotpTick(Math.floor(Date.now() / 1000));
+        const timer = setInterval(() => {
+            setTotpTick(Math.floor(Date.now() / 1000));
+        }, 1000);
+        return () => clearInterval(timer);
+    }, [isOpen, waitingHumanItems.length]);
+
+    // 展示监控面板还是配置面板
+    const hasFinishedJob = Boolean(job && (job.status === 'completed' || job.status === 'stopped'));
+    const showMonitor = viewMode === 'monitor'
+        || (viewMode === 'auto' && (isRunning || waitingHumanItems.length > 0 || hasFinishedJob));
+
+    const baseTargetIds = useMemo(() => {
+        if (scope === 'selected' && selectedIds.length > 0) return selectedIds;
+        if (scope === 'filtered') return filteredIds;
+        return allIds;
+    }, [scope, selectedIds, filteredIds, allIds]);
+
+    const effectiveTargetIds = useMemo(() => {
+        if (!onlyUnprocessed) return baseTargetIds;
+        return baseTargetIds.filter((id) => {
+            const p = probesById[id];
+            if (mode === 'login_only') {
+                return p?.browserLoginStatus !== 'logged_in';
+            }
+            if (mode === 'probe_fast_oauth') {
+                return Boolean(p?.hasGeminiOauth || p?.hasColabOauth)
+                    && (!p?.antigravityStatus || p.antigravityStatus === 'unknown');
+            }
+            return p?.browserLoginStatus !== 'logged_in'
+                || !p?.antigravityStatus
+                || p.antigravityStatus === 'unknown';
+        });
+    }, [baseTargetIds, onlyUnprocessed, probesById, mode]);
+
+    const failedOrCancelledIds = useMemo(() => {
+        if (!Array.isArray(job?.items)) return [];
+        return job.items
+            .filter(it => it?.status === 'failed' || it?.status === 'cancelled')
+            .map(it => it.accountId)
+            .filter(id => id != null);
+    }, [job?.items]);
+
+    const filteredQueueItems = useMemo(() => {
+        const list = Array.isArray(job?.items) ? job.items : [];
+        if (queueFilter === 'all') return list;
+        if (queueFilter === 'running') {
+            return list.filter(it => RUNNING_STATUS_SET.has(it.status) || it.status === 'pending');
+        }
+        if (queueFilter === 'waiting_human') {
+            return list.filter(it => it.status === 'waiting_human');
+        }
+        if (queueFilter === 'failed') {
+            return list.filter(it => it.status === 'failed' || it.status === 'cancelled');
+        }
+        if (queueFilter === 'succeeded') {
+            return list.filter(it => it.status === 'succeeded' || it.status === 'skipped');
+        }
+        return list;
+    }, [job?.items, queueFilter]);
+
+    const toggleExpandLogs = useCallback((accountId) => {
+        setExpandedLogIds(prev => {
+            const next = new Set(prev);
+            if (next.has(accountId)) next.delete(accountId);
+            else next.add(accountId);
+            return next;
+        });
+    }, []);
+
+    const handleQuickCopy = useCallback(async (key, value, label) => {
+        const text = String(value ?? '');
+        if (!text) return;
+        let ok = false;
+        try {
+            if (typeof onCopy === 'function') {
+                const ret = await onCopy(text, label);
+                ok = ret !== false;
+            } else if (navigator?.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                onNotify?.(`已复制${label}`);
+                ok = true;
+            }
+        } catch {
+            ok = false;
+        }
+        if (ok) {
+            setCopiedKey(key);
+            if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+            copiedTimerRef.current = setTimeout(() => {
+                setCopiedKey('');
+                copiedTimerRef.current = null;
+            }, 1200);
+        }
+    }, [onCopy, onNotify]);
+
+    const handleRefreshHumanSms = useCallback(async (account) => {
+        if (!account?.id || !account.smsUrl) return;
+        const id = account.id;
+        setLocalSmsLoadingMap(prev => ({ ...prev, [id]: true }));
+        try {
+            if (typeof onSmsRefresh === 'function') {
+                const ret = await onSmsRefresh(account);
+                if (ret) return;
+            }
+            const res = await api.fetchSmsCode(id);
+            const payload = res && typeof res === 'object' && 'data' in res && res.data
+                ? res.data
+                : res;
+            const status = String(payload?.status || (res?.success === false ? 'error' : 'empty'));
+            const isFailure = res?.success === false || status === 'error' || status === 'invalid_link';
+            setLocalSmsMap(prev => {
+                const prevEntry = prev[id] || smsCodes[id];
+                const prevCode = prevEntry?.code ? String(prevEntry.code) : null;
+                if (isFailure) {
+                    const errMsg = String(payload?.error || payload?.message || res?.message || '获取失败');
+                    return {
+                        ...prev,
+                        [id]: {
+                            ...(prevEntry || {}),
+                            status,
+                            code: prevCode,
+                            stale: Boolean(prevCode),
+                            error: errMsg,
+                            message: payload?.message ? String(payload.message) : (prevEntry?.message || null),
+                            fetchedAt: payload?.fetchedAt ? String(payload.fetchedAt) : (prevEntry?.fetchedAt || null),
+                        },
+                    };
+                }
+                return {
+                    ...prev,
+                    [id]: {
+                        status,
+                        code: payload?.code ? String(payload.code) : null,
+                        stale: false,
+                        error: payload?.error ? String(payload.error) : null,
+                        message: payload?.message ? String(payload.message) : null,
+                        fetchedAt: payload?.fetchedAt ? String(payload.fetchedAt) : new Date().toISOString(),
+                    },
+                };
+            });
+        } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err || '获取失败');
+            setLocalSmsMap(prev => {
+                const prevEntry = prev[id] || smsCodes[id];
+                const prevCode = prevEntry?.code ? String(prevEntry.code) : null;
+                return {
+                    ...prev,
+                    [id]: {
+                        ...(prevEntry || {}),
+                        status: 'error',
+                        code: prevCode,
+                        stale: Boolean(prevCode),
+                        error: errMsg,
+                    },
+                };
+            });
+        } finally {
+            setLocalSmsLoadingMap(prev => ({ ...prev, [id]: false }));
+        }
+    }, [onSmsRefresh, smsCodes]);
+
+    const handleStart = async () => {
+        if (submitting || effectiveTargetIds.length === 0) return;
+        setSubmitting(true);
+        try {
+            const res = await startJob?.({
+                mode,
+                accountIds: effectiveTargetIds,
+                concurrency: Math.max(1, Math.min(8, Number(concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)),
+                closeBrowserAfterLogin: Boolean(closeBrowserAfterLogin),
+                enablePreflight: Boolean(enablePreflight),
+                enableMembershipScan: Boolean(enableMembershipScan),
+                skipAlreadyLoggedIn: Boolean(skipAlreadyLoggedIn),
+                forceRecheck: Boolean(forceRecheck),
+            });
+            if (res?.success) {
+                setViewMode('monitor');
+            }
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleRerunFailed = async () => {
+        if (submitting || failedOrCancelledIds.length === 0 || !job) return;
+        setSubmitting(true);
+        try {
+            const res = await startJob?.({
+                mode: job.mode || 'full_probe',
+                accountIds: failedOrCancelledIds,
+                concurrency: job.concurrency || concurrency,
+                closeBrowserAfterLogin: Boolean(closeBrowserAfterLogin),
+                enablePreflight: Boolean(enablePreflight),
+                enableMembershipScan: Boolean(enableMembershipScan),
+                skipAlreadyLoggedIn: false,
+                forceRecheck: true,
+            });
+            if (res?.success) {
+                setQueueFilter('all');
+                setViewMode('monitor');
+            }
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleStopConfirm = async () => {
+        const confirmed = await confirmDialog(
+            '确定要停止当前浏览器自动化任务吗？\n\n未开始的排队账号将标记为已取消，正在等待人工验证的窗口将停止监控。',
+            {
+                title: '停止自动化任务',
+                kind: 'warning',
+                okLabel: '确认全部停止',
+                cancelLabel: '继续执行',
+            },
+        );
+        if (!confirmed) return;
+        await stopJob?.();
+    };
+
+    if (!isOpen) return null;
+
+    const total = Number(job?.total || 0);
+    const doneCount = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
+    const progressPct = total > 0 ? Math.min(100, Math.round((doneCount / total) * 100)) : 0;
+
+    return renderInBody(
+        <div
+            className="gm-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="浏览器自动化任务中心"
+            onClick={(e) => {
+                if (e.target === e.currentTarget) onClose?.();
+            }}
+        >
+            <div className="gm-modal w-full max-w-[780px] max-h-[90vh] flex flex-col">
+                <div className="gm-modal-header">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <Bot size={18} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                        <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                                <h3 className="gm-title text-base truncate">浏览器自动化任务中心</h3>
+                                {showMonitor && job && (
+                                    <span className={`gm-auto-status-chip is-${job.status || 'idle'}`}>
+                                        {MODE_LABELS[job.mode] || job.mode} · {JOB_STATUS_LABELS[job.status] || job.status}
+                                    </span>
+                                )}
+                            </div>
+                            <p className="text-[11px] gm-text-3 mt-0.5 truncate">
+                                {showMonitor
+                                    ? `并发上限 ${job?.concurrency || concurrency} 窗口 · 遇人机验证自动暂停等待，完成后后台自动扫描续跑`
+                                    : '批量自动登录独立浏览器、自动 OAuth 授权、1-Token 验封与会员/家庭组全面采集'}
+                            </p>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="gm-icon-btn shrink-0"
+                        style={{ width: 30, height: 30 }}
+                        aria-label="关闭自动化任务中心"
+                    >
+                        <X size={16} />
+                    </button>
+                </div>
+
+                {!showMonitor ? (
+                    <>
+                        <div className="gm-modal-body space-y-4 overflow-y-auto">
+                            {/* 模式切换卡片 */}
+                            <div className="space-y-2">
+                                <div className="text-xs font-semibold gm-text-2">选择执行模式</div>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                                    {MODE_CARDS.map((card) => {
+                                        const Icon = card.icon;
+                                        const active = mode === card.id;
+                                        return (
+                                            <button
+                                                key={card.id}
+                                                type="button"
+                                                onClick={() => {
+                                                    markConfigEdited();
+                                                    setMode(card.id);
+                                                }}
+                                                className={`gm-auto-mode-card ${active ? 'is-active' : ''}`}
+                                            >
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                                                        <Icon size={15} style={{ color: active ? 'var(--primary)' : 'var(--text-2)' }} />
+                                                        <span>{card.title}</span>
+                                                    </span>
+                                                    {active && <Check size={14} style={{ color: 'var(--primary)' }} />}
+                                                </div>
+                                                <div className="text-[11px] font-medium gm-text-2 mt-1.5 leading-snug">
+                                                    {card.subtitle}
+                                                </div>
+                                                <p className="text-[10.5px] gm-text-3 mt-1.5 leading-relaxed">
+                                                    {card.desc}
+                                                </p>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            {/* 目标范围 */}
+                            <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="text-xs font-semibold">目标账号范围</span>
+                                    <span className="text-[11px] font-mono gm-text-2">
+                                        预计处理 <strong style={{ color: 'var(--primary)' }}>{effectiveTargetIds.length}</strong> 个账号
+                                    </span>
+                                </div>
+                                <div className="flex items-center gap-3 flex-wrap">
+                                    {selectedIds.length > 0 && (
+                                        <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                                            <input
+                                                type="radio"
+                                                name="autoScope"
+                                                value="selected"
+                                                checked={scope === 'selected'}
+                                                onChange={() => {
+                                                    markConfigEdited();
+                                                    setScope('selected');
+                                                }}
+                                            />
+                                            <span>选中账号 ({selectedIds.length} 个)</span>
+                                        </label>
+                                    )}
+                                    <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                                        <input
+                                            type="radio"
+                                            name="autoScope"
+                                            value="filtered"
+                                            checked={scope === 'filtered'}
+                                            onChange={() => {
+                                                markConfigEdited();
+                                                setScope('filtered');
+                                            }}
+                                        />
+                                        <span>当前筛选 ({filteredIds.length} 个)</span>
+                                    </label>
+                                    <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                                        <input
+                                            type="radio"
+                                            name="autoScope"
+                                            value="all"
+                                            checked={scope === 'all'}
+                                            onChange={() => {
+                                                markConfigEdited();
+                                                setScope('all');
+                                            }}
+                                        />
+                                        <span>全部账号 ({allIds.length} 个)</span>
+                                    </label>
+                                </div>
+
+                                <div className="pt-1 border-t border-[var(--border-light)] flex items-center justify-between gap-3 flex-wrap">
+                                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={onlyUnprocessed}
+                                            onChange={(e) => {
+                                                markConfigEdited();
+                                                setOnlyUnprocessed(e.target.checked);
+                                            }}
+                                            className="gm-checkbox"
+                                        />
+                                        <span>仅处理未登录 / 未检测账号</span>
+                                    </label>
+                                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={forceRecheck}
+                                            onChange={(e) => {
+                                                markConfigEdited();
+                                                setForceRecheck(e.target.checked);
+                                            }}
+                                            className="gm-checkbox"
+                                        />
+                                        <span>强制重检（忽略近期检测缓存）</span>
+                                    </label>
+                                </div>
+                            </div>
+
+                            {/* 运行参数区 */}
+                            <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3">
+                                <div className="flex items-center justify-between gap-3">
+                                    <div>
+                                        <div className="text-xs font-semibold">并发窗口数</div>
+                                        <div className="text-[11px] gm-text-3">建议 2~4 并发最稳定，过高可能触发风控或内存紧张</div>
+                                    </div>
+                                    <div className="flex items-center gap-2.5 shrink-0">
+                                        <input
+                                            type="range"
+                                            min={1}
+                                            max={8}
+                                            step={1}
+                                            value={concurrency}
+                                            onChange={(e) => {
+                                                markConfigEdited();
+                                                setConcurrency(Number(e.target.value));
+                                            }}
+                                            className="w-32 accent-[var(--primary)] cursor-pointer"
+                                            aria-label="并发窗口数"
+                                        />
+                                        <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-light)] tabular-nums min-w-[44px] text-center">
+                                            {concurrency} 窗口
+                                        </span>
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-light)]">
+                                    {mode !== 'probe_fast_oauth' && (
+                                        <>
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={closeBrowserAfterLogin}
+                                                    onChange={(e) => {
+                                                        markConfigEdited();
+                                                        setCloseBrowserAfterLogin(e.target.checked);
+                                                    }}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">登录后自动关闭浏览器省内存</span>
+                                                    <span className="text-[10.5px] gm-text-3">单号完成后自动退出独立浏览器进程</span>
+                                                </span>
+                                            </label>
+                                            {mode === 'login_only' && (
+                                                <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={skipAlreadyLoggedIn}
+                                                        onChange={(e) => {
+                                                            markConfigEdited();
+                                                            setSkipAlreadyLoggedIn(e.target.checked);
+                                                        }}
+                                                        className="gm-checkbox mt-0.5"
+                                                    />
+                                                    <span>
+                                                        <span className="font-medium block">跳过已登录账号</span>
+                                                        <span className="text-[10.5px] gm-text-3">
+                                                            复用已有登录态，不重复输入密码与 2FA
+                                                        </span>
+                                                    </span>
+                                                </label>
+                                            )}
+                                        </>
+                                    )}
+                                    {mode !== 'login_only' && (
+                                        <>
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={enablePreflight}
+                                                    onChange={(e) => {
+                                                        markConfigEdited();
+                                                        setEnablePreflight(e.target.checked);
+                                                    }}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">启用 1-Token 推理验封</span>
+                                                    <span className="text-[10.5px] gm-text-3">用极小探测请求精准核验反重力静默封禁</span>
+                                                </span>
+                                            </label>
+                                            {mode === 'full_probe' && (
+                                                <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={enableMembershipScan}
+                                                        onChange={(e) => {
+                                                            markConfigEdited();
+                                                            setEnableMembershipScan(e.target.checked);
+                                                        }}
+                                                        className="gm-checkbox mt-0.5"
+                                                    />
+                                                    <span>
+                                                        <span className="font-medium block">扫描 Google One / 家庭组会员</span>
+                                                        <span className="text-[10.5px] gm-text-3">自动识别家主 / 成员角色、成员人数与订阅方案</span>
+                                                    </span>
+                                                </label>
+                                            )}
+                                        </>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="gm-modal-footer justify-between">
+                            <div>
+                                {hasFinishedJob && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setViewMode('monitor')}
+                                        className="gm-btn gm-btn-secondary text-xs"
+                                    >
+                                        查看上次任务报告
+                                    </button>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={onClose}
+                                    className="gm-btn gm-btn-secondary text-xs"
+                                >
+                                    取消
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={submitting || effectiveTargetIds.length === 0}
+                                    onClick={handleStart}
+                                    className="gm-btn gm-btn-primary text-xs"
+                                >
+                                    {submitting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                                    <span>开始执行（{effectiveTargetIds.length} 个账号）</span>
+                                </button>
+                            </div>
+                        </div>
+                    </>
+                ) : (
+                    <>
+                        <div className="gm-modal-body space-y-3.5 overflow-y-auto">
+                            {/* 顶部进度总览与控制栏 */}
+                            <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="gm-auto-count-badge is-running">
+                                            运行中 <strong className="font-mono">{job?.running || 0}</strong>
+                                        </span>
+                                        <span className={`gm-auto-count-badge is-human ${waitingHumanItems.length > 0 ? 'has-alert' : ''}`}>
+                                            待人工 <strong className="font-mono">{waitingHumanItems.length}</strong>
+                                        </span>
+                                        <span className="gm-auto-count-badge is-success">
+                                            已完成 <strong className="font-mono">{job?.succeeded || 0}</strong>
+                                        </span>
+                                        <span className="gm-auto-count-badge is-muted">
+                                            已跳过 <strong className="font-mono">{job?.skipped || 0}</strong>
+                                        </span>
+                                        <span className="gm-auto-count-badge is-error">
+                                            失败 <strong className="font-mono">{job?.failed || 0}</strong>
+                                        </span>
+                                    </div>
+
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        {isRunning && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={isPaused ? resumeJob : pauseJob}
+                                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
+                                                >
+                                                    {isPaused ? <Play size={13} /> : <Pause size={13} />}
+                                                    <span>{isPaused ? '继续' : '暂停'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleStopConfirm}
+                                                    className="gm-btn gm-btn-danger text-xs py-1 px-2.5"
+                                                >
+                                                    <Square size={12} />
+                                                    <span>全部停止</span>
+                                                </button>
+                                            </>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={onClose}
+                                            className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
+                                            title="收起弹窗，任务将在后台持续运行并在右下角显示进度胶囊"
+                                        >
+                                            <Minimize2 size={13} />
+                                            <span>后台运行</span>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between text-[11px] gm-text-2 font-mono">
+                                        <span>总进度 {doneCount} / {total}</span>
+                                        <span>{progressPct}%</span>
+                                    </div>
+                                    <div className="gm-auto-progress-track">
+                                        <div
+                                            className={`gm-auto-progress-fill ${waitingHumanItems.length > 0 ? 'is-human' : ''}`}
+                                            style={{ width: `${progressPct}%` }}
+                                        />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* 置顶「待人工接管」高亮区 */}
+                            {waitingHumanItems.length > 0 && (
+                                <div className="gm-auto-human-section space-y-2.5">
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <span className="gm-auto-pulse-dot" aria-hidden="true" />
+                                            <div>
+                                                <div className="text-xs font-semibold flex items-center gap-1.5">
+                                                    <UserCheck size={14} />
+                                                    <span>待人工接管（{waitingHumanItems.length} 个账号）</span>
+                                                </div>
+                                                <p className="text-[11px] gm-text-2 mt-0.5">
+                                                    系统每 1.2 秒后台无感扫描页面，完成验证后会自动接续后续步骤；也可直接点击「已过验证 · 立即继续」。
+                                                </p>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-2">
+                                        {waitingHumanItems.map((item) => {
+                                            const acc = accountsById[item.accountId] || fetchedAccountsMap[item.accountId];
+                                            const totp = acc?.secret ? computeLocalTotp(acc.secret, totpTick) : null;
+                                            const recoveryPrimary = String(acc?.recovery || '')
+                                                .split(/\r?\n/)
+                                                .map(s => s.trim())
+                                                .find(Boolean) || '';
+                                            const smsEntry = localSmsMap[item.accountId] || smsCodes[item.accountId];
+                                            const smsCode = smsEntry?.code ? String(smsEntry.code) : '';
+                                            const smsStale = Boolean(smsEntry?.stale);
+                                            const smsError = String(smsEntry?.error || '').trim();
+                                            const smsStatus = smsEntry?.status;
+                                            const smsLoading = Boolean(localSmsLoadingMap[item.accountId] || smsEntry?.loading);
+                                            const smsBtnLabel = (() => {
+                                                if (smsCode) return smsStale ? `上次 ${smsCode}` : `短信 ${smsCode}`;
+                                                if (smsLoading) return '取码中…';
+                                                if (smsStatus === 'invalid_link') return '链接失效';
+                                                if (smsStatus === 'error' || smsError) return '取码失败';
+                                                if (smsStatus === 'unparsable') return '未识别到码';
+                                                return '暂无短信';
+                                            })();
+                                            const smsBtnTitle = (() => {
+                                                if (smsCode && smsStale) {
+                                                    return `刷新失败，保留上次获取的旧验证码：${smsCode}${smsError ? `（${smsError}）` : ''}，点击复制`;
+                                                }
+                                                if (smsCode) return `点击复制短信验证码：${smsCode}`;
+                                                if (smsLoading) return '正在获取短信验证码…';
+                                                if (smsStatus === 'invalid_link') return `接码链接已失效${smsError ? `：${smsError}` : ''}`;
+                                                if (smsStatus === 'error' || smsError) return `获取短信验证码失败：${smsError || '未知错误'}，点击右侧刷新重试`;
+                                                return '暂无短信验证码，点击右侧刷新';
+                                            })();
+                                            const urlSummary = summarizeUrlHost(item.currentUrl);
+
+                                            return (
+                                                <div key={item.accountId} className="gm-auto-human-card">
+                                                    <div className="flex items-start justify-between gap-2 flex-wrap">
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className="flex items-center gap-2 flex-wrap">
+                                                                <span className="font-mono text-xs font-semibold truncate">
+                                                                    {item.email}
+                                                                </span>
+                                                                <span className="gm-auto-human-reason">
+                                                                    <AlertTriangle size={11} />
+                                                                    <span>{formatAutomationHumanReason(item.humanReason)}</span>
+                                                                </span>
+                                                            </div>
+                                                            {(urlSummary || item.message) && (
+                                                                <div className="text-[11px] gm-text-3 mt-1 truncate" title={item.currentUrl || item.message || ''}>
+                                                                    {urlSummary ? `当前页：${urlSummary}` : item.message}
+                                                                </div>
+                                                            )}
+                                                        </div>
+
+                                                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => focusWindow?.(item.accountId)}
+                                                                className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
+                                                                title="将对应独立浏览器窗口置顶聚焦"
+                                                            >
+                                                                <ExternalLink size={12} />
+                                                                <span>聚焦窗口</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => scanResumeItem?.(item.accountId)}
+                                                                className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
+                                                                title="通知后台立即重新扫描页面并继续后续自动化步骤"
+                                                            >
+                                                                <FastForward size={12} />
+                                                                <span>已过验证 · 立即继续</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => skipItem?.(item.accountId)}
+                                                                className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                                                title="跳过该账号，继续队列中的其他账号"
+                                                            >
+                                                                <SkipForward size={12} />
+                                                                <span>跳过</span>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+
+                                                    {/* 一键凭据速取栏 */}
+                                                    {acc && (
+                                                        <div className="mt-2.5 pt-2 border-t border-[var(--border-light)] flex items-center gap-1.5 flex-wrap">
+                                                            {acc.password && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleQuickCopy(`pwd-${acc.id}`, acc.password, '密码')}
+                                                                    className="gm-btn gm-btn-secondary text-[11px] py-1 px-2"
+                                                                >
+                                                                    {copiedKey === `pwd-${acc.id}` ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+                                                                    <span>{copiedKey === `pwd-${acc.id}` ? '已复制密码' : '复制密码'}</span>
+                                                                </button>
+                                                            )}
+                                                            {totp && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleQuickCopy(`totp-${acc.id}`, totp.code, '2FA 验证码')}
+                                                                    className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 inline-flex items-center gap-1.5"
+                                                                    title="点击复制 6 位实时 2FA 验证码"
+                                                                >
+                                                                    <span className="font-mono font-semibold" style={{ color: 'var(--primary)' }}>
+                                                                        2FA {totp.code}
+                                                                    </span>
+                                                                    <span className="font-mono text-[10px] gm-text-3 tabular-nums">{totp.expiry}s</span>
+                                                                    <span className="w-8">
+                                                                        <CountdownBar remaining={totp.expiry} period={30} />
+                                                                    </span>
+                                                                </button>
+                                                            )}
+                                                            {recoveryPrimary && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleQuickCopy(`rec-${acc.id}`, recoveryPrimary, '辅助邮箱')}
+                                                                    className="gm-btn gm-btn-secondary text-[11px] py-1 px-2"
+                                                                    title={`复制辅助邮箱：${recoveryPrimary}`}
+                                                                >
+                                                                    {copiedKey === `rec-${acc.id}` ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+                                                                    <span>{copiedKey === `rec-${acc.id}` ? '已复制辅助邮箱' : '辅助邮箱'}</span>
+                                                                </button>
+                                                            )}
+                                                            {acc.smsUrl && (
+                                                                <div className="inline-flex items-center gap-1">
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={!smsCode}
+                                                                        onClick={() => smsCode && handleQuickCopy(
+                                                                            `sms-${acc.id}`,
+                                                                            smsCode,
+                                                                            smsStale ? '短信验证码（上次获取）' : '短信验证码',
+                                                                        )}
+                                                                        className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 font-mono"
+                                                                        title={smsBtnTitle}
+                                                                    >
+                                                                        <MessageSquare size={11} />
+                                                                        <span>{smsBtnLabel}</span>
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={smsLoading}
+                                                                        onClick={() => handleRefreshHumanSms(acc)}
+                                                                        className="gm-btn gm-btn-secondary text-[11px] py-1 px-1.5"
+                                                                        title="立即获取最新短信验证码"
+                                                                    >
+                                                                        <RefreshCw size={11} className={smsLoading ? 'animate-spin' : ''} />
+                                                                    </button>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* 全量队列筛选与列表 */}
+                            <div className="space-y-2">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        {QUEUE_FILTERS.map((f) => (
+                                            <button
+                                                key={f.id}
+                                                type="button"
+                                                onClick={() => setQueueFilter(f.id)}
+                                                className={`gm-filter-pill text-[11px] ${queueFilter === f.id ? 'is-active' : ''}`}
+                                            >
+                                                {f.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <span className="text-[11px] font-mono gm-text-3">
+                                        显示 {filteredQueueItems.length} / {total}
+                                    </span>
+                                </div>
+
+                                <div className="gm-auto-queue-list">
+                                    {filteredQueueItems.length === 0 ? (
+                                        <div className="py-6 text-center text-xs gm-text-3">
+                                            当前筛选下暂无账号记录
+                                        </div>
+                                    ) : (
+                                        filteredQueueItems.map((item) => {
+                                            const meta = getAutomationItemStatusMeta(item.status);
+                                            const logs = Array.isArray(item.logs) ? item.logs.slice(-5) : [];
+                                            const isExpanded = expandedLogIds.has(item.accountId);
+                                            return (
+                                                <div
+                                                    key={item.accountId}
+                                                    className={`gm-auto-queue-row is-${meta.tone}`}
+                                                >
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => toggleExpandLogs(item.accountId)}
+                                                                className="gm-icon-btn shrink-0"
+                                                                style={{ width: 20, height: 20 }}
+                                                                title={isExpanded ? '收起日志' : '展开最近日志'}
+                                                                disabled={logs.length === 0}
+                                                            >
+                                                                {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                                            </button>
+                                                            <span className="font-mono text-xs font-medium truncate">
+                                                                {item.email}
+                                                            </span>
+                                                            <span className={`gm-auto-item-pill is-${meta.tone}`}>
+                                                                {meta.spinning && <Loader2 size={10} className="animate-spin" />}
+                                                                <span>{meta.label}</span>
+                                                            </span>
+                                                        </div>
+
+                                                        <div className="flex items-center gap-1.5 shrink-0">
+                                                            {item.status === 'waiting_human' && (
+                                                                <>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => focusWindow?.(item.accountId)}
+                                                                        className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
+                                                                    >
+                                                                        聚焦
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => scanResumeItem?.(item.accountId)}
+                                                                        className="gm-btn gm-btn-primary text-[11px] py-0.5 px-2"
+                                                                    >
+                                                                        继续
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => skipItem?.(item.accountId)}
+                                                                        className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
+                                                                    >
+                                                                        跳过
+                                                                    </button>
+                                                                </>
+                                                            )}
+                                                        </div>
+                                                    </div>
+
+                                                    {(item.message || item.step) && (
+                                                        <div className="pl-7 mt-0.5 text-[11px] gm-text-3 truncate" title={item.message || item.step}>
+                                                            {item.message || item.step}
+                                                        </div>
+                                                    )}
+
+                                                    {isExpanded && logs.length > 0 && (
+                                                        <div className="mt-2 ml-7 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] space-y-1 font-mono text-[10.5px] gm-text-2">
+                                                            {logs.map((line, idx) => (
+                                                                <div key={idx} className="break-all leading-relaxed">
+                                                                    {line}
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="gm-modal-footer justify-between">
+                            <div className="flex items-center gap-2">
+                                {hasFinishedJob && failedOrCancelledIds.length > 0 && (
+                                    <button
+                                        type="button"
+                                        disabled={submitting}
+                                        onClick={handleRerunFailed}
+                                        className="gm-btn gm-btn-primary text-xs"
+                                    >
+                                        <RotateCcw size={13} />
+                                        <span>重跑失败/未完成账号 ({failedOrCancelledIds.length})</span>
+                                    </button>
+                                )}
+                                {hasFinishedJob && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            markConfigEdited();
+                                            setViewMode('config');
+                                        }}
+                                        className="gm-btn gm-btn-secondary text-xs"
+                                    >
+                                        发起新任务
+                                    </button>
+                                )}
+                            </div>
+                            <button
+                                type="button"
+                                onClick={onClose}
+                                className="gm-btn gm-btn-secondary text-xs"
+                            >
+                                {isRunning ? '后台运行' : '关闭'}
+                            </button>
+                        </div>
+                    </>
+                )}
+            </div>
+        </div>,
+    );
+};
+
+export default AutomationCenterModal;

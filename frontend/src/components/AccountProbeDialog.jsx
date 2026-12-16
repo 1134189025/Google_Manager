@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { generateSync, createGuardrails } from 'otplib';
 import {
     AlertTriangle,
+    Bot,
     Check,
     CheckCircle2,
     Copy,
@@ -24,33 +24,18 @@ import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import { getAccountStatusMeta } from '../utils/accountStatus';
 import { formatDbTimestamp } from '../utils/timeUtils';
+import { computeLocalTotp } from '../utils/totpUtils';
 import { CountdownBar } from './glass';
 import {
+    formatBrowserLoginStatusLabel,
     formatColabTierLabel,
     formatColabUnits,
+    formatFamilyRoleLabel,
+    formatPreflightStatusLabel,
     formatProbeSourceLabel,
     getAntigravityStatusMeta,
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
-
-const TOTP_GUARDRAILS = createGuardrails({ MIN_SECRET_BYTES: 8 });
-
-const normalizeTotpSecret = (secret) => String(secret || '').replace(/[\s-]+/g, '').replace(/=+$/, '').toUpperCase();
-
-const computeLocalTotp = (secret) => {
-    const cleanSecret = normalizeTotpSecret(secret);
-    if (cleanSecret.length < 13 || !/^[A-Z2-7]+$/.test(cleanSecret)) return null;
-    try {
-        const now = Math.floor(Date.now() / 1000);
-        return {
-            secret,
-            code: generateSync({ secret: cleanSecret, epoch: now, guardrails: TOTP_GUARDRAILS }),
-            expiry: 30 - (now % 30),
-        };
-    } catch {
-        return null;
-    }
-};
 
 const isSessionWaiting = (session) => Boolean(
     session && (session.status === 'pending' || session.status === 'exchanging'),
@@ -74,6 +59,10 @@ const AccountProbeDialog = ({
     onProbeUpdated,
     onAccountSynced,
     onOpenSettings,
+    automationRunning = false,
+    accountAutomating = false,
+    onOpenAutomationCenter,
+    onRunSingleAutomation,
     onNotify,
     onClose,
 }) => {
@@ -895,6 +884,23 @@ const AccountProbeDialog = ({
                 )}
 
                 <div ref={modalBodyRef} className="gm-modal-body space-y-3.5 overflow-y-auto">
+                    {accountAutomating && (
+                        <div className="p-2.5 rounded-lg text-xs flex items-center justify-between gap-2 border border-[color:var(--primary)]/35 bg-[color:var(--primary)]/10">
+                            <span className="inline-flex items-center gap-1.5 font-medium">
+                                <Bot size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                                <span>该账号正在自动化任务中，已锁定手动检测操作</span>
+                            </span>
+                            {typeof onOpenAutomationCenter === 'function' && (
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenAutomationCenter()}
+                                    className="underline font-medium shrink-0 hover:opacity-80"
+                                >
+                                    打开任务中心
+                                </button>
+                            )}
+                        </div>
+                    )}
                     {inlineError && (
                         <div className="p-2.5 rounded-lg text-xs flex items-start gap-2 border border-red-500/30 bg-red-500/10 text-red-400">
                             <AlertTriangle size={14} className="shrink-0 mt-0.5" />
@@ -1053,9 +1059,10 @@ const AccountProbeDialog = ({
                             </span>
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy}
+                                disabled={probing || isOauthBusy || accountAutomating}
                                 onClick={() => onProbeAccount?.(account.id, { scope: 'antigravity', allowBrowserFallback: false })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                             >
                                 <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
                                 <span>仅测反重力/权益</span>
@@ -1095,6 +1102,55 @@ const AccountProbeDialog = ({
                                 {probe?.antigravityCheckedAt && (
                                     <div className="text-[10.5px] gm-text-3 mt-1">
                                         检测于 {formatDbTimestamp(probe.antigravityCheckedAt)}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[11px] gm-text-3">1-Token 推理验封</div>
+                                <div className="mt-1 font-medium">
+                                    {probe?.antigravityPreflightStatus
+                                        ? formatPreflightStatusLabel(probe.antigravityPreflightStatus)
+                                        : <span className="gm-text-3 font-normal">未检测</span>}
+                                </div>
+                            </div>
+
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[11px] gm-text-3">Google One / 家庭组</div>
+                                <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                                    {probe?.familyRole ? (
+                                        <span className="font-medium">
+                                            {formatFamilyRoleLabel(probe.familyRole)}
+                                            {typeof probe.familyMemberCount === 'number' ? ` (${probe.familyMemberCount} 人)` : ''}
+                                        </span>
+                                    ) : (
+                                        <span className="gm-text-3">未识别</span>
+                                    )}
+                                </div>
+                                {probe?.membershipPlan && (
+                                    <div className="text-[10.5px] gm-text-3 mt-0.5 truncate" title={probe.membershipPlan}>
+                                        {probe.membershipPlan}
+                                    </div>
+                                )}
+                                {probe?.membershipCheckedAt && (
+                                    <div className="text-[10px] gm-text-3 mt-0.5">
+                                        {formatDbTimestamp(probe.membershipCheckedAt)}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[11px] gm-text-3">独立浏览器登录态</div>
+                                <div className="mt-1 font-medium">
+                                    {probe?.browserLoginStatus
+                                        ? formatBrowserLoginStatusLabel(probe.browserLoginStatus)
+                                        : <span className="gm-text-3 font-normal">未检测</span>}
+                                </div>
+                                {probe?.browserLoginCheckedAt && (
+                                    <div className="text-[10px] gm-text-3 mt-0.5">
+                                        {formatDbTimestamp(probe.browserLoginCheckedAt)}
                                     </div>
                                 )}
                             </div>
@@ -1154,10 +1210,12 @@ const AccountProbeDialog = ({
                             </span>
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy}
+                                disabled={probing || isOauthBusy || accountAutomating}
                                 onClick={() => onProbeAccount?.(account.id, { scope: 'colab', allowBrowserFallback: true })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
-                                title="优先使用 Colab OAuth；未授权时自动使用该账号已登录的独立浏览器轻量无头探测"
+                                title={accountAutomating
+                                    ? '该账号正在自动化任务中'
+                                    : '优先使用 Colab OAuth；未授权时自动使用该账号已登录的独立浏览器轻量无头探测'}
                             >
                                 <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
                                 <span>检测 Colab</span>
@@ -1201,7 +1259,7 @@ const AccountProbeDialog = ({
                         <Settings size={13} />
                         <span>全局检测设置</span>
                     </button>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap justify-end">
                         <button
                             type="button"
                             onClick={handleRequestClose}
@@ -1209,11 +1267,35 @@ const AccountProbeDialog = ({
                         >
                             关闭
                         </button>
+                        {automationRunning && typeof onOpenAutomationCenter === 'function' ? (
+                            <button
+                                type="button"
+                                disabled={isOauthBusy}
+                                onClick={() => onOpenAutomationCenter()}
+                                className="gm-btn gm-btn-secondary text-xs"
+                                title="当前已有浏览器自动化任务在运行或等待人工，点击打开任务中心查看"
+                            >
+                                <Bot size={13} />
+                                <span>查看自动化任务</span>
+                            </button>
+                        ) : typeof onRunSingleAutomation === 'function' ? (
+                            <button
+                                type="button"
+                                disabled={probing || isOauthBusy}
+                                onClick={() => onRunSingleAutomation(account)}
+                                className="gm-btn gm-btn-secondary text-xs"
+                                title="启动该账号的全自动浏览器登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                            >
+                                <Bot size={13} />
+                                <span>全自动登录并检测</span>
+                            </button>
+                        ) : null}
                         <button
                             type="button"
-                            disabled={probing || isOauthBusy}
+                            disabled={probing || isOauthBusy || accountAutomating}
                             onClick={() => onProbeAccount?.(account.id, { scope: 'all', allowBrowserFallback: true })}
                             className="gm-btn gm-btn-primary text-xs"
+                            title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                         >
                             {probing ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
                             <span>{probing ? '检测中…' : '立即全面检测'}</span>

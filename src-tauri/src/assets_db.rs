@@ -192,12 +192,19 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
             antigravity_message TEXT,
             antigravity_action_url TEXT,
             antigravity_checked_at TEXT,
+            antigravity_preflight_status TEXT,
             colab_compute_units REAL,
             colab_consumption_rate REAL,
             colab_tier TEXT,
             colab_source TEXT,
             colab_error TEXT,
             colab_checked_at TEXT,
+            browser_login_status TEXT,
+            browser_login_checked_at TEXT,
+            membership_plan TEXT,
+            family_role TEXT,
+            family_member_count INTEGER,
+            membership_checked_at TEXT,
             manual_status_locked INTEGER NOT NULL DEFAULT 0,
             last_checked_at TEXT,
             last_error TEXT,
@@ -214,7 +221,32 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_agent_memory_target ON agent_memory_entries(target, id);
         CREATE INDEX IF NOT EXISTS idx_account_probes_antigravity ON account_probes(antigravity_status);
         ",
-    )
+    )?;
+
+    // 幂等列迁移：旧库升级时补齐 account_probes 新增列
+    let existing_probe_cols: HashSet<String> = table_columns(conn, "main", "account_probes")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    for (col_name, col_def) in [
+        ("browser_login_status", "TEXT"),
+        ("browser_login_checked_at", "TEXT"),
+        ("antigravity_preflight_status", "TEXT"),
+        ("membership_plan", "TEXT"),
+        ("family_role", "TEXT"),
+        ("family_member_count", "INTEGER"),
+        ("membership_checked_at", "TEXT"),
+    ] {
+        if !existing_probe_cols.contains(col_name) {
+            conn.execute(
+                &format!("ALTER TABLE account_probes ADD COLUMN {} {}", col_name, col_def),
+                [],
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 /// 所有扩展表定义（按外键依赖拓扑序排列，删除时倒序，恢复时正序）
@@ -2950,12 +2982,19 @@ pub struct AccountProbeView {
     pub antigravity_message: Option<String>,
     pub antigravity_action_url: Option<String>,
     pub antigravity_checked_at: Option<String>,
+    pub antigravity_preflight_status: Option<String>,
     pub colab_compute_units: Option<f64>,
     pub colab_consumption_rate: Option<f64>,
     pub colab_tier: Option<String>,
     pub colab_source: Option<String>,
     pub colab_error: Option<String>,
     pub colab_checked_at: Option<String>,
+    pub browser_login_status: Option<String>,
+    pub browser_login_checked_at: Option<String>,
+    pub membership_plan: Option<String>,
+    pub family_role: Option<String>,
+    pub family_member_count: Option<i64>,
+    pub membership_checked_at: Option<String>,
     pub manual_status_locked: bool,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
@@ -2982,12 +3021,19 @@ impl AccountProbeView {
             antigravity_message: None,
             antigravity_action_url: None,
             antigravity_checked_at: None,
+            antigravity_preflight_status: None,
             colab_compute_units: None,
             colab_consumption_rate: None,
             colab_tier: None,
             colab_source: None,
             colab_error: None,
             colab_checked_at: None,
+            browser_login_status: None,
+            browser_login_checked_at: None,
+            membership_plan: None,
+            family_role: None,
+            family_member_count: None,
+            membership_checked_at: None,
             manual_status_locked: false,
             last_checked_at: None,
             last_error: None,
@@ -3043,6 +3089,215 @@ pub struct AccountAntigravityPatch {
     pub antigravity_message: Option<String>,
     pub antigravity_action_url: Option<String>,
     pub antigravity_checked_at: String,
+    pub preflight_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountMembershipPatch {
+    pub membership_plan: Option<String>,
+    pub family_role: Option<String>,
+    pub family_member_count: Option<i64>,
+    pub detected_status_fallback: Option<String>,
+    pub entitlement_source: Option<String>,
+    pub checked_at: String,
+}
+
+// ─── 自动化全局设置 (app_settings: automation.*) ──────────────────
+
+pub const SETTING_AUTOMATION_CONCURRENCY: &str = "automation.concurrency";
+pub const SETTING_AUTOMATION_STAGGER_MS: &str = "automation.stagger_ms";
+pub const SETTING_AUTOMATION_ITEM_DELAY_MS: &str = "automation.item_delay_ms";
+pub const SETTING_AUTOMATION_HUMAN_TIMEOUT_SEC: &str = "automation.human_timeout_sec";
+pub const SETTING_AUTOMATION_MAX_WAITING_HUMAN: &str = "automation.max_waiting_human";
+pub const SETTING_AUTOMATION_CLOSE_BROWSER_AFTER_LOGIN: &str =
+    "automation.close_browser_after_login";
+pub const SETTING_AUTOMATION_ENABLE_1TOKEN_PREFLIGHT: &str = "automation.enable_1token_preflight";
+pub const SETTING_AUTOMATION_ENABLE_MEMBERSHIP_SCAN: &str = "automation.enable_membership_scan";
+pub const SETTING_AUTOMATION_SKIP_ALREADY_LOGGED_IN: &str = "automation.skip_already_logged_in";
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AutomationSettings {
+    pub concurrency: u32,
+    pub stagger_ms: u64,
+    pub item_delay_ms: u64,
+    pub human_timeout_sec: u64,
+    pub max_waiting_human: u32,
+    pub close_browser_after_login: bool,
+    pub enable_preflight: bool,
+    pub enable_membership_scan: bool,
+    pub skip_already_logged_in: bool,
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            concurrency: 2,
+            stagger_ms: 1500,
+            item_delay_ms: 2000,
+            human_timeout_sec: 300,
+            max_waiting_human: 4,
+            close_browser_after_login: true,
+            enable_preflight: true,
+            enable_membership_scan: true,
+            skip_already_logged_in: true,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct AutomationSettingsInput {
+    #[serde(default)]
+    pub concurrency: Option<u32>,
+    #[serde(default)]
+    pub stagger_ms: Option<u64>,
+    #[serde(default)]
+    pub item_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub human_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub max_waiting_human: Option<u32>,
+    #[serde(default)]
+    pub close_browser_after_login: Option<bool>,
+    #[serde(default, alias = "enable_1token_preflight")]
+    pub enable_preflight: Option<bool>,
+    #[serde(default)]
+    pub enable_membership_scan: Option<bool>,
+    #[serde(default)]
+    pub skip_already_logged_in: Option<bool>,
+}
+
+pub fn get_automation_settings(conn: &Connection) -> Result<AutomationSettings, String> {
+    let defaults = AutomationSettings::default();
+    let concurrency = crate::database::get_setting(conn, SETTING_AUTOMATION_CONCURRENCY)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 8))
+        .unwrap_or(defaults.concurrency);
+    let stagger_ms = crate::database::get_setting(conn, SETTING_AUTOMATION_STAGGER_MS)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(300, 10000))
+        .unwrap_or(defaults.stagger_ms);
+    let item_delay_ms = crate::database::get_setting(conn, SETTING_AUTOMATION_ITEM_DELAY_MS)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(500, 10000))
+        .unwrap_or(defaults.item_delay_ms);
+    let human_timeout_sec =
+        crate::database::get_setting(conn, SETTING_AUTOMATION_HUMAN_TIMEOUT_SEC)?
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(0, 3600))
+            .unwrap_or(defaults.human_timeout_sec);
+    let max_waiting_human =
+        crate::database::get_setting(conn, SETTING_AUTOMATION_MAX_WAITING_HUMAN)?
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 8))
+            .unwrap_or(defaults.max_waiting_human);
+    let close_browser_after_login = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_AUTOMATION_CLOSE_BROWSER_AFTER_LOGIN)?,
+        defaults.close_browser_after_login,
+    );
+    let enable_preflight = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_AUTOMATION_ENABLE_1TOKEN_PREFLIGHT)?,
+        defaults.enable_preflight,
+    );
+    let enable_membership_scan = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_AUTOMATION_ENABLE_MEMBERSHIP_SCAN)?,
+        defaults.enable_membership_scan,
+    );
+    let skip_already_logged_in = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_AUTOMATION_SKIP_ALREADY_LOGGED_IN)?,
+        defaults.skip_already_logged_in,
+    );
+
+    Ok(AutomationSettings {
+        concurrency,
+        stagger_ms,
+        item_delay_ms,
+        human_timeout_sec,
+        max_waiting_human,
+        close_browser_after_login,
+        enable_preflight,
+        enable_membership_scan,
+        skip_already_logged_in,
+    })
+}
+
+pub fn save_automation_settings(
+    conn: &Connection,
+    input: &AutomationSettingsInput,
+) -> Result<AutomationSettings, String> {
+    if let Some(v) = input.concurrency {
+        let clamped = v.clamp(1, 8);
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_CONCURRENCY,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.stagger_ms {
+        let clamped = v.clamp(300, 10000);
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_STAGGER_MS,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.item_delay_ms {
+        let clamped = v.clamp(500, 10000);
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_ITEM_DELAY_MS,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.human_timeout_sec {
+        let clamped = v.clamp(0, 3600);
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_HUMAN_TIMEOUT_SEC,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.max_waiting_human {
+        let clamped = v.clamp(1, 8);
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_MAX_WAITING_HUMAN,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.close_browser_after_login {
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_CLOSE_BROWSER_AFTER_LOGIN,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.enable_preflight {
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_ENABLE_1TOKEN_PREFLIGHT,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.enable_membership_scan {
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_ENABLE_MEMBERSHIP_SCAN,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.skip_already_logged_in {
+        crate::database::set_setting(
+            conn,
+            SETTING_AUTOMATION_SKIP_ALREADY_LOGGED_IN,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    get_automation_settings(conn)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3246,12 +3501,19 @@ fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, Strin
         antigravity_message: row.get("antigravity_message")?,
         antigravity_action_url: row.get("antigravity_action_url")?,
         antigravity_checked_at: row.get("antigravity_checked_at")?,
+        antigravity_preflight_status: row.get("antigravity_preflight_status")?,
         colab_compute_units: row.get("colab_compute_units")?,
         colab_consumption_rate: row.get("colab_consumption_rate")?,
         colab_tier: row.get("colab_tier")?,
         colab_source: row.get("colab_source")?,
         colab_error: row.get("colab_error")?,
         colab_checked_at: row.get("colab_checked_at")?,
+        browser_login_status: row.get("browser_login_status")?,
+        browser_login_checked_at: row.get("browser_login_checked_at")?,
+        membership_plan: row.get("membership_plan")?,
+        family_role: row.get("family_role")?,
+        family_member_count: row.get("family_member_count")?,
+        membership_checked_at: row.get("membership_checked_at")?,
         manual_status_locked: row.get::<_, Option<i64>>("manual_status_locked")?.unwrap_or(0) != 0,
         last_checked_at: row.get("last_checked_at")?,
         last_error: row.get("last_error")?,
@@ -3282,9 +3544,11 @@ pub fn query_account_probes(
                p.detected_status, p.detected_tier_id, p.detected_tier_name, p.detected_credits,
                p.entitlement_source,
                p.antigravity_status, p.antigravity_reason_code, p.antigravity_message,
-               p.antigravity_action_url, p.antigravity_checked_at,
+               p.antigravity_action_url, p.antigravity_checked_at, p.antigravity_preflight_status,
                p.colab_compute_units, p.colab_consumption_rate, p.colab_tier,
                p.colab_source, p.colab_error, p.colab_checked_at,
+               p.browser_login_status, p.browser_login_checked_at,
+               p.membership_plan, p.family_role, p.family_member_count, p.membership_checked_at,
                p.manual_status_locked, p.last_checked_at, p.last_error, p.updated_at
         FROM accounts a
         LEFT JOIN account_probes p ON p.account_id = a.id
@@ -3548,10 +3812,11 @@ pub fn save_account_antigravity_result(
              antigravity_message = ?9,
              antigravity_action_url = ?10,
              antigravity_checked_at = ?11,
+             antigravity_preflight_status = ?12,
              last_checked_at = ?11,
-             last_error = ?12,
+             last_error = ?13,
              updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?13",
+         WHERE account_id = ?14",
         params![
             token_json,
             patch.detected_status,
@@ -3564,6 +3829,7 @@ pub fn save_account_antigravity_result(
             patch.antigravity_message,
             patch.antigravity_action_url,
             patch.antigravity_checked_at,
+            patch.preflight_status,
             last_error,
             account_id,
         ],
@@ -3580,6 +3846,121 @@ pub fn save_account_antigravity_result(
                 settings.respect_manual_status,
             )?;
         }
+    }
+
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn save_account_browser_login_status(
+    conn: &Connection,
+    account_id: i64,
+    status: &str,
+    checked_at: &str,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    conn.execute(
+        "UPDATE account_probes
+         SET browser_login_status = ?1,
+             browser_login_checked_at = ?2,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = ?3",
+        params![status, checked_at, account_id],
+    )
+    .map_err(|e| e.to_string())?;
+    get_account_probe_by_id(conn, account_id)
+}
+
+pub fn save_account_membership_result(
+    conn: &Connection,
+    account_id: i64,
+    patch: &AccountMembershipPatch,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+
+    let (existing_detected, existing_source): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT detected_status, entitlement_source FROM account_probes WHERE account_id = ?1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let fallback_status = patch
+        .detected_status_fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_detected = existing_detected
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let is_cloud_code_source = existing_source
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("cloud_code_oauth"));
+
+    let should_apply_fallback =
+        fallback_status.is_some() && (!has_detected || !is_cloud_code_source);
+
+    let fallback_source = patch
+        .entitlement_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("membership_scan");
+
+    if should_apply_fallback {
+        conn.execute(
+            "UPDATE account_probes
+             SET membership_plan = ?1,
+                 family_role = ?2,
+                 family_member_count = ?3,
+                 membership_checked_at = ?4,
+                 detected_status = ?5,
+                 entitlement_source = ?6,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?7",
+            params![
+                patch.membership_plan,
+                patch.family_role,
+                patch.family_member_count,
+                patch.checked_at,
+                fallback_status,
+                fallback_source,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(detected) = fallback_status {
+            let settings = get_account_probe_settings(conn)?;
+            if settings.auto_sync_status {
+                let _ = crate::database::apply_detected_account_status(
+                    conn,
+                    account_id,
+                    detected,
+                    settings.respect_manual_status,
+                )?;
+            }
+        }
+    } else {
+        conn.execute(
+            "UPDATE account_probes
+             SET membership_plan = ?1,
+                 family_role = ?2,
+                 family_member_count = ?3,
+                 membership_checked_at = ?4,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?5",
+            params![
+                patch.membership_plan,
+                patch.family_role,
+                patch.family_member_count,
+                patch.checked_at,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     get_account_probe_by_id(conn, account_id)
@@ -4482,6 +4863,7 @@ mod tests {
             antigravity_message: None,
             antigravity_action_url: None,
             antigravity_checked_at: "2026-12-11T16:00:00Z".to_string(),
+            preflight_status: None,
         };
         let after_probe = save_account_antigravity_result(&conn, acc.id, Some(&tok), &patch, None).unwrap();
         assert_eq!(after_probe.antigravity_status, "normal");

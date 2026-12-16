@@ -1900,6 +1900,15 @@ pub fn close_running_profile(
     CloseOutcome::NotRunning
 }
 
+/// 按配置目录查找运行中的账号浏览器窗口并尝试聚焦到前台
+#[allow(dead_code)]
+pub fn focus_profile_window(profile_dir: &Path) -> bool {
+    let Some(pid) = find_running_pid(profile_dir) else {
+        return false;
+    };
+    focus_browser_window(pid)
+}
+
 /// 解析 `SingletonLock` 符号链接的目标 `<主机名>-<进程号>`（主机名里也可能有 `-`）
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_singleton_lock(target: &str) -> Option<(&str, u32)> {

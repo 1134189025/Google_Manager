@@ -32,6 +32,16 @@ const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
 const ONBOARD_POLL_DELAY_MS: u64 = 500;
 const ONBOARD_MAX_POLLS: usize = 12;
 
+const STREAM_GENERATE_CONTENT_PATH: &str = "v1internal:streamGenerateContent?alt=sse";
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(12);
+const PREFLIGHT_USER_AGENT: &str =
+    "antigravity/2.25.0 (aidev_client; os_type=linux; arch=amd64; cl=1003475615)";
+const PREFLIGHT_CANDIDATE_MODELS: &[&str] = &[
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3-flash",
+];
+
 pub const SETTING_GEMINI_CLIENT_ID: &str = "oauth.gemini.client_id";
 pub const SETTING_GEMINI_CLIENT_SECRET: &str = "oauth.gemini.client_secret";
 
@@ -1620,6 +1630,7 @@ async fn start_oauth_session_for_target(
 
     {
         let mut guard = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, s| s.created_at.elapsed() <= OAUTH_SESSION_TIMEOUT + Duration::from_secs(120));
         guard.insert(
             session_id.clone(),
             OAuthSession {
@@ -1645,94 +1656,159 @@ async fn start_oauth_session_for_target(
         let verifier_for_task = verifier.clone();
         let prov_for_task = provider_id.to_string();
         let resolved_for_task = p.clone();
+        let expected_redir_path = Url::parse(&redir_for_task)
+            .map(|u| u.path().trim_end_matches('/').to_string())
+            .unwrap_or_default();
 
         tauri::async_runtime::spawn(async move {
-            let accept_res = tokio::time::timeout(OAUTH_SESSION_TIMEOUT, listener.accept()).await;
-            let Ok(Ok((mut socket, _))) = accept_res else {
-                return;
-            };
-            let mut buf = [0u8; 8192];
-            let Ok(n) = socket.read(&mut buf).await else {
-                return;
-            };
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_text.lines().next().unwrap_or("");
-            let req_path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            let full_url = if let Ok(base) = Url::parse(&redir_for_task) {
-                format!("{}://{}{}", base.scheme(), base.authority(), req_path)
-            } else {
-                req_path.to_string()
-            };
+            let deadline = std::time::Instant::now() + OAUTH_SESSION_TIMEOUT;
+            loop {
+                {
+                    let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let still_pending = guard
+                        .get(&sid)
+                        .is_some_and(|s| s.status == "pending");
+                    if !still_pending {
+                        return;
+                    }
+                }
 
-            match parse_oauth_callback_input(&full_url, &redir_for_task, &state_for_task) {
-                Ok((code, st)) => {
-                    let body = "已收到授权结果，请返回 GoogleManager 查看连接状态。";
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accept_res else {
+                    return;
+                };
+
+                let mut buf = [0u8; 8192];
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await
+                else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let req_method = parts.next().unwrap_or("");
+                let req_path = parts.next().unwrap_or("/");
+                let (path_only, query_only) = req_path
+                    .split_once('?')
+                    .map(|(p, q)| (p, q))
+                    .unwrap_or((req_path, ""));
+                let path_trimmed = path_only.trim_end_matches('/');
+                let has_oauth_query = query_only.contains("code=") || query_only.contains("error=");
+
+                let is_ignored_noise = req_method.eq_ignore_ascii_case("OPTIONS")
+                    || path_only.eq_ignore_ascii_case("/favicon.ico")
+                    || path_only.eq_ignore_ascii_case("/robots.txt")
+                    || (!expected_redir_path.is_empty()
+                        && path_trimmed != expected_redir_path
+                        && !has_oauth_query);
+
+                if is_ignored_noise {
+                    let body = "Not Found";
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
+                    continue;
+                }
 
-                    {
-                        let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(s) = guard.get_mut(&sid) {
+                let full_url = if let Ok(base) = Url::parse(&redir_for_task) {
+                    format!("{}://{}{}", base.scheme(), base.authority(), req_path)
+                } else {
+                    req_path.to_string()
+                };
+
+                match parse_oauth_callback_input(&full_url, &redir_for_task, &state_for_task) {
+                    Ok((code, st)) => {
+                        let body = "已收到授权结果，请返回 GoogleManager 查看连接状态。";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+
+                        {
+                            let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(s) = guard.get_mut(&sid) else {
+                                return;
+                            };
                             if s.status != "pending" {
                                 return;
                             }
                             s.status = "exchanging".to_string();
                         }
-                    }
 
-                    match complete_code_exchange(
-                        &prov_for_task,
-                        &resolved_for_task,
-                        &redir_for_task,
-                        &verifier_for_task,
-                        &code,
-                        &st,
-                    )
-                    .await
-                    {
-                        Ok(tokens) => {
-                            let email_check = match expected_email_for_task.as_deref() {
-                                Some(exp) => verify_oauth_email_match(exp, tokens.email.as_deref()),
-                                None => Ok(()),
-                            };
-                            let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(s) = guard.get_mut(&sid) {
-                                match email_check {
-                                    Ok(()) => {
-                                        s.tokens_result = Some(tokens);
-                                        s.status = "connected".to_string();
+                        match complete_code_exchange(
+                            &prov_for_task,
+                            &resolved_for_task,
+                            &redir_for_task,
+                            &verifier_for_task,
+                            &code,
+                            &st,
+                        )
+                        .await
+                        {
+                            Ok(tokens) => {
+                                let email_check = match expected_email_for_task.as_deref() {
+                                    Some(exp) => verify_oauth_email_match(exp, tokens.email.as_deref()),
+                                    None => Ok(()),
+                                };
+                                let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(s) = guard.get_mut(&sid) {
+                                    if s.status != "exchanging" {
+                                        return;
                                     }
-                                    Err(err) => {
-                                        s.error = err;
-                                        s.status = "error".to_string();
+                                    match email_check {
+                                        Ok(()) => {
+                                            s.tokens_result = Some(tokens);
+                                            s.status = "connected".to_string();
+                                        }
+                                        Err(err) => {
+                                            s.error = err;
+                                            s.status = "error".to_string();
+                                        }
                                     }
                                 }
                             }
+                            Err(err) => {
+                                let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(s) = guard.get_mut(&sid) {
+                                    if s.status != "exchanging" {
+                                        return;
+                                    }
+                                    s.error = err;
+                                    s.status = "error".to_string();
+                                }
+                            }
                         }
-                        Err(err) => {
-                            let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(s) = guard.get_mut(&sid) {
+                        return;
+                    }
+                    Err(err) => {
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = guard.get_mut(&sid) {
+                            if s.status == "pending" {
                                 s.error = err;
                                 s.status = "error".to_string();
                             }
                         }
-                    }
-                }
-                Err(err) => {
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        err.len(),
-                        err
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(s) = guard.get_mut(&sid) {
-                        s.error = err;
-                        s.status = "error".to_string();
+                        return;
                     }
                 }
             }
@@ -2265,6 +2341,15 @@ pub struct AntigravityHealth {
     pub action_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InferencePreflightResult {
+    pub status: String,
+    pub reason_code: Option<String>,
+    pub message: Option<String>,
+    pub action_url: Option<String>,
+    pub model_used: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CloudCodeProbeOutcome {
     pub usage: Result<NormalizedUsage, String>,
@@ -2273,7 +2358,43 @@ pub struct CloudCodeProbeOutcome {
     pub detected_tier_name: Option<String>,
     pub detected_credits: Option<f64>,
     pub health: AntigravityHealth,
+    pub preflight_status: Option<String>,
     pub checked_at: String,
+}
+
+fn is_age_verification_signal(
+    reason: Option<&str>,
+    message: &str,
+    validation_url: Option<&str>,
+) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        reason.unwrap_or(""),
+        message,
+        validation_url.unwrap_or("")
+    )
+    .to_lowercase();
+    combined.contains("age-verification")
+        || combined.contains("age_verification")
+        || combined.contains("age verification")
+        || combined.contains("verify your age")
+        || combined.contains("confirm your age")
+        || combined.contains("age_check")
+        || combined.contains("年龄验证")
+        || combined.contains("年龄认证")
+}
+
+fn is_subscription_license_error(reason: Option<&str>, message: &str) -> bool {
+    if reason
+        .map(|r| r.trim().eq_ignore_ascii_case("SUBSCRIPTION_REQUIRED"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("subscription required")
+        || lower.contains("valid license")
+        || lower.contains("#3501")
 }
 
 fn is_explicit_appeal_link(url: &str) -> bool {
@@ -2366,8 +2487,22 @@ fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> Googl
     }
 
     let lower_msg = message.to_ascii_lowercase();
-    if reason.is_none() {
-        if lower_msg.contains("verify your account") || lower_msg.contains("age verification") {
+    if is_age_verification_signal(reason.as_deref(), &message, validation_url.as_deref()) {
+        reason = Some("AGE_VERIFICATION_REQUIRED".to_string());
+        if validation_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            let base_url = "https://myaccount.google.com/age-verification";
+            validation_url = Some(match email {
+                Some(em) => format_google_validation_url(base_url, em),
+                None => base_url.to_string(),
+            });
+        }
+    } else if reason.is_none() {
+        if lower_msg.contains("verify your account") {
             reason = Some("VALIDATION_REQUIRED".to_string());
         } else if lower_msg.contains("violation of terms of service")
             || lower_msg.contains("terms of service") && lower_msg.contains("disabled")
@@ -2379,7 +2514,7 @@ fn parse_google_api_error(status: u16, text: &str, email: Option<&str>) -> Googl
             || lower_msg.contains("permanently banned")
         {
             reason = Some("ACCOUNT_DISABLED".to_string());
-        } else if lower_msg.contains("subscription required") {
+        } else if is_subscription_license_error(None, &message) {
             reason = Some("SUBSCRIPTION_REQUIRED".to_string());
         } else if lower_msg.contains("unsupported location")
             || lower_msg.contains("not available in your country")
@@ -2455,6 +2590,7 @@ fn is_region_reason_code(code: &str) -> bool {
             | "GEO_RESTRICTED"
             | "COUNTRY_NOT_SUPPORTED"
             | "LOCATION_NOT_SUPPORTED"
+            | "REGION_NOT_SUPPORTED"
     )
 }
 
@@ -2467,6 +2603,8 @@ fn is_ineligible_reason_code(code: &str) -> bool {
             | "AGE_RESTRICTED"
             | "INELIGIBLE_ACCOUNT"
             | "INELIGIBLE"
+            | "PERMISSION_DENIED"
+            | "CONSUMER_INVALID"
     )
 }
 
@@ -2488,11 +2626,17 @@ fn is_ban_error(err: &GoogleApiError) -> bool {
 }
 
 fn is_verify_error(err: &GoogleApiError) -> bool {
-    err.reason.as_deref() == Some("VALIDATION_REQUIRED")
-        || err
-            .validation_url
-            .as_deref()
-            .is_some_and(|u| !u.trim().is_empty())
+    matches!(
+        err.reason.as_deref(),
+        Some("VALIDATION_REQUIRED" | "AGE_VERIFICATION_REQUIRED")
+    ) || is_age_verification_signal(
+        err.reason.as_deref(),
+        &err.message,
+        err.validation_url.as_deref(),
+    ) || err
+        .validation_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
         || err.message.to_ascii_lowercase().contains("verify your account")
 }
 
@@ -2513,6 +2657,9 @@ fn format_google_api_error_message(err: &GoogleApiError) -> String {
         return format!("反重力服务已被封禁或禁用（{}）", err.message);
     }
     match err.reason.as_deref() {
+        Some("AGE_VERIFICATION_REQUIRED") => {
+            format!("Google 需要完成年龄验证后才能使用反重力（{}）", err.message)
+        }
         Some("VALIDATION_REQUIRED") => {
             format!("Google 需要验证此账号后才能查询额度（{}）", err.message)
         }
@@ -2680,7 +2827,24 @@ pub(crate) fn classify_antigravity_health(
                         None => u.to_string(),
                     });
 
-                if code.eq_ignore_ascii_case("VALIDATION_REQUIRED") || vurl.is_some() {
+                if is_age_verification_signal(
+                    Some(code),
+                    msg.as_deref().unwrap_or(""),
+                    vurl.as_deref(),
+                ) {
+                    let age_url = vurl.unwrap_or_else(|| {
+                        let base_url = "https://myaccount.google.com/age-verification";
+                        match email {
+                            Some(em) => format_google_validation_url(base_url, em),
+                            None => base_url.to_string(),
+                        }
+                    });
+                    verify_hit = Some((
+                        "AGE_VERIFICATION_REQUIRED".to_string(),
+                        msg,
+                        Some(age_url),
+                    ));
+                } else if code.eq_ignore_ascii_case("VALIDATION_REQUIRED") || vurl.is_some() {
                     verify_hit = Some((
                         if code.is_empty() {
                             "VALIDATION_REQUIRED".to_string()
@@ -2879,11 +3043,369 @@ async fn try_onboard_user(
     None
 }
 
+fn random_6_alnum() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut buf = [0u8; 6];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf.iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// 按 1-Token 推理预检优先级将已解析的错误归类为对应预检结果（严格区分封禁/年龄验证/地区受限/资格受限/未知错误）
+fn classify_preflight_error(
+    parsed: &GoogleApiError,
+    email_hint: Option<&str>,
+    model: &str,
+    from_sse_200: bool,
+) -> Option<InferencePreflightResult> {
+    // 1. 年龄验证最高优先级
+    if is_age_verification_signal(
+        parsed.reason.as_deref(),
+        &parsed.message,
+        parsed.validation_url.as_deref(),
+    ) {
+        let action_url = parsed.validation_url.clone().or_else(|| {
+            let base = "https://myaccount.google.com/age-verification";
+            Some(match email_hint {
+                Some(em) => format_google_validation_url(base, em),
+                None => base.to_string(),
+            })
+        });
+        return Some(InferencePreflightResult {
+            status: "age_verify".to_string(),
+            reason_code: Some("AGE_VERIFICATION_REQUIRED".to_string()),
+            message: Some(format_google_api_error_message(parsed)),
+            action_url,
+            model_used: Some(model.to_string()),
+        });
+    }
+    // 2. 订阅许可缺失（Free 号无许可，不判封禁）
+    if is_subscription_license_error(parsed.reason.as_deref(), &parsed.message) {
+        return Some(InferencePreflightResult {
+            status: "subscription_required".to_string(),
+            reason_code: Some("SUBSCRIPTION_REQUIRED".to_string()),
+            message: Some(format_google_api_error_message(parsed)),
+            action_url: None,
+            model_used: Some(model.to_string()),
+        });
+    }
+    // 3. 明确封禁 / ToS 违规 / 申诉链接
+    let is_tos = parsed.reason.as_deref().is_some_and(|r| {
+        r.eq_ignore_ascii_case("TOS_VIOLATION") || r.eq_ignore_ascii_case("TERMS_OF_SERVICE")
+    });
+    if is_ban_error(parsed) || is_tos || parsed.appeal_url.is_some() {
+        return Some(InferencePreflightResult {
+            status: "banned".to_string(),
+            reason_code: parsed
+                .reason
+                .clone()
+                .or_else(|| parsed.status_name.clone())
+                .or_else(|| Some("ACCOUNT_DISABLED".to_string())),
+            message: Some(format_google_api_error_message(parsed)),
+            action_url: parsed
+                .appeal_url
+                .clone()
+                .or_else(|| Some("https://antigravity.google.com/appeal".to_string())),
+            model_used: Some(model.to_string()),
+        });
+    }
+    // 4. 需账号验证
+    if is_verify_error(parsed) || parsed.validation_url.is_some() {
+        return Some(InferencePreflightResult {
+            status: "verify_required".to_string(),
+            reason_code: parsed
+                .reason
+                .clone()
+                .or_else(|| Some("VALIDATION_REQUIRED".to_string())),
+            message: Some(format_google_api_error_message(parsed)),
+            action_url: parsed.validation_url.clone(),
+            model_used: Some(model.to_string()),
+        });
+    }
+    // 4.5 地区受限 / 资格受限（严禁误判为封禁，不设 appeal_url）
+    let lower_msg = parsed.message.to_ascii_lowercase();
+    let is_region_blocked = parsed.reason.as_deref().is_some_and(is_region_reason_code)
+        || parsed
+            .status_name
+            .as_deref()
+            .is_some_and(is_region_reason_code)
+        || lower_msg.contains("unsupported location")
+        || lower_msg.contains("not available in your country")
+        || lower_msg.contains("not available in your region")
+        || lower_msg.contains("country is not supported")
+        || lower_msg.contains("region is not supported")
+        || lower_msg.contains("geo restricted")
+        || lower_msg.contains("location is not supported");
+    if is_region_blocked {
+        return Some(InferencePreflightResult {
+            status: "region_blocked".to_string(),
+            reason_code: parsed
+                .reason
+                .clone()
+                .or_else(|| Some("UNSUPPORTED_LOCATION".to_string())),
+            message: Some("当前地区或代理出口 IP 不支持反重力（非封禁）".to_string()),
+            action_url: None,
+            model_used: Some(model.to_string()),
+        });
+    }
+
+    let is_ineligible = parsed.reason.as_deref().is_some_and(is_ineligible_reason_code)
+        || parsed
+            .status_name
+            .as_deref()
+            .is_some_and(is_ineligible_reason_code)
+        || lower_msg.contains("workspace is not supported")
+        || lower_msg.contains("workspace not supported")
+        || lower_msg.contains("not eligible");
+    if is_ineligible {
+        return Some(InferencePreflightResult {
+            status: "ineligible".to_string(),
+            reason_code: parsed
+                .reason
+                .clone()
+                .or_else(|| parsed.status_name.clone())
+                .or_else(|| Some("INELIGIBLE".to_string())),
+            message: Some(format_google_api_error_message(parsed)),
+            action_url: None,
+            model_used: Some(model.to_string()),
+        });
+    }
+
+    if from_sse_200 {
+        return None;
+    }
+
+    // 5. 其余未明确归类的 403 兜底为 error（严禁伪造 banned 与 appeal_url）
+    Some(InferencePreflightResult {
+        status: "error".to_string(),
+        reason_code: parsed
+            .reason
+            .clone()
+            .or_else(|| parsed.status_name.clone())
+            .or_else(|| Some("FORBIDDEN".to_string())),
+        message: Some(format_google_api_error_message(parsed)),
+        action_url: None,
+        model_used: Some(model.to_string()),
+    })
+}
+
+/// 从 200 SSE 首块中提取嵌入的 JSON error（如有）
+fn extract_sse_chunk_error_json(chunk_text: &str) -> Option<String> {
+    let trimmed = chunk_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("\"candidates\"") || trimmed.contains("\"response\"") {
+        return None;
+    }
+    if !trimmed.contains("\"error\"") {
+        return None;
+    }
+    // 优先尝试逐行剥离 `data:` 前缀解析 JSON
+    let mut joined_data = String::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let candidate = l.strip_prefix("data:").map(str::trim).unwrap_or(l);
+        if candidate.is_empty() || candidate == "[DONE]" {
+            continue;
+        }
+        if candidate.contains("\"error\"") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+                if v.get("error").is_some() {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        joined_data.push_str(candidate);
+    }
+    if !joined_data.is_empty() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&joined_data) {
+            if v.get("error").is_some() {
+                return Some(joined_data);
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// 1-Token 推理验封预检：绕过仅查配额端点可能漏判隐性封禁/年龄验证的问题
+pub async fn run_antigravity_inference_preflight(
+    client: &reqwest::Client,
+    access_token: &str,
+    effective_base: &str,
+    effective_project_id: Option<&str>,
+    email_hint: Option<&str>,
+) -> InferencePreflightResult {
+    let url = format!(
+        "{}/{}",
+        effective_base.trim_end_matches('/'),
+        STREAM_GENERATE_CONTENT_PATH
+    );
+    let clean_project = valid_cloud_code_project_id(effective_project_id);
+    let mut last_error_msg: Option<String> = None;
+
+    for model in PREFLIGHT_CANDIDATE_MODELS {
+        let unix_ms = Utc::now().timestamp_millis();
+        let req_id = format!("req_{}_{}", unix_ms, random_6_alnum());
+        let sess_id = format!("sess_{}_{}", unix_ms, random_6_alnum());
+
+        let mut payload = serde_json::json!({
+            "requestId": req_id,
+            "model": model,
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "request": {
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                "session_id": sess_id,
+                "systemInstruction": {
+                    "parts": [{ "text": "You are Antigravity, a powerful agentic AI coding assistant." }]
+                },
+                "generationConfig": { "temperature": 0, "maxOutputTokens": 1 }
+            }
+        });
+        if let Some(proj) = clean_project {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "project".to_string(),
+                    serde_json::Value::String(proj.to_string()),
+                );
+            }
+        }
+
+        let mut resp = match client
+            .post(&url)
+            .timeout(PREFLIGHT_TIMEOUT)
+            .bearer_auth(access_token)
+            .header(reqwest::header::USER_AGENT, PREFLIGHT_USER_AGENT)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return InferencePreflightResult {
+                    status: "error".to_string(),
+                    reason_code: Some(if e.is_timeout() {
+                        "PREFLIGHT_TIMEOUT".to_string()
+                    } else {
+                        "PREFLIGHT_NETWORK_ERROR".to_string()
+                    }),
+                    message: Some(format!("1-Token 推理预检请求失败：{}", e)),
+                    action_url: None,
+                    model_used: Some((*model).to_string()),
+                };
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            // 抽查首块 SSE 响应，防止 HTTP 200 流首段内嵌封禁/年龄验证/地区受限 JSON error 被漏判；
+            // 绝不消费整个长流，首块正常或 4s 超时直接返回 passed 并丢弃连接。
+            if let Ok(Ok(Some(chunk))) =
+                tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await
+            {
+                let chunk_text = String::from_utf8_lossy(&chunk);
+                if let Some(err_json) = extract_sse_chunk_error_json(&chunk_text) {
+                    let err_code = serde_json::from_str::<serde_json::Value>(&err_json)
+                        .ok()
+                        .and_then(|v| v.get("error")?.get("code")?.as_u64())
+                        .map(|c| c as u16)
+                        .unwrap_or(403);
+                    if err_code == 401 {
+                        return InferencePreflightResult {
+                            status: "auth_expired".to_string(),
+                            reason_code: Some("UNAUTHORIZED".to_string()),
+                            message: Some("OAuth 授权已失效或被撤销，请重新授权".to_string()),
+                            action_url: None,
+                            model_used: Some((*model).to_string()),
+                        };
+                    }
+                    let parsed = parse_google_api_error(err_code, &err_json, email_hint);
+                    if let Some(classified) =
+                        classify_preflight_error(&parsed, email_hint, model, true)
+                    {
+                        return classified;
+                    }
+                }
+            }
+            return InferencePreflightResult {
+                status: "passed".to_string(),
+                reason_code: None,
+                message: None,
+                action_url: None,
+                model_used: Some((*model).to_string()),
+            };
+        }
+
+        let code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+
+        if code == 401 {
+            return InferencePreflightResult {
+                status: "auth_expired".to_string(),
+                reason_code: Some("UNAUTHORIZED".to_string()),
+                message: Some("OAuth 授权已失效或被撤销，请重新授权".to_string()),
+                action_url: None,
+                model_used: Some((*model).to_string()),
+            };
+        }
+
+        if code == 403 {
+            let parsed = parse_google_api_error(403, &body, email_hint);
+            if let Some(classified) = classify_preflight_error(&parsed, email_hint, model, false) {
+                return classified;
+            }
+        }
+
+        if code == 429 {
+            return InferencePreflightResult {
+                status: "rate_limited".to_string(),
+                reason_code: Some("RESOURCE_EXHAUSTED".to_string()),
+                message: Some("推理接口暂时限流冷却（429），非封禁".to_string()),
+                action_url: None,
+                model_used: Some((*model).to_string()),
+            };
+        }
+
+        if code == 400 || code == 404 {
+            let parsed = parse_google_api_error(code, &body, email_hint);
+            last_error_msg = Some(format!(
+                "模型 {} 返回 HTTP {}：{}",
+                model, code, parsed.message
+            ));
+            continue;
+        }
+
+        let parsed = parse_google_api_error(code, &body, email_hint);
+        return InferencePreflightResult {
+            status: "error".to_string(),
+            reason_code: parsed
+                .reason
+                .clone()
+                .or_else(|| Some(format!("HTTP_{}", code))),
+            message: Some(format_google_api_error_message(&parsed)),
+            action_url: None,
+            model_used: Some((*model).to_string()),
+        };
+    }
+
+    InferencePreflightResult {
+        status: "error".to_string(),
+        reason_code: Some("PREFLIGHT_MODELS_UNAVAILABLE".to_string()),
+        message: last_error_msg.or_else(|| Some("所有候选预检模型均不可用".to_string())),
+        action_url: None,
+        model_used: None,
+    }
+}
+
 async fn probe_gemini_cloud_code_inner(
     client: &reqwest::Client,
     p: &AiOAuthProvider,
     current: &mut StoredOAuthTokens,
     checked_at: &str,
+    run_preflight: bool,
 ) -> CloudCodeProbeOutcome {
     let ide_version = resolve_cloud_code_ide_version(detect_local_antigravity_version().as_deref());
     let load_ua = build_load_code_assist_user_agent(&ide_version);
@@ -2947,6 +3469,7 @@ async fn probe_gemini_cloud_code_inner(
                         detected_tier_name: None,
                         detected_credits: None,
                         health: classify_refresh_error_health(&e),
+                        preflight_status: None,
                         checked_at: checked_at.to_string(),
                     };
                 }
@@ -3094,6 +3617,7 @@ async fn probe_gemini_cloud_code_inner(
                     detected_tier_name,
                     detected_credits,
                     health,
+                    preflight_status: None,
                     checked_at: checked_at.to_string(),
                 };
             }
@@ -3117,6 +3641,7 @@ async fn probe_gemini_cloud_code_inner(
                         detected_tier_name,
                         detected_credits,
                         health: classify_refresh_error_health(&e),
+                        preflight_status: None,
                         checked_at: checked_at.to_string(),
                     };
                 }
@@ -3142,6 +3667,7 @@ async fn probe_gemini_cloud_code_inner(
                     detected_tier_name,
                     detected_credits,
                     health,
+                    preflight_status: None,
                     checked_at: checked_at.to_string(),
                 };
             }
@@ -3227,6 +3753,7 @@ async fn probe_gemini_cloud_code_inner(
             detected_tier_name,
             detected_credits,
             health,
+            preflight_status: None,
             checked_at: checked_at.to_string(),
         };
     }
@@ -3243,7 +3770,7 @@ async fn probe_gemini_cloud_code_inner(
     }
 
     let has_usable_models = !norm.windows.is_empty();
-    let health = classify_antigravity_health(
+    let mut health = classify_antigravity_health(
         load_profile.as_ref(),
         load_error.as_ref(),
         models_error.as_ref(),
@@ -3281,6 +3808,7 @@ async fn probe_gemini_cloud_code_inner(
                 detected_tier_name,
                 detected_credits,
                 health: adjusted_health,
+                preflight_status: None,
                 checked_at: checked_at.to_string(),
             };
         }
@@ -3292,8 +3820,70 @@ async fn probe_gemini_cloud_code_inner(
                 detected_tier_name,
                 detected_credits,
                 health,
+                preflight_status: None,
                 checked_at: checked_at.to_string(),
             };
+        }
+    }
+
+    let mut preflight_status: Option<String> = None;
+    if run_preflight && health.status == "normal" {
+        let pf = run_antigravity_inference_preflight(
+            client,
+            &current.access_token,
+            &effective_base,
+            effective_project_id.as_deref(),
+            email_hint.as_deref(),
+        )
+        .await;
+        preflight_status = Some(pf.status.clone());
+        match pf.status.as_str() {
+            "banned" => {
+                health = AntigravityHealth {
+                    status: "banned".to_string(),
+                    reason_code: pf.reason_code,
+                    message: pf.message,
+                    action_url: pf.action_url,
+                };
+            }
+            "age_verify" | "verify_required" => {
+                health = AntigravityHealth {
+                    status: "verify_required".to_string(),
+                    reason_code: pf.reason_code,
+                    message: pf.message,
+                    action_url: pf.action_url,
+                };
+            }
+            "auth_expired" => {
+                health = AntigravityHealth {
+                    status: "token_revoked".to_string(),
+                    reason_code: pf.reason_code.or_else(|| Some("UNAUTHORIZED".to_string())),
+                    message: pf.message,
+                    action_url: None,
+                };
+            }
+            "region_blocked" => {
+                health = AntigravityHealth {
+                    status: "region_blocked".to_string(),
+                    reason_code: pf
+                        .reason_code
+                        .or_else(|| Some("UNSUPPORTED_LOCATION".to_string())),
+                    message: pf.message,
+                    action_url: None,
+                };
+            }
+            "ineligible" => {
+                health = AntigravityHealth {
+                    status: "ineligible".to_string(),
+                    reason_code: pf.reason_code.or_else(|| Some("INELIGIBLE".to_string())),
+                    message: pf.message,
+                    action_url: None,
+                };
+            }
+            "error" => {
+                // 未明确归类的预检错误保持原 health.status 不变，仅记录 preflight_status = Some("error")
+            }
+            _ => {}
         }
     }
 
@@ -3304,6 +3894,7 @@ async fn probe_gemini_cloud_code_inner(
         detected_tier_name,
         detected_credits,
         health,
+        preflight_status,
         checked_at: checked_at.to_string(),
     }
 }
@@ -3314,15 +3905,17 @@ async fn fetch_gemini_cloud_code_usage(
     current: &mut StoredOAuthTokens,
     checked_at: &str,
 ) -> Result<NormalizedUsage, String> {
-    probe_gemini_cloud_code_inner(client, p, current, checked_at)
+    probe_gemini_cloud_code_inner(client, p, current, checked_at, false)
         .await
         .usage
 }
 
-/// 公开的 Gemini / Antigravity 完整探针（同时返回用量、四档权益与反重力 7 态健康结果）
-pub async fn fetch_gemini_cloud_code_with_outcome(
+/// 公开的 Gemini / Antigravity 完整探针（支持强刷 Token 与可选 1-Token 推理验封预检）
+pub async fn fetch_gemini_cloud_code_with_options(
     tokens: StoredOAuthTokens,
     gemini_override: Option<&GeminiOAuthOverride>,
+    force_refresh: bool,
+    run_preflight: bool,
 ) -> (StoredOAuthTokens, CloudCodeProbeOutcome) {
     let checked_at = Utc::now().to_rfc3339();
     let p = match get_provider_with_override("gemini", gemini_override) {
@@ -3342,6 +3935,7 @@ pub async fn fetch_gemini_cloud_code_with_outcome(
                         message: Some(e),
                         action_url: None,
                     },
+                    preflight_status: None,
                     checked_at,
                 },
             );
@@ -3369,6 +3963,7 @@ pub async fn fetch_gemini_cloud_code_with_outcome(
                         message: Some(msg),
                         action_url: None,
                     },
+                    preflight_status: None,
                     checked_at,
                 },
             );
@@ -3376,11 +3971,17 @@ pub async fn fetch_gemini_cloud_code_with_outcome(
     };
 
     let mut current = tokens;
-    let needs_refresh = DateTime::parse_from_rfc3339(&current.token_expires_at)
-        .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
-        .unwrap_or(true);
+    let has_refresh_token = current
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let needs_refresh = force_refresh
+        || DateTime::parse_from_rfc3339(&current.token_expires_at)
+            .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
+            .unwrap_or(true);
 
-    if needs_refresh && current.refresh_token.is_some() {
+    if needs_refresh && has_refresh_token {
         match refresh_oauth_tokens(&client, "gemini", &p, &current).await {
             Ok(updated) => current = updated,
             Err(e) => {
@@ -3393,6 +3994,7 @@ pub async fn fetch_gemini_cloud_code_with_outcome(
                         detected_tier_name: None,
                         detected_credits: None,
                         health: classify_refresh_error_health(&e),
+                        preflight_status: None,
                         checked_at,
                     },
                 );
@@ -3400,8 +4002,17 @@ pub async fn fetch_gemini_cloud_code_with_outcome(
         }
     }
 
-    let outcome = probe_gemini_cloud_code_inner(&client, &p, &mut current, &checked_at).await;
+    let outcome =
+        probe_gemini_cloud_code_inner(&client, &p, &mut current, &checked_at, run_preflight).await;
     (current, outcome)
+}
+
+/// 公开的 Gemini / Antigravity 完整探针（同时返回用量、四档权益与反重力 7 态健康结果，默认开启 1-Token 验封）
+pub async fn fetch_gemini_cloud_code_with_outcome(
+    tokens: StoredOAuthTokens,
+    gemini_override: Option<&GeminiOAuthOverride>,
+) -> (StoredOAuthTokens, CloudCodeProbeOutcome) {
+    fetch_gemini_cloud_code_with_options(tokens, gemini_override, false, true).await
 }
 
 pub(crate) async fn refresh_oauth_tokens(
@@ -3461,11 +4072,13 @@ pub(crate) async fn refresh_oauth_tokens(
         refresh_token: new_tokens
             .get("refresh_token")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .or_else(|| current.refresh_token.clone()),
         id_token: new_tokens
             .get("id_token")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .or_else(|| current.id_token.clone()),
         token_expires_at: (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339(),
@@ -3732,7 +4345,7 @@ mod tests {
         let saved = save_gemini_oauth_config(
             &conn,
             &GeminiOAuthConfigInput {
-                client_id: Some("1234567890-abcdef.apps.googleusercontent.com".to_string()),
+                client_id: Some("demo-local-client.apps.googleusercontent.com".to_string()),
                 client_secret: Some("test-local-sec".to_string()),
                 raw_json: None,
                 clear: None,

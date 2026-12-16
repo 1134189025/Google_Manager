@@ -366,8 +366,21 @@ pub async fn open_account_browser(
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
-    if browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+    let profile_key = browser::profile_key(&email);
+    if browser_coord.is_profile_probing(&profile_key) {
         return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
+    }
+    if browser_coord.is_profile_automated(&profile_key) {
+        if let Some(pid) = browser_coord.get_active_pid(&profile_key) {
+            let focused = run_blocking(move || browser::focus_browser_window(pid)).await?;
+            if focused {
+                return Ok(browser::OpenBrowserResult {
+                    action: "focused".to_string(),
+                    first_launch: false,
+                });
+            }
+        }
+        return Err("该账号正在执行浏览器自动化任务，请在「自动化任务中心」操作".to_string());
     }
     run_blocking(move || {
         let browser_path = browser::effective_browser(&settings);
@@ -393,8 +406,12 @@ pub async fn open_account_browser_url(
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
-    if browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+    let profile_key = browser::profile_key(&email);
+    if browser_coord.is_profile_probing(&profile_key) {
         return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
+    }
+    if browser_coord.is_profile_automated(&profile_key) {
+        return Err("该账号正在执行浏览器自动化任务，请待任务完成后或前往「自动化任务中心」操作".to_string());
     }
     run_blocking(move || {
         let browser_path = browser::effective_browser(&settings);
@@ -447,7 +464,8 @@ pub async fn clear_browser_cache(
         };
         (root, emails)
     };
-    let probing_keys = browser_coord.active_profile_keys();
+    let mut busy_keys = browser_coord.active_profile_keys();
+    busy_keys.extend(browser_coord.automated_profile_keys());
     run_blocking(move || {
         let dirs = match emails {
             Some(emails) => emails
@@ -457,11 +475,11 @@ pub async fn clear_browser_cache(
             None => browser::list_profile_dirs(&root),
         };
         browser::clear_profiles_cache(&dirs, |dir| {
-            let key_probing = dir
+            let key_busy = dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|k| probing_keys.contains(k));
-            key_probing || browser::is_running(dir)
+                .is_some_and(|k| busy_keys.contains(k));
+            key_busy || browser::is_running(dir)
         })
     })
     .await
@@ -563,6 +581,19 @@ pub async fn reset_browser_profiles(
         };
         (root, emails)
     };
+
+    let automated_keys = browser_coord.automated_profile_keys();
+    if !automated_keys.is_empty() {
+        let conflict = match &emails {
+            Some(list) => list
+                .iter()
+                .any(|em| automated_keys.contains(&browser::profile_key(em))),
+            None => true,
+        };
+        if conflict {
+            return Err("目标账号正在执行浏览器自动化任务，请等待任务完成后再重置".to_string());
+        }
+    }
 
     let probing_keys = browser_coord.active_profile_keys();
     if !probing_keys.is_empty() {

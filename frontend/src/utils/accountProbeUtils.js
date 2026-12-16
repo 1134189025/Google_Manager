@@ -108,9 +108,118 @@ export function formatProbeSourceLabel(source) {
             return 'Cloud Code OAuth';
         case 'ai_subscription_sync':
             return 'AI 订阅同步';
+        case 'membership_probe':
+            return 'Google One / 家庭组';
+        case 'browser_automation':
+            return '自动化浏览器';
         default:
             return source || '-';
     }
+}
+
+export function formatFamilyRoleLabel(role) {
+    switch (String(role || '').trim().toLowerCase()) {
+        case 'manager':
+            return '家主';
+        case 'parent':
+            return '家长';
+        case 'member':
+            return '家庭成员';
+        case 'solo':
+            return '独立账号';
+        case 'pending_invitation':
+            return '待接受邀请';
+        default:
+            return role ? String(role) : '';
+    }
+}
+
+export function formatPreflightStatusLabel(status) {
+    switch (String(status || '').trim().toLowerCase()) {
+        case 'passed':
+            return '推理通过';
+        case 'banned':
+            return '推理封禁';
+        case 'verify_required':
+            return '需账号验证';
+        case 'age_verify':
+            return '需年龄验证';
+        case 'rate_limited':
+            return '配额冷却';
+        case 'subscription_required':
+            return '未订阅';
+        case 'skipped':
+            return '已跳过';
+        default:
+            return status ? String(status) : '';
+    }
+}
+
+export function formatBrowserLoginStatusLabel(status) {
+    switch (String(status || '').trim().toLowerCase()) {
+        case 'logged_in':
+            return '已登录';
+        case 'not_logged_in':
+            return '未登录';
+        case 'mismatch':
+            return '账号不匹配';
+        case 'needs_human':
+            return '需人工验证';
+        case 'unknown':
+            return '未知';
+        default:
+            return '';
+    }
+}
+
+export function formatAutomationHumanReason(reason) {
+    switch (String(reason || '').trim().toLowerCase()) {
+        case 'captcha':
+            return '需要完成人机图形验证码';
+        case 'phone_verify':
+            return '需要手机短信或设备验证';
+        case 'recovery_verify':
+            return '需要辅助邮箱安全确认';
+        case 'password_error':
+            return '密码错误，请核对后手动输入';
+        case 'password_missing':
+            return '未配置账号密码，请手动输入登录';
+        case 'totp_error':
+            return '2FA 验证码校验失败，请手动核对';
+        case 'totp_missing':
+            return '账号开启了 2FA 但未配置密钥，请手动输入验证码';
+        case 'browser_not_secure':
+            return 'Google 提示浏览器安全风控，请手动重试或切换网络';
+        case 'oauth_manual':
+            return '请在浏览器窗口中手动点击允许完成 OAuth 授权';
+        case 'account_disabled':
+            return '账号已被 Google 停用或风控限制';
+        case 'unknown_challenge':
+            return '触发未知安全验证，请查看浏览器窗口完成操作';
+        default:
+            return reason ? String(reason) : '需要人工在浏览器中完成验证';
+    }
+}
+
+export const AUTOMATION_ITEM_STATUS_META = {
+    pending: { label: '排队中', tone: 'muted', spinning: false },
+    launching: { label: '启动浏览器', tone: 'running', spinning: true },
+    logging_in: { label: '自动登录中', tone: 'running', spinning: true },
+    waiting_human: { label: '待人工验证', tone: 'human', spinning: false },
+    resuming: { label: '恢复接续中', tone: 'running', spinning: true },
+    oauth: { label: '自动授权 OAuth', tone: 'running', spinning: true },
+    probing_antigravity: { label: '反重力验封中', tone: 'running', spinning: true },
+    probing_membership: { label: '扫描会员/家庭组', tone: 'running', spinning: true },
+    probing_colab: { label: '采集 Colab CU', tone: 'running', spinning: true },
+    succeeded: { label: '已完成', tone: 'success', spinning: false },
+    skipped: { label: '已跳过', tone: 'muted', spinning: false },
+    failed: { label: '失败', tone: 'error', spinning: false },
+    cancelled: { label: '已取消', tone: 'muted', spinning: false },
+};
+
+export function getAutomationItemStatusMeta(status) {
+    const key = String(status || 'pending').trim().toLowerCase();
+    return AUTOMATION_ITEM_STATUS_META[key] || { label: key || '未知', tone: 'muted', spinning: false };
 }
 
 export const PROBE_QUICK_FILTERS = [

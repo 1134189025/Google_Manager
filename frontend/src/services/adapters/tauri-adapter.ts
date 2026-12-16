@@ -67,6 +67,10 @@ import type {
   AccountOAuthProviderId,
   ColabOAuthConfigView,
   ColabOAuthConfigInput,
+  AutomationSettings,
+  AutomationSettingsInput,
+  StartAutomationJobRequest,
+  AutomationJobSnapshot,
 } from '../types';
 import { snakeToCamel, camelToSnake } from '../utils';
 
@@ -126,6 +130,12 @@ export class TauriAdapter implements ApiAdapter {
       createdAt: currentAccount.createdAt,
       updatedAt: currentAccount.updatedAt,
     };
+  }
+
+  // 获取单个账号
+  async getAccountById(id: number): Promise<Account | null> {
+    const raw = await this.invokeCommand<any>('get_account_by_id', { id });
+    return raw ? snakeToCamel<Account>(raw) : null;
   }
 
   async getAccounts(search?: string): Promise<Account[]> {
@@ -969,6 +979,58 @@ export class TauriAdapter implements ApiAdapter {
       locked,
     });
     return snakeToCamel<AccountProbe>(result);
+  }
+
+  // ─── 账号独立浏览器自动化 ────────────────────────────────────────
+
+  async getAutomationSettings(): Promise<AutomationSettings> {
+    const result = await this.invokeCommand<any>('get_automation_settings');
+    return snakeToCamel<AutomationSettings>(result || {});
+  }
+
+  async saveAutomationSettings(settings: AutomationSettingsInput): Promise<AutomationSettings> {
+    const result = await this.invokeCommand<any>('save_automation_settings', { settings });
+    return snakeToCamel<AutomationSettings>(result || {});
+  }
+
+  async startAutomationJob(request: StartAutomationJobRequest): Promise<AutomationJobSnapshot> {
+    const result = await this.invokeCommand<any>('start_automation_job', { request });
+    return snakeToCamel<AutomationJobSnapshot>(result || {});
+  }
+
+  async getAutomationJobState(): Promise<AutomationJobSnapshot | null> {
+    const result = await this.invokeCommand<any>('get_automation_job_state');
+    return result ? snakeToCamel<AutomationJobSnapshot>(result) : null;
+  }
+
+  async pauseAutomationJob(): Promise<AutomationJobSnapshot | null> {
+    const result = await this.invokeCommand<any>('pause_automation_job');
+    return result ? snakeToCamel<AutomationJobSnapshot>(result) : null;
+  }
+
+  async resumeAutomationJob(): Promise<AutomationJobSnapshot | null> {
+    const result = await this.invokeCommand<any>('resume_automation_job');
+    return result ? snakeToCamel<AutomationJobSnapshot>(result) : null;
+  }
+
+  async stopAutomationJob(): Promise<AutomationJobSnapshot | null> {
+    const result = await this.invokeCommand<any>('stop_automation_job');
+    return result ? snakeToCamel<AutomationJobSnapshot>(result) : null;
+  }
+
+  async focusAutomationWindow(accountId: number): Promise<boolean> {
+    const result = await this.invokeCommand<boolean>('focus_automation_window', { accountId });
+    return Boolean(result);
+  }
+
+  async scanResumeAutomationItem(accountId: number): Promise<boolean> {
+    const result = await this.invokeCommand<boolean>('scan_resume_automation_item', { accountId });
+    return Boolean(result);
+  }
+
+  async skipAutomationItem(accountId: number): Promise<boolean> {
+    const result = await this.invokeCommand<boolean>('skip_automation_item', { accountId });
+    return Boolean(result);
   }
 }
 

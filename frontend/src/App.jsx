@@ -89,6 +89,7 @@ const AppShell = () => {
 
     const [view, setView] = useState('home');
     const [accounts, setAccounts] = useState([]);
+    const [allKnownAccountsById, setAllKnownAccountsById] = useState({});
     const [search, setSearch] = useState('');
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [groupFilter, setGroupFilter] = useState(null);
@@ -338,6 +339,22 @@ const AppShell = () => {
             const data = await api.getAccounts(searchValue);
             if (requestId !== latestLoadRequestIdRef.current) return;
             setAccounts(data);
+            const list = Array.isArray(data) ? data : [];
+            const hasSearch = Boolean(String(searchValue ?? '').trim());
+            setAllKnownAccountsById((prev) => {
+                if (!hasSearch) {
+                    const next = {};
+                    for (const acc of list) {
+                        if (acc && acc.id != null) next[acc.id] = acc;
+                    }
+                    return next;
+                }
+                const next = { ...prev };
+                for (const acc of list) {
+                    if (acc && acc.id != null) next[acc.id] = acc;
+                }
+                return next;
+            });
         } catch (error) {
             if (requestId !== latestLoadRequestIdRef.current) return;
             console.error('加载账号失败:', error);
@@ -636,6 +653,9 @@ const AppShell = () => {
                 setAccounts(prev => prev.map(acc =>
                     acc.id === id ? result.data : acc
                 ));
+                if (result.data && result.data.id != null) {
+                    setAllKnownAccountsById(prev => ({ ...prev, [result.data.id]: result.data }));
+                }
                 bumpProbeVersion();
             } else {
                 showNotification(result.message || '切换状态失败', 'error');
@@ -657,6 +677,12 @@ const AppShell = () => {
                     setDeletedAccounts([accountToDelete]);
                 }
                 setAccounts(prevAccounts => prevAccounts.filter(acc => acc.id !== id));
+                setAllKnownAccountsById(prev => {
+                    if (!(id in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[id];
+                    return next;
+                });
                 setTimeout(() => showNotification('账号已删除', 'success', { allowUndo: Boolean(accountToDelete) }), 0);
             } else {
                 showNotification(result.message || '删除失败', 'error');
@@ -694,6 +720,9 @@ const AppShell = () => {
                 setAccounts(accounts.map(acc =>
                     acc.id === editingAccount.id ? result.data : acc
                 ));
+                if (result.data && result.data.id != null) {
+                    setAllKnownAccountsById(prev => ({ ...prev, [result.data.id]: result.data }));
+                }
                 if (prevEmail !== nextEmail || statusChanged) {
                     bumpProbeVersion();
                 }
@@ -769,6 +798,9 @@ const AppShell = () => {
                 setAccounts(prevAccounts =>
                     prevAccounts.map(acc => (acc.id === id ? updatedAccount : acc))
                 );
+                if (updatedAccount && updatedAccount.id != null) {
+                    setAllKnownAccountsById(prev => ({ ...prev, [updatedAccount.id]: updatedAccount }));
+                }
                 if (field === 'email') {
                     bumpProbeVersion();
                 }
@@ -812,6 +844,9 @@ const AppShell = () => {
                 setAccounts(prevAccounts =>
                     prevAccounts.map(acc => (acc.id === id ? updatedAccount : acc))
                 );
+                if (updatedAccount && updatedAccount.id != null) {
+                    setAllKnownAccountsById(prev => ({ ...prev, [updatedAccount.id]: updatedAccount }));
+                }
                 if (Object.prototype.hasOwnProperty.call(payload, 'email')) {
                     bumpProbeVersion();
                 }
@@ -852,6 +887,13 @@ const AppShell = () => {
             setAccounts(prevAccounts =>
                 prevAccounts.filter(acc => !successfulIds.includes(acc.id))
             );
+            setAllKnownAccountsById(prev => {
+                const next = { ...prev };
+                for (const id of successfulIds) {
+                    delete next[id];
+                }
+                return next;
+            });
             setTimeout(() => showNotification(`已删除 ${successfulIds.length} 个账号`, 'success', { allowUndo: deletedItems.length > 0 }), 0);
         }
 
@@ -984,6 +1026,7 @@ const AppShell = () => {
                             <AccountListView
                                 accounts={filteredAccounts}
                                 allAccounts={accounts}
+                                knownAccountsById={allKnownAccountsById}
                                 accountCategories={accountCategories}
                                 onCreateCategory={handleCreateAccountCategory}
                                 onUpdateCategory={handleUpdateAccountCategory}

@@ -23,7 +23,7 @@ use crate::browser;
 use crate::colab_probe::{self, ColabProbeResult};
 
 const COLAB_BROWSER_CCU_INFO_BASE_URL: &str = "https://colab.research.google.com/tun/m/ccu-info";
-const GOOGLE_LIST_ACCOUNTS_URL: &str =
+pub const GOOGLE_LIST_ACCOUNTS_URL: &str =
     "https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&mo=1&origin=https://accounts.google.com";
 const BROWSER_NOT_LOGGED_IN_ERR: &str =
     "BROWSER_NOT_LOGGED_IN:该账号独立浏览器尚未登录 Google，请先打开独立浏览器登录后重试";
@@ -53,10 +53,17 @@ const BLOCKED_RESOURCE_URLS: &[&str] = &[
     "*://play.google.com/log*",
 ];
 
-/// 全局无头浏览器探测协调器：强制并发度=1、隔离运行态检测、应用退出兜底清理
+/// 全局浏览器探测与可见自动化进程协调器：
+/// - 强制无头探测并发度 = 1
+/// - 拆分无头探测（`active_profiles`）与可见自动化窗口（`visible_automation_profiles`），
+///   使 `get_browser_statuses` 仅屏蔽无头进程而不隐藏可见自动化窗口绿灯
+/// - 应用退出兜底清理（跳过用户明确保留 `keep_open == true` 的可见窗口）
 pub struct BrowserProbeCoordinator {
     semaphore: Arc<Semaphore>,
+    /// 仅用于无头探测进程登记（`profile_key -> pid`）
     active_profiles: Arc<Mutex<HashMap<String, u32>>>,
+    /// 可见自动化浏览器进程登记（`profile_key -> (pid, keep_open_on_exit)`）
+    visible_automation_profiles: Arc<Mutex<HashMap<String, (u32, bool)>>>,
 }
 
 impl BrowserProbeCoordinator {
@@ -64,6 +71,7 @@ impl BrowserProbeCoordinator {
         Self {
             semaphore: Arc::new(Semaphore::new(1)),
             active_profiles: Arc::new(Mutex::new(HashMap::new())),
+            visible_automation_profiles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -91,8 +99,88 @@ impl BrowserProbeCoordinator {
         guard.insert(profile_key.to_string(), pid);
     }
 
+    pub fn register_visible_automation(&self, profile_key: &str, pid: u32) {
+        let mut guard = self
+            .visible_automation_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(profile_key.to_string(), (pid, false));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_visible_keep_open(&self, profile_key: &str, keep_open: bool) {
+        let mut guard = self
+            .visible_automation_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(profile_key) {
+            entry.1 = keep_open;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn unregister_visible_automation(&self, profile_key: &str) {
+        let mut guard = self
+            .visible_automation_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(profile_key);
+    }
+
+    pub fn is_profile_automated(&self, profile_key: &str) -> bool {
+        let guard = self
+            .visible_automation_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.contains_key(profile_key)
+    }
+
+    pub fn automated_profile_keys(&self) -> HashSet<String> {
+        let guard = self
+            .visible_automation_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn register_external(&self, profile_key: &str, pid: u32) {
+        self.register_visible_automation(profile_key, pid);
+    }
+
+    #[allow(dead_code)]
+    pub fn unregister_external(&self, profile_key: &str) {
+        self.unregister_visible_automation(profile_key);
+    }
+
+    pub fn get_active_pid(&self, profile_key: &str) -> Option<u32> {
+        {
+            let guard = self
+                .visible_automation_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(pid, _)) = guard.get(profile_key) {
+                return Some(pid);
+            }
+        }
+        let guard = self
+            .active_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(profile_key).copied()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_profiles_arc(&self) -> Arc<Mutex<HashMap<String, u32>>> {
+        self.active_profiles.clone()
+    }
+
+    pub(crate) fn visible_automation_arc(&self) -> Arc<Mutex<HashMap<String, (u32, bool)>>> {
+        self.visible_automation_profiles.clone()
+    }
+
     pub fn kill_all_active(&self) {
-        let pids: Vec<u32> = {
+        let mut pids: Vec<u32> = {
             let mut guard = self
                 .active_profiles
                 .lock()
@@ -101,6 +189,19 @@ impl BrowserProbeCoordinator {
             guard.clear();
             list
         };
+        {
+            let mut guard = self
+                .visible_automation_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &(pid, keep_open) in guard.values() {
+                // 跳过 keep_open == true 的用户保留窗口（只从 map 移出，绝不强杀）
+                if !keep_open {
+                    pids.push(pid);
+                }
+            }
+            guard.clear();
+        }
         for pid in pids {
             terminate_pid_best_effort(pid);
         }
@@ -109,10 +210,21 @@ impl BrowserProbeCoordinator {
 
 #[cfg(windows)]
 fn terminate_pid_best_effort(pid: u32) {
+    use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, TerminateProcess, PROCESS_TERMINATE,
     };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if !handle.is_null() {
@@ -1291,7 +1403,21 @@ fn resolve_redirect_location(base_url: &str, raw_loc: &str) -> String {
         .unwrap_or_else(|| raw_loc.to_string())
 }
 
-fn build_colab_ccu_info_url(email: &str) -> Result<String, String> {
+#[allow(dead_code)]
+pub fn build_colab_ccu_info_url(email: &str) -> String {
+    let normalized = email.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return COLAB_BROWSER_CCU_INFO_BASE_URL.to_string();
+    }
+    url::Url::parse_with_params(
+        COLAB_BROWSER_CCU_INFO_BASE_URL,
+        &[("authuser", normalized.as_str())],
+    )
+    .map(|u| u.to_string())
+    .unwrap_or_else(|_| COLAB_BROWSER_CCU_INFO_BASE_URL.to_string())
+}
+
+fn build_colab_ccu_info_url_checked(email: &str) -> Result<String, String> {
     let normalized = email.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return Err("目标账号邮箱为空，无法构造 Colab 探测地址".to_string());
@@ -1399,7 +1525,7 @@ fn map_colab_http_status_error(status: u16) -> String {
     }
 }
 
-fn canonicalize_google_email(raw: &str) -> String {
+pub fn canonicalize_google_email(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if let Some((local, domain)) = lower.split_once('@') {
         if domain == "gmail.com" || domain == "googlemail.com" {
@@ -1436,7 +1562,7 @@ fn is_active_list_account_row(row: &[serde_json::Value]) -> bool {
     parse_gaia_flag(row.get(9)) == Some(true) && parse_gaia_flag(row.get(14)) != Some(true)
 }
 
-fn verify_list_accounts_payload(raw_text: &str, target_email: &str) -> Result<String, String> {
+pub fn verify_list_accounts_payload(raw_text: &str, target_email: &str) -> Result<String, String> {
     let cleaned = colab_probe::strip_xssi_prefix(raw_text);
     let parsed: serde_json::Value = serde_json::from_str(cleaned)
         .map_err(|_| "Google 会话核验接口返回了无法识别的响应格式".to_string())?;
@@ -1735,7 +1861,7 @@ async fn execute_colab_cdp_session(
     let verified_email = verify_google_session_account(cdp, email).await?;
 
     // 步骤 2：定向探测 /tun/m/ccu-info?authuser=<url编码email>（Cookie 模式下不注入跨域自定义头）
-    let ccu_url = build_colab_ccu_info_url(&verified_email)?;
+    let ccu_url = build_colab_ccu_info_url_checked(&verified_email)?;
     cdp.clear_buffered_events();
     let nav_res = cdp
         .send_cmd("Page.navigate", serde_json::json!({ "url": ccu_url }))
@@ -2009,6 +2135,288 @@ pub async fn probe_colab_via_browser(
     }
     drop(proc_guard);
     res
+}
+
+/// 在共享 `crate::cdp::CdpClient` 上执行 `ListAccounts` 会话核验，
+/// 返回规范化后的活跃目标邮箱，或 `BROWSER_NOT_LOGGED_IN` / `BROWSER_ACCOUNT_MISMATCH`。
+#[allow(dead_code)]
+pub async fn verify_google_session_on_cdp(
+    cdp: &crate::cdp::CdpClient,
+    email: &str,
+) -> Result<String, String> {
+    let cur_url = cdp
+        .eval_string("String(location.href || '')", false)
+        .await
+        .unwrap_or_default();
+
+    let url_js = serde_json::to_string(GOOGLE_LIST_ACCOUNTS_URL)
+        .map_err(|e| format!("序列化核验地址失败: {}", e))?;
+
+    // 如果当前不在 accounts.google.com，先尝试在同源或通过导航打开 ListAccounts
+    if !is_exact_https_host(cur_url.trim(), "accounts.google.com") {
+        let nav_res = cdp
+            .send(
+                "Page.navigate",
+                serde_json::json!({ "url": GOOGLE_LIST_ACCOUNTS_URL }),
+            )
+            .await?;
+        if let Some(nav_err) = nav_res
+            .get("errorText")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("访问 Google 会话核验失败: {}", nav_err));
+        }
+
+        let nav_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < nav_deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(raw) = cdp
+                .eval_string(
+                    "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })",
+                    false,
+                )
+                .await
+            {
+                if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let u = snap.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let ready = snap.get("ready").and_then(|v| v.as_str()).unwrap_or("");
+                    let body = snap.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_exact_https_host(u, "accounts.google.com") {
+                        if !body.trim().is_empty() {
+                            if let Ok(matched) = verify_list_accounts_payload(body, email) {
+                                return Ok(matched);
+                            }
+                        }
+                        if ready == "complete" || ready == "interactive" {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_url = cdp
+        .eval_string("String(location.href || '')", false)
+        .await
+        .unwrap_or_default();
+    let final_url_trimmed = final_url.trim();
+    let final_url_lower = final_url_trimmed.to_ascii_lowercase();
+    if final_url_trimmed.is_empty()
+        || final_url_lower == "about:blank"
+        || final_url_lower.starts_with("chrome-error://")
+    {
+        return Err("未能打开 Google 会话核验页面（请检查网络或代理设置）".to_string());
+    }
+    if !is_exact_https_host(final_url_trimmed, "accounts.google.com") {
+        return Err(format!(
+            "Google 会话核验跳转到了非预期地址：{}",
+            final_url_trimmed
+        ));
+    }
+
+    let expr = format!(
+        "(async () => {{ try {{ const r = await fetch({url_js}, {{ method: 'POST', credentials: 'include', redirect: 'manual' }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
+    );
+    let raw_resp = cdp.eval_string(&expr, true).await.map_err(|_| {
+        "无法核验 Google 登录账号（请检查网络或代理设置）".to_string()
+    })?;
+    let snap: serde_json::Value = serde_json::from_str(&raw_resp)
+        .map_err(|_| "无法核验 Google 登录账号（请检查网络或代理设置）".to_string())?;
+    let fetch_err = snap
+        .get("fetchError")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !fetch_err.is_empty() {
+        return Err("无法核验 Google 登录账号（请检查网络或代理设置）".to_string());
+    }
+    let resp_type = snap.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let status = snap.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+    if resp_type == "opaqueredirect" {
+        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+    }
+    if status == 401 {
+        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+    }
+    if !(200..=299).contains(&status) {
+        if status == 0 {
+            return Err("无法核验 Google 登录账号（请检查网络或代理设置）".to_string());
+        }
+        return Err(format!("Google 会话核验接口返回 HTTP {}", status));
+    }
+    let text = snap.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    verify_list_accounts_payload(text, email)
+}
+
+/// 在已登录且通过 `ListAccounts` 校验的可见浏览器中，用后台临时标签页采集 Colab 剩余计算单元，
+/// 无论成功与否都保证用 `Target.closeTarget` 关闭该临时标签页。
+#[allow(dead_code)]
+pub async fn probe_colab_on_open_cdp(
+    main_cdp: &crate::cdp::CdpClient,
+    cdp_port: u16,
+    verified_email: &str,
+) -> Result<ColabProbeResult, String> {
+    let ccu_url = build_colab_ccu_info_url_checked(verified_email)?;
+    let checked_at = Utc::now().to_rfc3339();
+
+    let created = main_cdp
+        .send(
+            "Target.createTarget",
+            serde_json::json!({
+                "url": ccu_url,
+                "background": true
+            }),
+        )
+        .await
+        .map_err(|e| format!("创建 Colab 后台采集标签页失败: {}", e))?;
+
+    let target_id = created
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "创建 Colab 后台标签页未返回 targetId".to_string())?
+        .to_string();
+
+    let res = async {
+        probe_colab_in_target_tab(cdp_port, &target_id, &ccu_url, &checked_at).await
+    }
+    .await;
+
+    let _ = main_cdp
+        .send_with_timeout(
+            "Target.closeTarget",
+            serde_json::json!({ "targetId": target_id }),
+            Duration::from_secs(4),
+        )
+        .await;
+
+    res
+}
+
+#[allow(dead_code)]
+async fn probe_colab_in_target_tab(
+    cdp_port: u16,
+    target_id: &str,
+    ccu_url: &str,
+    checked_at: &str,
+) -> Result<ColabProbeResult, String> {
+    let ws_url = crate::cdp::wait_for_target_ws(cdp_port, target_id, Duration::from_secs(5)).await?;
+    let tab_cdp = crate::cdp::CdpClient::connect(&ws_url).await?;
+    let _ = tab_cdp.send("Page.enable", serde_json::json!({})).await;
+    let _ = tab_cdp.send("Runtime.enable", serde_json::json!({})).await;
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut final_url = String::new();
+    let mut body_text = String::new();
+
+    while Instant::now() < deadline {
+        if let Ok(raw) = tab_cdp
+            .eval_string(
+                "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })",
+                false,
+            )
+            .await
+        {
+            if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let url = snap
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let ready = snap
+                    .get("ready")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let text = snap
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                if !url.is_empty() && !url.eq_ignore_ascii_case("about:blank") {
+                    final_url = url.clone();
+                    body_text = text.clone();
+                }
+
+                if is_exact_https_host(&url, "colab.research.google.com") {
+                    if let Ok(parsed) =
+                        colab_probe::parse_colab_response_text(&text, "browser_probe", checked_at)
+                    {
+                        return Ok(parsed);
+                    }
+                    if ready == "complete" && !text.trim().is_empty() {
+                        break;
+                    }
+                } else if is_interactive_google_login_url(&url) && ready == "complete" {
+                    return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let final_url_lower = final_url.to_ascii_lowercase();
+    if final_url.is_empty()
+        || final_url_lower == "about:blank"
+        || final_url_lower.starts_with("chrome-error://")
+    {
+        return Err("未能打开 Colab 采集标签页（请检查网络或代理设置）".to_string());
+    }
+    if is_google_login_url(&final_url) {
+        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+    }
+    if !is_exact_https_host(&final_url, "colab.research.google.com") {
+        return Err(format!("Colab 页面跳转到了非预期地址：{}", final_url));
+    }
+
+    if let Ok(parsed) =
+        colab_probe::parse_colab_response_text(&body_text, "browser_probe", checked_at)
+    {
+        return Ok(parsed);
+    }
+
+    // 同源 fetch 兜底
+    let ccu_url_js = serde_json::to_string(ccu_url)
+        .map_err(|e| format!("序列化 Colab 探测地址失败: {}", e))?;
+    let expr = format!(
+        "(async () => {{ try {{ const r = await fetch({ccu_url_js}, {{ credentials: 'include', redirect: 'manual', headers: {{ 'Accept': 'application/json' }} }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
+    );
+    let txt = tab_cdp.eval_string(&expr, true).await.map_err(|_| {
+        "未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string()
+    })?;
+    let snap: serde_json::Value =
+        serde_json::from_str(&txt).unwrap_or_else(|_| serde_json::json!({}));
+    let fetch_err = snap
+        .get("fetchError")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !fetch_err.is_empty() {
+        return Err("未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string());
+    }
+    let resp_type = snap.get("type").and_then(|s| s.as_str()).unwrap_or("");
+    if resp_type == "opaqueredirect" {
+        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+    }
+    let st = snap.get("status").and_then(|s| s.as_u64()).unwrap_or(0);
+    let u = snap.get("url").and_then(|s| s.as_str()).unwrap_or("");
+    let t = snap.get("text").and_then(|s| s.as_str()).unwrap_or("");
+    if st == 401 || is_google_login_url(u) {
+        Err(map_colab_http_status_error(401))
+    } else if st == 403 {
+        Err(map_colab_http_status_error(403))
+    } else if (200..=299).contains(&st) {
+        colab_probe::parse_colab_response_text(t, "browser_probe", checked_at)
+    } else if let Some(code) = u16::try_from(st).ok().filter(|&c| c > 0) {
+        Err(map_colab_http_status_error(code))
+    } else {
+        Err("未能获取有效的 Colab 接口响应（请检查网络或代理设置）".to_string())
+    }
 }
 
 #[cfg(test)]

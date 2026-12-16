@@ -15,6 +15,8 @@ const BatchToolbar = ({
     onBatchDelete,
     onBatchClearBrowserCache,
     onBatchResetBrowser,
+    onBatchAutoLogin,
+    onBatchAutoProbe,
     onBatchProbe,
     onBatchProbeWithBrowser,
     batchProbeProgress,
@@ -152,6 +154,34 @@ const BatchToolbar = ({
                     <span>批量设置年份</span>
                 </button>
 
+                {onBatchAutoLogin && (
+                    <button
+                        type="button"
+                        onClick={onBatchAutoLogin}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="批量自动打开独立浏览器登录选中的 Google 账号"
+                    >
+                        <FluentIcon name="bot" size={15} />
+                        <span>批量自动登录</span>
+                    </button>
+                )}
+
+                {onBatchAutoProbe && (
+                    <button
+                        type="button"
+                        onClick={onBatchAutoProbe}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="批量自动登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                    >
+                        <FluentIcon name="shield" size={15} />
+                        <span>批量全自动检测</span>
+                    </button>
+                )}
+
                 {onBatchProbe && (
                     <button
                         type="button"
@@ -162,7 +192,7 @@ const BatchToolbar = ({
                         title="仅走纯 OAuth 零压力通道串行检测权益、反重力与已授权 Colab（不拉起无头浏览器）"
                     >
                         <FluentIcon name="sparkle" size={15} />
-                        <span>批量检测</span>
+                        <span>纯 OAuth 快检</span>
                     </button>
                 )}
 

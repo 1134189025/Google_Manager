@@ -13,9 +13,13 @@ import { describeSmsUrl } from '../utils/smsUtils';
 import { formatDbTimestamp } from '../utils/timeUtils';
 import { getAccountStatusMeta } from '../utils/accountStatus';
 import {
+    formatBrowserLoginStatusLabel,
     formatColabTierLabel,
     formatColabUnits,
+    formatFamilyRoleLabel,
+    formatPreflightStatusLabel,
     getAntigravityStatusMeta,
+    getAutomationItemStatusMeta,
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
 import { renderInBody } from '../utils/portal';
@@ -35,25 +39,40 @@ const BROWSER_STATUS_TITLES = {
 };
 
 /** 账号独立浏览器按钮：颜色表示配置目录状态 */
-const BrowserButton = ({ account, status, opening, resetting, disabled = false, onOpen }) => {
+const BrowserButton = ({
+    account,
+    status,
+    loginStatus = null,
+    opening,
+    resetting,
+    disabled = false,
+    automating = false,
+    onOpen,
+}) => {
     const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
     const busy = Boolean(opening || resetting || disabled);
-    const title = resetting
+    const loginLabel = formatBrowserLoginStatusLabel(loginStatus);
+    const baseTitle = resetting
         ? '正在重置浏览器…'
         : opening
             ? '正在打开浏览器…'
             : disabled
                 ? '批量操作进行中，请稍候…'
-                : BROWSER_STATUS_TITLES[browserStatus];
+                : automating
+                    ? '浏览器自动化运行中，点击聚焦当前自动化窗口'
+                    : BROWSER_STATUS_TITLES[browserStatus];
+    const title = loginLabel && !resetting && !opening && !disabled && !automating
+        ? `${baseTitle}｜上次登录态：${loginLabel}`
+        : baseTitle;
     return (
         <button
             type="button"
             onClick={() => onOpen(account)}
             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="gm-icon-btn gm-row-action-btn gm-browser-btn"
-            data-status={browserStatus}
+            data-status={automating ? 'running' : browserStatus}
             title={title}
-            aria-label={`打开浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
+            aria-label={automating ? '聚焦自动化浏览器窗口' : `打开浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
             disabled={busy}
         >
             <FluentIcon name="browser" size={15} />
@@ -62,19 +81,21 @@ const BrowserButton = ({ account, status, opening, resetting, disabled = false, 
 };
 
 /** 单账号完全重置独立浏览器按钮 */
-const ResetBrowserButton = ({ account, status, resetting, busy, onReset }) => {
+const ResetBrowserButton = ({ account, status, resetting, busy, automating = false, onReset }) => {
     const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
     const hasProfile = browserStatus !== 'none';
-    const disabled = !hasProfile || Boolean(resetting || busy);
+    const disabled = !hasProfile || Boolean(resetting || busy || automating);
     const title = resetting
         ? '正在完全重置浏览器…'
-        : !hasProfile
-            ? '尚未创建浏览器配置，无需重置'
-            : busy
-                ? '浏览器或批量操作进行中，请稍候…'
-                : browserStatus === 'running'
-                    ? '完全重置浏览器（将自动关闭运行中的窗口，彻底清空登录态、Cookie 与全部本地数据）'
-                    : '完全重置浏览器（彻底删除配置目录，清空登录态、Cookie 与全部本地数据）';
+        : automating
+            ? '浏览器自动化任务进行中，暂不可重置'
+            : !hasProfile
+                ? '尚未创建浏览器配置，无需重置'
+                : busy
+                    ? '浏览器或批量操作进行中，请稍候…'
+                    : browserStatus === 'running'
+                        ? '完全重置浏览器（将自动关闭运行中的窗口，彻底清空登录态、Cookie 与全部本地数据）'
+                        : '完全重置浏览器（彻底删除配置目录，清空登录态、Cookie 与全部本地数据）';
     return (
         <button
             type="button"
@@ -501,6 +522,9 @@ const AccountTable = ({
     // 账号权益 / 反重力 / Colab 自动探测
     accountProbes = {},
     probingIds,
+    automationItemsById = {},
+    automatingAccountIds = null,
+    onOpenAutomationCenter,
     onProbeAccount,
     onOpenProbeDialog,
     onOpenProbeActionUrl,
@@ -964,11 +988,48 @@ const AccountTable = ({
                             const agyMeta = getAntigravityStatusMeta(probe?.antigravityStatus);
                             const cuText = formatColabUnits(probe?.colabComputeUnits);
                             const colabTierText = formatColabTierLabel(probe?.colabTier);
+                            const preflightLabel = formatPreflightStatusLabel(probe?.antigravityPreflightStatus);
+                            const familyRoleKey = String(probe?.familyRole || '').trim().toLowerCase();
+                            const familyBadgeText = familyRoleKey === 'manager'
+                                ? '家主'
+                                : familyRoleKey === 'parent'
+                                    ? '家长'
+                                    : familyRoleKey === 'member'
+                                        ? '成员'
+                                        : '';
+                            const autoItem = automationItemsById?.[acc.id] || null;
+                            const isAutoActive = Boolean(
+                                autoItem
+                                && autoItem.status !== 'pending'
+                                && autoItem.status !== 'succeeded'
+                                && autoItem.status !== 'skipped'
+                                && autoItem.status !== 'failed'
+                                && autoItem.status !== 'cancelled',
+                            );
+                            const autoMeta = isAutoActive ? getAutomationItemStatusMeta(autoItem.status) : null;
                             const statusMismatch = hasPendingStatusMismatch(acc, probe);
                             const isRowProbing = Boolean(probingIds?.has(acc.id));
+                            const probeTooltipParts = [
+                                probe?.antigravityMessage
+                                    ? `${agyMeta.label}：${probe.antigravityMessage}`
+                                    : `${agyMeta.description}${probe?.detectedTierId ? `（档位：${probe.detectedTierId}）` : ''}`,
+                            ];
+                            if (preflightLabel) probeTooltipParts.push(`1-Token 推理验封：${preflightLabel}`);
+                            if (probe?.membershipPlan) probeTooltipParts.push(`会员方案：${probe.membershipPlan}`);
+                            if (probe?.familyRole) {
+                                const roleLabel = formatFamilyRoleLabel(probe.familyRole);
+                                const memberCount = typeof probe.familyMemberCount === 'number'
+                                    ? `（${probe.familyMemberCount} 人）`
+                                    : '';
+                                probeTooltipParts.push(`家庭组：${roleLabel}${memberCount}`);
+                            }
+                            const probeTooltip = probeTooltipParts.join('｜');
                             const isRowOpening = Boolean(openingBrowserIds?.has(acc.id));
                             const isRowResetting = Boolean(resettingBrowserIds?.has(acc.id));
-                            const isRowActionLocked = Boolean(isBatchProcessing || isRowOpening || isRowResetting);
+                            const isRowAutomating = Boolean(automatingAccountIds?.has(acc.id) || isAutoActive);
+                            const isRowActionLocked = Boolean(
+                                isBatchProcessing || isRowOpening || isRowResetting || isRowAutomating,
+                            );
                             return (
                             <tr
                                 key={acc.id}
@@ -1054,7 +1115,7 @@ const AccountTable = ({
                                         disabled={isRowActionLocked}
                                         onClick={() => toggleStatus(acc.id)}
                                         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-                                        title="点击切换状态（普通 → Pro → Ultra Lite → Ultra）"
+                                        title={isRowAutomating ? '浏览器自动化任务进行中，暂不可切换状态' : '点击切换状态（普通 → Pro → Ultra Lite → Ultra）'}
                                         className={`gm-badge pro-toggle whitespace-nowrap ${statusMeta.badgeClass}`}
                                     >
                                         {statusMeta.label}
@@ -1063,51 +1124,74 @@ const AccountTable = ({
                                 {/* 检测状态（反重力健康 + Colab 剩余计算单元） */}
                                 <td className="gm-col-probe px-1.5 py-2 text-center">
                                     <div className="gm-probe-cell">
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                if (probe?.antigravityStatus === 'verify_required' && probe?.antigravityActionUrl && onOpenProbeActionUrl) {
-                                                    onOpenProbeActionUrl(acc, probe.antigravityActionUrl);
-                                                } else {
-                                                    onOpenProbeDialog?.(acc);
+                                        {isAutoActive && autoMeta ? (
+                                            <button
+                                                type="button"
+                                                onClick={() => onOpenAutomationCenter?.()}
+                                                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                                className={`gm-probe-pill ${autoMeta.tone === 'human' ? 'is-verify' : 'is-auto-running'}`}
+                                                title={autoItem?.message || `自动化任务：${autoMeta.label}（点击查看任务中心）`}
+                                            >
+                                                {autoMeta.spinning ? (
+                                                    <Loader2 size={11} className="animate-spin" />
+                                                ) : autoMeta.tone === 'human' ? (
+                                                    <span className="gm-auto-pulse-dot is-xs" aria-hidden="true" />
+                                                ) : null}
+                                                <span className="truncate">{autoMeta.label}</span>
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    if (probe?.antigravityStatus === 'verify_required' && probe?.antigravityActionUrl && onOpenProbeActionUrl) {
+                                                        onOpenProbeActionUrl(acc, probe.antigravityActionUrl);
+                                                    } else {
+                                                        onOpenProbeDialog?.(acc);
+                                                    }
+                                                }}
+                                                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                                className={agyMeta.badgeClass}
+                                                title={probeTooltip}
+                                            >
+                                                {isRowProbing ? (
+                                                    <Loader2 size={11} className="animate-spin" />
+                                                ) : null}
+                                                <span>{isRowProbing ? '检测中' : agyMeta.label}</span>
+                                                {statusMismatch && (
+                                                    <span
+                                                        className="gm-probe-mismatch-dot"
+                                                        title={`识别到新档位 ${probe.detectedStatus}（已锁定手动状态，点击查看并应用）`}
+                                                    />
+                                                )}
+                                            </button>
+                                        )}
+                                        <div className="inline-flex items-center justify-center gap-1 max-w-full">
+                                            <button
+                                                type="button"
+                                                onClick={() => onOpenProbeDialog?.(acc)}
+                                                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                                className={`gm-probe-cu font-mono tabular-nums ${
+                                                    cuText ? '' : (probe?.colabError ? 'is-error' : 'is-empty')
+                                                }`}
+                                                title={
+                                                    probe?.colabError
+                                                        ? `Colab 探测异常：${probe.colabError.replace(/^[A-Z0-9_]+:/, '')}`
+                                                        : cuText
+                                                            ? `Colab 剩余 ${cuText}${colabTierText ? `（${colabTierText}）` : ''}${probe?.colabConsumptionRate ? ` · 速率 ${probe.colabConsumptionRate}/h` : ''}`
+                                                            : '点击配置或检测 Colab 剩余计算单元'
                                                 }
-                                            }}
-                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-                                            className={agyMeta.badgeClass}
-                                            title={
-                                                probe?.antigravityMessage
-                                                    ? `${agyMeta.label}：${probe.antigravityMessage}`
-                                                    : `${agyMeta.description}${probe?.detectedTierId ? `（档位：${probe.detectedTierId}）` : ''}`
-                                            }
-                                        >
-                                            {isRowProbing ? (
-                                                <Loader2 size={11} className="animate-spin" />
-                                            ) : null}
-                                            <span>{isRowProbing ? '检测中' : agyMeta.label}</span>
-                                            {statusMismatch && (
+                                            >
+                                                <span className="truncate max-w-full">Colab {cuText || (probe?.colabError ? '异常' : '-')}</span>
+                                            </button>
+                                            {familyBadgeText && (
                                                 <span
-                                                    className="gm-probe-mismatch-dot"
-                                                    title={`识别到新档位 ${probe.detectedStatus}（已锁定手动状态，点击查看并应用）`}
-                                                />
+                                                    className={`gm-family-micro-badge is-${familyRoleKey}`}
+                                                    title={`家庭组角色：${formatFamilyRoleLabel(probe?.familyRole)}${typeof probe?.familyMemberCount === 'number' ? `（${probe.familyMemberCount} 人）` : ''}${probe?.membershipPlan ? ` · ${probe.membershipPlan}` : ''}`}
+                                                >
+                                                    {familyBadgeText}
+                                                </span>
                                             )}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => onOpenProbeDialog?.(acc)}
-                                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-                                            className={`gm-probe-cu font-mono tabular-nums ${
-                                                cuText ? '' : (probe?.colabError ? 'is-error' : 'is-empty')
-                                            }`}
-                                            title={
-                                                probe?.colabError
-                                                    ? `Colab 探测异常：${probe.colabError.replace(/^[A-Z0-9_]+:/, '')}`
-                                                    : cuText
-                                                        ? `Colab 剩余 ${cuText}${colabTierText ? `（${colabTierText}）` : ''}${probe?.colabConsumptionRate ? ` · 速率 ${probe.colabConsumptionRate}/h` : ''}`
-                                                        : '点击配置或检测 Colab 剩余计算单元'
-                                            }
-                                        >
-                                            <span className="truncate max-w-full">Colab {cuText || (probe?.colabError ? '异常' : '-')}</span>
-                                        </button>
+                                        </div>
                                     </div>
                                 </td>
                                 {/* 年份 */}
@@ -1125,9 +1209,11 @@ const AccountTable = ({
                                             <BrowserButton
                                                 account={acc}
                                                 status={browserStatuses?.[acc.email]}
+                                                loginStatus={probe?.browserLoginStatus}
                                                 opening={isRowOpening}
                                                 resetting={isRowResetting}
                                                 disabled={Boolean(isBatchProcessing)}
+                                                automating={isRowAutomating}
                                                 onOpen={onOpenBrowser}
                                             />
                                         )}
@@ -1137,6 +1223,7 @@ const AccountTable = ({
                                                 status={browserStatuses?.[acc.email]}
                                                 resetting={isRowResetting}
                                                 busy={Boolean(isBatchProcessing || isRowOpening)}
+                                                automating={isRowAutomating}
                                                 onReset={onResetBrowser}
                                             />
                                         )}
@@ -1147,7 +1234,13 @@ const AccountTable = ({
                                                 onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                                 disabled={isRowActionLocked || isRowProbing}
                                                 className="gm-icon-btn gm-row-action-btn"
-                                                title={isRowProbing ? '正在检测权益 / 反重力 / Colab…' : '自动检测账号权益、反重力与 Colab 计算单元'}
+                                                title={
+                                                    isRowAutomating
+                                                        ? '浏览器自动化任务进行中，请在任务中心查看进度'
+                                                        : isRowProbing
+                                                            ? '正在检测权益 / 反重力 / Colab…'
+                                                            : '自动检测账号权益、反重力与 Colab 计算单元'
+                                                }
                                                 aria-label="自动检测账号"
                                             >
                                                 {isRowProbing
@@ -1161,7 +1254,7 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑'}
+                                            title={isRowAutomating ? '浏览器自动化任务进行中，暂不可编辑' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑')}
                                         >
                                             <FluentIcon name="edit" size={14} />
                                         </button>
@@ -1171,7 +1264,7 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            title={isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除'}
+                                            title={isRowAutomating ? '浏览器自动化任务进行中，暂不可删除' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除')}
                                         >
                                             <FluentIcon name="trash" size={14} />
                                         </button>

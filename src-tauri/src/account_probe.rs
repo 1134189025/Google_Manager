@@ -35,6 +35,12 @@ pub struct AccountProbeOptions {
     /// （单号默认 true；前端批量检测默认传 false 以零压力只跑纯 OAuth）
     #[serde(default = "default_allow_browser_fallback")]
     pub allow_browser_fallback: bool,
+    /// 是否强制用 refresh_token 刷新 access_token（解决验证/解封后旧 token 缓存 403）
+    #[serde(default)]
+    pub force_refresh: bool,
+    /// 是否执行 1-Token 推理验封预检；None 时默认读取 automation.enable_1token_preflight
+    #[serde(default)]
+    pub run_preflight: Option<bool>,
 }
 
 impl Default for AccountProbeOptions {
@@ -42,6 +48,8 @@ impl Default for AccountProbeOptions {
         Self {
             scope: default_scope(),
             allow_browser_fallback: default_allow_browser_fallback(),
+            force_refresh: false,
+            run_preflight: None,
         }
     }
 }
@@ -105,6 +113,7 @@ pub fn build_antigravity_patch_from_outcome(
         antigravity_message: outcome.health.message.clone(),
         antigravity_action_url: outcome.health.action_url.clone(),
         antigravity_checked_at: outcome.checked_at.clone(),
+        preflight_status: outcome.preflight_status.clone(),
     }
 }
 
@@ -217,6 +226,7 @@ pub async fn probe_single_account(
         colab_tokens_opt,
         colab_override,
         browser_settings,
+        effective_run_preflight,
     ) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let acc = database::get_account_by_id(&conn, account_id)?;
@@ -244,7 +254,13 @@ pub async fn probe_single_account(
             browser_path: database::get_setting(&conn, browser::SETTING_BROWSER_PATH)?,
             profiles_root: database::get_setting(&conn, browser::SETTING_PROFILES_ROOT)?,
         };
-        (acc, gem_tok, gem_ov, col_tok, col_ov, b_settings)
+        let run_pf = match options.run_preflight {
+            Some(v) => v,
+            None => assets_db::get_automation_settings(&conn)
+                .map(|s| s.enable_preflight)
+                .unwrap_or(true),
+        };
+        (acc, gem_tok, gem_ov, col_tok, col_ov, b_settings, run_pf)
     };
 
     let mut warnings: Vec<String> = Vec::new();
@@ -256,9 +272,13 @@ pub async fn probe_single_account(
             if tokens.email.is_none() {
                 tokens.email = Some(account_before.email.clone());
             }
-            let (updated_tokens, outcome) =
-                ai_quota::fetch_gemini_cloud_code_with_outcome(tokens, gemini_override.as_ref())
-                    .await;
+            let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
+                tokens,
+                gemini_override.as_ref(),
+                options.force_refresh,
+                effective_run_preflight,
+            )
+            .await;
 
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             if let Some(skip_warn) = persist_antigravity_probe_if_consistent(
@@ -424,6 +444,7 @@ mod tests {
                 message: None,
                 action_url: None,
             },
+            preflight_status: None,
             checked_at: "2026-12-12T00:00:00Z".to_string(),
         }
     }

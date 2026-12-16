@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Loader2, Settings, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Bot, Loader2, Settings, ShieldCheck, Trash2, X } from 'lucide-react';
 import api from '../services/api';
+import { DEFAULT_AUTOMATION_SETTINGS } from '../hooks/useBrowserAutomation';
 import { renderInBody } from '../utils/portal';
+
+const parseClampedInt = (raw, fallback, min, max) => {
+    const text = String(raw ?? '').trim();
+    if (text === '') return fallback;
+    const num = Number(text);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(num)));
+};
 
 const AUTO_REFRESH_OPTIONS = [
     { value: 0, label: '关闭（推荐：纯手动触发，零空闲占用）' },
@@ -33,6 +42,18 @@ const AccountProbeSettingsDialog = ({
         autoRefreshHours: 0,
     });
 
+    const [autoForm, setAutoForm] = useState({
+        concurrency: DEFAULT_AUTOMATION_SETTINGS.concurrency,
+        staggerMs: DEFAULT_AUTOMATION_SETTINGS.staggerMs,
+        itemDelayMs: DEFAULT_AUTOMATION_SETTINGS.itemDelayMs,
+        humanTimeoutSec: DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec,
+        maxWaitingHuman: DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman,
+        closeBrowserAfterLogin: DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
+        enablePreflight: DEFAULT_AUTOMATION_SETTINGS.enablePreflight,
+        enableMembershipScan: DEFAULT_AUTOMATION_SETTINGS.enableMembershipScan,
+        skipAlreadyLoggedIn: DEFAULT_AUTOMATION_SETTINGS.skipAlreadyLoggedIn,
+    });
+
     const [geminiConfig, setGeminiConfig] = useState(null);
     const [colabConfig, setColabConfig] = useState(null);
 
@@ -55,8 +76,9 @@ const AccountProbeSettingsDialog = ({
             api.getAccountProbeSettings?.(),
             api.getGeminiOauthConfig?.(),
             api.getColabOauthConfig?.(),
+            api.getAutomationSettings?.(),
         ])
-            .then(([settingsRes, gemRes, colRes]) => {
+            .then(([settingsRes, gemRes, colRes, autoRes]) => {
                 if (cancelled) return;
                 if (settingsRes?.success && settingsRes.data) {
                     setForm({
@@ -69,6 +91,19 @@ const AccountProbeSettingsDialog = ({
                 }
                 if (gemRes?.success) setGeminiConfig(gemRes.data);
                 if (colRes?.success) setColabConfig(colRes.data);
+                if (autoRes?.success && autoRes.data) {
+                    setAutoForm({
+                        concurrency: parseClampedInt(autoRes.data.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
+                        staggerMs: parseClampedInt(autoRes.data.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
+                        itemDelayMs: parseClampedInt(autoRes.data.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
+                        humanTimeoutSec: parseClampedInt(autoRes.data.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
+                        maxWaitingHuman: parseClampedInt(autoRes.data.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
+                        closeBrowserAfterLogin: autoRes.data.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
+                        enablePreflight: autoRes.data.enablePreflight !== false,
+                        enableMembershipScan: autoRes.data.enableMembershipScan !== false,
+                        skipAlreadyLoggedIn: autoRes.data.skipAlreadyLoggedIn !== false,
+                    });
+                }
             })
             .finally(() => {
                 if (!cancelled) setLoading(false);
@@ -98,16 +133,32 @@ const AccountProbeSettingsDialog = ({
                 autoSyncStatus: Boolean(form.autoSyncStatus),
                 respectManualStatus: Boolean(form.respectManualStatus),
                 openOauthInAccountBrowser: Boolean(form.openOauthInAccountBrowser),
-                batchDelayMs: Math.max(500, Math.min(10000, Number(form.batchDelayMs) || 2000)),
+                batchDelayMs: parseClampedInt(form.batchDelayMs, 2000, 500, 10000),
                 autoRefreshHours: Number(form.autoRefreshHours) || 0,
             };
-            const res = await api.saveAccountProbeSettings(payload);
-            if (res?.success && res.data) {
+            const autoPayload = {
+                concurrency: parseClampedInt(autoForm.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
+                staggerMs: parseClampedInt(autoForm.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
+                itemDelayMs: parseClampedInt(autoForm.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
+                humanTimeoutSec: parseClampedInt(autoForm.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
+                maxWaitingHuman: parseClampedInt(autoForm.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
+                closeBrowserAfterLogin: Boolean(autoForm.closeBrowserAfterLogin),
+                enablePreflight: Boolean(autoForm.enablePreflight),
+                enableMembershipScan: Boolean(autoForm.enableMembershipScan),
+                skipAlreadyLoggedIn: Boolean(autoForm.skipAlreadyLoggedIn),
+            };
+            const [res, autoRes] = await Promise.all([
+                api.saveAccountProbeSettings(payload),
+                typeof api.saveAutomationSettings === 'function'
+                    ? api.saveAutomationSettings(autoPayload)
+                    : Promise.resolve({ success: true }),
+            ]);
+            if (res?.success && res.data && autoRes?.success !== false) {
                 onSaved?.(res.data);
-                onNotify?.('已保存账号检测设置');
+                onNotify?.('已保存账号检测与自动化设置');
                 onClose?.();
             } else {
-                setError(res?.message || '保存设置失败');
+                setError(res?.message || autoRes?.message || '保存设置失败');
             }
         } finally {
             setSaving(false);
@@ -278,7 +329,10 @@ const AccountProbeSettingsDialog = ({
                                                 max={10000}
                                                 step={250}
                                                 value={form.batchDelayMs}
-                                                onChange={(e) => setForm(prev => ({ ...prev, batchDelayMs: Number(e.target.value) }))}
+                                                onChange={(e) => setForm(prev => ({
+                                                    ...prev,
+                                                    batchDelayMs: e.target.value === '' ? '' : e.target.value,
+                                                }))}
                                                 className="gm-input w-full text-xs font-mono"
                                             />
                                             <span className="text-[10.5px] gm-text-3 block">
@@ -302,6 +356,157 @@ const AccountProbeSettingsDialog = ({
                                             </span>
                                         </label>
                                     </div>
+
+                                    {/* 浏览器自动化默认配置 */}
+                                    <div className="pt-3 mt-1 border-t border-[var(--border-light)] space-y-3">
+                                        <div className="text-xs font-semibold flex items-center gap-1.5">
+                                            <Bot size={14} style={{ color: 'var(--primary)' }} />
+                                            <span>浏览器自动化默认配置</span>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">默认并发窗口数</span>
+                                                <input
+                                                    type="number"
+                                                    min={1}
+                                                    max={8}
+                                                    step={1}
+                                                    value={autoForm.concurrency}
+                                                    onChange={(e) => setAutoForm(prev => ({
+                                                        ...prev,
+                                                        concurrency: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">范围 1~8（建议 2~4）</span>
+                                            </label>
+
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">错峰启动延迟（ms）</span>
+                                                <input
+                                                    type="number"
+                                                    min={300}
+                                                    max={10000}
+                                                    step={100}
+                                                    value={autoForm.staggerMs}
+                                                    onChange={(e) => setAutoForm(prev => ({
+                                                        ...prev,
+                                                        staggerMs: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">300 ~ 10000 ms，并发窗口依次错峰拉起</span>
+                                            </label>
+
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">人机等待超时（秒）</span>
+                                                <input
+                                                    type="number"
+                                                    min={0}
+                                                    max={3600}
+                                                    step={30}
+                                                    value={autoForm.humanTimeoutSec}
+                                                    onChange={(e) => setAutoForm(prev => ({
+                                                        ...prev,
+                                                        humanTimeoutSec: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">填 0 表示无限等待人工</span>
+                                            </label>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">单号间隔延迟（ms）</span>
+                                                <input
+                                                    type="number"
+                                                    min={500}
+                                                    max={10000}
+                                                    step={100}
+                                                    value={autoForm.itemDelayMs}
+                                                    onChange={(e) => setAutoForm(prev => ({
+                                                        ...prev,
+                                                        itemDelayMs: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">500 ~ 10000 ms，同槽位切换账号防风控缓冲</span>
+                                            </label>
+
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">待人工队列上限</span>
+                                                <input
+                                                    type="number"
+                                                    min={1}
+                                                    max={8}
+                                                    step={1}
+                                                    value={autoForm.maxWaitingHuman}
+                                                    onChange={(e) => setAutoForm(prev => ({
+                                                        ...prev,
+                                                        maxWaitingHuman: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">范围 1~8，同时挂起等待人工验证的窗口上限</span>
+                                            </label>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={autoForm.closeBrowserAfterLogin}
+                                                    onChange={(e) => setAutoForm(prev => ({ ...prev, closeBrowserAfterLogin: e.target.checked }))}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">登录后自动关闭窗口</span>
+                                                    <span className="text-[10.5px] gm-text-3">完成单号任务后退出浏览器释放内存</span>
+                                                </span>
+                                            </label>
+
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={autoForm.skipAlreadyLoggedIn}
+                                                    onChange={(e) => setAutoForm(prev => ({ ...prev, skipAlreadyLoggedIn: e.target.checked }))}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">跳过已登录账号</span>
+                                                    <span className="text-[10.5px] gm-text-3">自动复用有效登录态，跳过重复登录</span>
+                                                </span>
+                                            </label>
+
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={autoForm.enablePreflight}
+                                                    onChange={(e) => setAutoForm(prev => ({ ...prev, enablePreflight: e.target.checked }))}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">启用 1-Token 推理验封</span>
+                                                    <span className="text-[10.5px] gm-text-3">发起极小推理探测确认反重力静默封禁</span>
+                                                </span>
+                                            </label>
+
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={autoForm.enableMembershipScan}
+                                                    onChange={(e) => setAutoForm(prev => ({ ...prev, enableMembershipScan: e.target.checked }))}
+                                                    className="gm-checkbox mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">启用 Google One / 家庭组扫描</span>
+                                                    <span className="text-[10.5px] gm-text-3">同步识别家庭组角色、成员数与订阅方案</span>
+                                                </span>
+                                            </label>
+                                        </div>
+                                    </div>
                                 </form>
 
                                 {/* OAuth 客户端凭据配置 */}
@@ -321,7 +526,7 @@ const AccountProbeSettingsDialog = ({
                                                     <span>{item.title}</span>
                                                     <span
                                                         className="text-[11px] font-mono"
-                                                        style={{ color: item.cfg?.configured ? 'var(--green)' : 'var(--amber)' }}
+                                                        style={{ color: item.cfg?.configured ? 'var(--green)' : 'var(--orange)' }}
                                                     >
                                                         {item.cfg?.configured ? `已就绪（${item.cfg.source}）` : '未配置'}
                                                     </span>

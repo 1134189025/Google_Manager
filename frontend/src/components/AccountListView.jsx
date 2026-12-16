@@ -14,12 +14,14 @@ import useTwoFA from '../hooks/useTwoFA';
 import useSmsCodes from '../hooks/useSmsCodes';
 import useBrowserStatus from '../hooks/useBrowserStatus';
 import useAccountProbes from '../hooks/useAccountProbes';
+import useBrowserAutomation from '../hooks/useBrowserAutomation';
 import HistoryDrawer from './HistoryDrawer';
 import ExportDialog from './ExportDialog';
 import PromptDialog from './PromptDialog';
 import AccountCategoryDialog from './AccountCategoryDialog';
 import AccountProbeDialog from './AccountProbeDialog';
 import AccountProbeSettingsDialog from './AccountProbeSettingsDialog';
+import AutomationCenterModal, { AutomationFloatingPill } from './AutomationCenterModal';
 import BatchToolbar from './BatchToolbar';
 import AccountTable from './AccountTable';
 import api from '../services/api';
@@ -138,6 +140,7 @@ const normalizeExportConfig = (rawConfig) => {
 const AccountListView = ({
     accounts,
     allAccounts = null,
+    knownAccountsById = null,
     accountCategories = [],
     onCreateCategory,
     onUpdateCategory,
@@ -171,6 +174,11 @@ const AccountListView = ({
     const [probeFilter, setProbeFilter] = useState('all');
     const [probeDialogAccountId, setProbeDialogAccountId] = useState(null);
     const [probeSettingsOpen, setProbeSettingsOpen] = useState(false);
+    const [automationModal, setAutomationModal] = useState({
+        isOpen: false,
+        mode: 'full_probe',
+        scope: 'filtered',
+    });
     const [inlineRecentValuesByField, setInlineRecentValuesByField] = useState(() => buildEmptyRecentValues());
     const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
     const searchInputRef = useRef(null);
@@ -276,6 +284,21 @@ const AccountListView = ({
         onNotify,
         isBatchLocked: isBatchProcessing,
     });
+
+    const accountsById = useMemo(() => {
+        const map = knownAccountsById && typeof knownAccountsById === 'object'
+            ? { ...knownAccountsById }
+            : {};
+        for (const acc of countSourceAccounts) {
+            if (acc && acc.id != null) map[acc.id] = acc;
+        }
+        return map;
+    }, [knownAccountsById, countSourceAccounts]);
+
+    const allAccountIds = useMemo(
+        () => countSourceAccounts.map(acc => acc.id),
+        [countSourceAccounts],
+    );
 
     const probeFilterCounts = useMemo(() => {
         const counts = {
@@ -401,6 +424,71 @@ const AccountListView = ({
         accounts: pagination.paginatedData,
         getBrowserStatuses: api.getBrowserStatuses,
     });
+
+    const handleAutomationProbeUpdated = useCallback((probe) => {
+        accountProbes.upsertProbe(probe);
+        onProbeStateChanged?.();
+    }, [accountProbes.upsertProbe, onProbeStateChanged]);
+
+    const handleAutomationBrowserChanged = useCallback(() => {
+        refreshBrowserStatus();
+        onBrowserStateChanged?.();
+    }, [refreshBrowserStatus, onBrowserStateChanged]);
+
+    const automation = useBrowserAutomation({
+        onProbeUpdated: handleAutomationProbeUpdated,
+        onAccountSynced: handleProbeAccountSynced,
+        onNotify,
+        onBrowserStateChanged: handleAutomationBrowserChanged,
+    });
+
+    const automationRunning = Boolean(automation.isRunning || automation.waitingHumanItems.length > 0);
+
+    const automatingAccountIds = useMemo(() => {
+        const set = new Set();
+        const items = Array.isArray(automation.job?.items) ? automation.job.items : [];
+        for (const item of items) {
+            const st = item?.status;
+            if (
+                item?.accountId != null
+                && st
+                && st !== 'pending'
+                && st !== 'succeeded'
+                && st !== 'skipped'
+                && st !== 'failed'
+                && st !== 'cancelled'
+            ) {
+                set.add(item.accountId);
+            }
+        }
+        return set;
+    }, [automation.job?.items]);
+    const automatingAccountIdsRef = useRef(automatingAccountIds);
+    automatingAccountIdsRef.current = automatingAccountIds;
+
+    const openAutomationCenter = useCallback((mode = 'full_probe', scope = 'filtered') => {
+        setAutomationModal({ isOpen: true, mode, scope });
+    }, []);
+
+    const handleRunSingleAutomation = useCallback(async (acc) => {
+        if (!acc?.id) return;
+        setProbeDialogAccountId(null);
+        if (automationRunning) {
+            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
+            return;
+        }
+        setAutomationModal({ isOpen: true, mode: 'full_probe', scope: 'selected' });
+        await automation.startJob({
+            mode: 'full_probe',
+            accountIds: [acc.id],
+            concurrency: 1,
+            closeBrowserAfterLogin: Boolean(automation.settings?.closeBrowserAfterLogin),
+            enablePreflight: automation.settings?.enablePreflight !== false,
+            enableMembershipScan: automation.settings?.enableMembershipScan !== false,
+            skipAlreadyLoggedIn: false,
+            forceRecheck: true,
+        });
+    }, [automation, automationRunning, openAutomationCenter]);
     const [openingBrowserIds, setOpeningBrowserIds] = useState(() => new Set());
     const openingBrowserIdsRef = useRef(new Set());
     const [resettingBrowserIds, setResettingBrowserIds] = useState(() => new Set());
@@ -447,6 +535,7 @@ const AccountListView = ({
         isBatchProcessingRef.current
         || resettingBrowserIdsRef.current.has(accountId)
         || openingBrowserIdsRef.current.has(accountId)
+        || automatingAccountIdsRef.current.has(accountId)
         || isInlineSaving(accountId)
     ), [isInlineSaving]);
 
@@ -455,6 +544,7 @@ const AccountListView = ({
             if (
                 openingBrowserIdsRef.current.has(id)
                 || resettingBrowserIdsRef.current.has(id)
+                || automatingAccountIdsRef.current.has(id)
                 || isInlineSaving(id)
             ) {
                 return true;
@@ -497,6 +587,10 @@ const AccountListView = ({
     }, []);
 
     const handleOpenBrowser = useCallback(async (acc) => {
+        if (automatingAccountIdsRef.current.has(acc.id)) {
+            await automation.focusWindow?.(acc.id);
+            return;
+        }
         if (
             isBatchProcessingRef.current
             || openingBrowserIdsRef.current.has(acc.id)
@@ -545,9 +639,13 @@ const AccountListView = ({
         } finally {
             setBrowserOpening(acc.id, false);
         }
-    }, [browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+    }, [automation.focusWindow, browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
 
     const handleResetBrowser = useCallback(async (acc) => {
+        if (automatingAccountIdsRef.current.has(acc.id)) {
+            notifyError('该账号正在执行浏览器自动化任务，请先在任务中心管理');
+            return;
+        }
         if (
             isBatchProcessingRef.current
             || resettingBrowserIdsRef.current.has(acc.id)
@@ -756,6 +854,10 @@ const AccountListView = ({
     }, [isAccountBusy, isInlineSaving, notifyError, inlineEdit.handleCellDoubleClick]);
 
     const handleGuardedToggleStatus = useCallback((accountId, ...rest) => {
+        if (automatingAccountIdsRef.current.has(accountId)) {
+            notifyError('该账号正在执行浏览器自动化任务，请稍后再试');
+            return;
+        }
         if (
             isBatchProcessingRef.current
             || openingBrowserIdsRef.current.has(accountId)
@@ -929,6 +1031,10 @@ const AccountListView = ({
 
     const handleQuickProbeAccount = useCallback(async (acc) => {
         if (!acc || isBatchProcessingRef.current) return;
+        if (automatingAccountIdsRef.current.has(acc.id)) {
+            notifyError('该账号正在执行浏览器自动化任务，请在任务中心查看进度');
+            return;
+        }
         const probe = accountProbes.probesById[acc.id];
         const hasAnyChannel = Boolean(
             probe?.hasGeminiOauth
@@ -941,7 +1047,7 @@ const AccountListView = ({
         }
         await accountProbes.probeAccount(acc.id, { scope: 'all', allowBrowserFallback: true });
         onProbeStateChanged?.();
-    }, [accountProbes, browserStatuses, onProbeStateChanged]);
+    }, [accountProbes, browserStatuses, notifyError, onProbeStateChanged]);
 
     const handleOpenProbeActionUrl = useCallback(async (acc, url) => {
         if (!acc || !url) return;
@@ -954,22 +1060,46 @@ const AccountListView = ({
         }
     }, [notifyError]);
 
+    const handleBatchAutoLogin = useCallback(() => {
+        if (selectedAccountIds.length === 0) return;
+        openAutomationCenter('login_only', 'selected');
+    }, [openAutomationCenter, selectedAccountIds.length]);
+
+    const handleBatchAutoProbe = useCallback(() => {
+        if (selectedAccountIds.length === 0) return;
+        openAutomationCenter('full_probe', 'selected');
+    }, [openAutomationCenter, selectedAccountIds.length]);
+
     const handleBatchProbeOAuth = useCallback(async () => {
         if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
         }
-        await accountProbes.probeBatch(selectedAccountIds, {
+        const targetIds = (automation.isRunning || automation.waitingHumanItems.length > 0)
+            ? selectedAccountIds.filter(id => !automatingAccountIdsRef.current.has(id))
+            : selectedAccountIds;
+        if (targetIds.length === 0) {
+            onNotify?.('所选账号正在执行浏览器自动化任务，请等待完成后再手动批量检测', 'info');
+            return;
+        }
+        await accountProbes.probeBatch(targetIds, {
             scope: 'all',
             allowBrowserFallback: false,
         });
         onProbeStateChanged?.();
-    }, [accountProbes, onProbeStateChanged, selectedAccountIds]);
+    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds]);
 
     const handleBatchProbeWithBrowser = useCallback(async () => {
         if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
         }
-        const headlessCount = selectedAccountIds.filter(
+        const targetIds = (automation.isRunning || automation.waitingHumanItems.length > 0)
+            ? selectedAccountIds.filter(id => !automatingAccountIdsRef.current.has(id))
+            : selectedAccountIds;
+        if (targetIds.length === 0) {
+            onNotify?.('所选账号正在执行浏览器自动化任务，请等待完成后再手动批量检测', 'info');
+            return;
+        }
+        const headlessCount = targetIds.filter(
             id => !accountProbes.probesById[id]?.hasColabOauth,
         ).length;
         const estMin = headlessCount * 3;
@@ -979,17 +1109,17 @@ const AccountListView = ({
             : '';
         const ok = await confirmDialog(
             headlessCount > 0
-                ? `本次选中的 ${selectedAccountIds.length} 个账号中，有 ${headlessCount} 个未授权 Colab OAuth，将按全局单实例串行启动无头浏览器探测 Colab 计算单元（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
-                : `选中的 ${selectedAccountIds.length} 个账号均已授权 Colab OAuth，将全部走零压力纯 OAuth 通道串行检测。确认继续？`,
+                ? `本次选中的 ${targetIds.length} 个账号中，有 ${headlessCount} 个未授权 Colab OAuth，将按全局单实例串行启动无头浏览器探测 Colab 计算单元（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
+                : `选中的 ${targetIds.length} 个账号均已授权 Colab OAuth，将全部走零压力纯 OAuth 通道串行检测。确认继续？`,
             { title: '批量检测（含无头浏览器兜底）', kind: headlessCount > 10 ? 'warning' : 'info' },
         );
         if (!ok) return;
-        await accountProbes.probeBatch(selectedAccountIds, {
+        await accountProbes.probeBatch(targetIds, {
             scope: 'all',
             allowBrowserFallback: true,
         });
         onProbeStateChanged?.();
-    }, [accountProbes, onProbeStateChanged, selectedAccountIds]);
+    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds]);
 
     const handleDialogProbeAccount = useCallback(async (id, opts) => {
         const res = await accountProbes.probeAccount(id, opts);
@@ -1393,6 +1523,48 @@ const AccountListView = ({
                             ariaLabel="搜索邮箱或备注内容"
                             shortcutHint="Ctrl+K"
                         />
+                        {automation.isRunning || automation.waitingHumanItems.length > 0 ? (
+                            <GlassButton
+                                glass
+                                pill
+                                prominent={automation.waitingHumanItems.length > 0}
+                                onClick={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
+                                title="点击打开浏览器自动化任务中心"
+                            >
+                                <FluentIcon name="bot" size={16} />
+                                <span>
+                                    自动化 {(automation.job?.succeeded || 0) + (automation.job?.skipped || 0) + (automation.job?.failed || 0)}/{automation.job?.total || 0}
+                                    {automation.waitingHumanItems.length > 0 ? ` · ${automation.waitingHumanItems.length} 待人工` : ''}
+                                </span>
+                            </GlassButton>
+                        ) : (
+                            <>
+                                <GlassButton
+                                    glass
+                                    pill
+                                    onClick={() => openAutomationCenter(
+                                        'login_only',
+                                        selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                    )}
+                                    title="批量自动打开独立浏览器登录 Google 账号"
+                                >
+                                    <FluentIcon name="browser" size={16} />
+                                    <span>一键登录</span>
+                                </GlassButton>
+                                <GlassButton
+                                    glass
+                                    pill
+                                    onClick={() => openAutomationCenter(
+                                        'full_probe',
+                                        selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                    )}
+                                    title="批量自动登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                                >
+                                    <FluentIcon name="sparkle" size={16} />
+                                    <span>一键全检</span>
+                                </GlassButton>
+                            </>
+                        )}
                         <GlassButton
                             glass
                             pill
@@ -1567,6 +1739,7 @@ const AccountListView = ({
                             isBatchProcessingRef.current
                             || openingBrowserIdsRef.current.has(acc.id)
                             || resettingBrowserIdsRef.current.has(acc.id)
+                            || automatingAccountIdsRef.current.has(acc.id)
                         ) return;
                         if (inlineEditRef.current?.editingCell?.accountId === acc.id) {
                             notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1583,6 +1756,7 @@ const AccountListView = ({
                             isBatchProcessingRef.current
                             || openingBrowserIdsRef.current.has(id)
                             || resettingBrowserIdsRef.current.has(id)
+                            || automatingAccountIdsRef.current.has(id)
                         ) return;
                         if (inlineEditRef.current?.editingCell?.accountId === id) {
                             notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1612,6 +1786,9 @@ const AccountListView = ({
                     knownCategoryNames={knownCategoryNames}
                     accountProbes={accountProbes.probesById}
                     probingIds={accountProbes.probingIds}
+                    automationItemsById={automation.itemsByAccountId}
+                    automatingAccountIds={automatingAccountIds}
+                    onOpenAutomationCenter={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
                     onProbeAccount={handleQuickProbeAccount}
                     onOpenProbeDialog={(acc) => setProbeDialogAccountId(acc.id)}
                     onOpenProbeActionUrl={handleOpenProbeActionUrl}
@@ -1643,6 +1820,8 @@ const AccountListView = ({
                 onBatchDelete={handleBatchDelete}
                 onBatchClearBrowserCache={handleBatchClearBrowserCache}
                 onBatchResetBrowser={handleBatchResetBrowser}
+                onBatchAutoLogin={handleBatchAutoLogin}
+                onBatchAutoProbe={handleBatchAutoProbe}
                 onBatchProbe={handleBatchProbeOAuth}
                 onBatchProbeWithBrowser={handleBatchProbeWithBrowser}
                 batchProbeProgress={accountProbes.batchProgress}
@@ -1889,6 +2068,13 @@ const AccountListView = ({
                     setProbeDialogAccountId(null);
                     setProbeSettingsOpen(true);
                 }}
+                automationRunning={automationRunning}
+                accountAutomating={Boolean(probeDialogAccount && automatingAccountIds.has(probeDialogAccount.id))}
+                onOpenAutomationCenter={() => {
+                    setProbeDialogAccountId(null);
+                    openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
+                }}
+                onRunSingleAutomation={handleRunSingleAutomation}
                 onNotify={onNotify}
                 onClose={() => setProbeDialogAccountId(null)}
             />
@@ -1898,10 +2084,40 @@ const AccountListView = ({
                 isOpen={probeSettingsOpen}
                 onSaved={(saved) => {
                     accountProbes.setSettings(saved);
+                    automation.refreshSettings?.();
                     onProbeStateChanged?.();
                 }}
                 onNotify={onNotify}
                 onClose={() => setProbeSettingsOpen(false)}
+            />
+
+            {/* 浏览器自动化任务中心弹窗 */}
+            <AutomationCenterModal
+                isOpen={automationModal.isOpen}
+                onClose={() => setAutomationModal(prev => ({ ...prev, isOpen: false }))}
+                initialMode={automationModal.mode}
+                initialScope={automationModal.scope}
+                selectedIds={selectedAccountIds}
+                filteredIds={currentResultAccountIds}
+                allIds={allAccountIds}
+                accountsById={accountsById}
+                probesById={accountProbes.probesById}
+                smsCodes={smsCodes}
+                onSmsRefresh={handleSmsRefresh}
+                onCopy={copyToClipboard}
+                onNotify={onNotify}
+                automation={automation}
+            />
+
+            {/* 后台运行悬浮进度胶囊 */}
+            <AutomationFloatingPill
+                isModalOpen={automationModal.isOpen}
+                job={automation.job}
+                isRunning={automation.isRunning}
+                isPaused={automation.isPaused}
+                waitingHumanItems={automation.waitingHumanItems}
+                liftAboveFloatbar={selection.selectedIds.size > 0 || accountProbes.batchProgress.running}
+                onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
             />
         </>
     );

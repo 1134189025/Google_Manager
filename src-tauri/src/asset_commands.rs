@@ -12,10 +12,13 @@ use crate::ai_quota::{
 };
 use crate::assets_db::{
     self, AccountCategory, AccountCategoryInput, AccountProbeSettings, AccountProbeSettingsInput,
-    AccountProbeView, AiSubscription, AiSubscriptionInput, AppMonitorSettings,
-    CloudflareConnectionInput, CloudflareConnectionView, DomainInput, DomainItem, PaymentCard,
-    PaymentCardInput, Reminder, ReminderInput, RenewalsSummary, ServerInput, ServerItem,
-    ServerProbeUpdate, WorkspaceOverview,
+    AccountProbeView, AiSubscription, AiSubscriptionInput, AppMonitorSettings, AutomationSettings,
+    AutomationSettingsInput, CloudflareConnectionInput, CloudflareConnectionView, DomainInput,
+    DomainItem, PaymentCard, PaymentCardInput, Reminder, ReminderInput, RenewalsSummary,
+    ServerInput, ServerItem, ServerProbeUpdate, WorkspaceOverview,
+};
+use crate::automation::{
+    AutomationJobSnapshot, BrowserAutomationManager, StartAutomationJobRequest,
 };
 use crate::browser;
 use crate::browser_probe::BrowserProbeCoordinator;
@@ -1483,6 +1486,89 @@ pub fn set_account_manual_status_lock(
 ) -> Result<AccountProbeView, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     assets_db::set_account_manual_status_lock(&conn, account_id, locked)
+}
+
+// ─── 浏览器自动化调度中心 ────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_automation_settings(db: State<Database>) -> Result<AutomationSettings, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::get_automation_settings(&conn)
+}
+
+#[tauri::command]
+pub fn save_automation_settings(
+    db: State<Database>,
+    settings: AutomationSettingsInput,
+) -> Result<AutomationSettings, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::save_automation_settings(&conn, &settings)
+}
+
+#[tauri::command]
+pub fn start_automation_job(
+    app: AppHandle,
+    mgr: State<BrowserAutomationManager>,
+    request: StartAutomationJobRequest,
+) -> Result<AutomationJobSnapshot, String> {
+    mgr.start_job(app, request)
+}
+
+#[tauri::command]
+pub fn get_automation_job_state(
+    mgr: State<BrowserAutomationManager>,
+) -> Result<Option<AutomationJobSnapshot>, String> {
+    Ok(mgr.get_job_state())
+}
+
+#[tauri::command]
+pub fn pause_automation_job(
+    app: AppHandle,
+    mgr: State<BrowserAutomationManager>,
+) -> Result<Option<AutomationJobSnapshot>, String> {
+    Ok(mgr.pause_job(&app))
+}
+
+#[tauri::command]
+pub fn resume_automation_job(
+    app: AppHandle,
+    mgr: State<BrowserAutomationManager>,
+) -> Result<Option<AutomationJobSnapshot>, String> {
+    Ok(mgr.resume_job(&app))
+}
+
+#[tauri::command]
+pub fn stop_automation_job(
+    app: AppHandle,
+    mgr: State<BrowserAutomationManager>,
+) -> Result<Option<AutomationJobSnapshot>, String> {
+    Ok(mgr.stop_job(&app))
+}
+
+#[tauri::command]
+pub fn focus_automation_window(
+    db: State<Database>,
+    mgr: State<BrowserAutomationManager>,
+    account_id: i64,
+) -> Result<bool, String> {
+    mgr.focus_window(&db, account_id)
+}
+
+#[tauri::command]
+pub fn scan_resume_automation_item(
+    app: AppHandle,
+    mgr: State<BrowserAutomationManager>,
+    account_id: i64,
+) -> Result<bool, String> {
+    mgr.scan_resume_item(&app, account_id)
+}
+
+#[tauri::command]
+pub fn skip_automation_item(
+    mgr: State<BrowserAutomationManager>,
+    account_id: i64,
+) -> Result<bool, String> {
+    mgr.skip_item(account_id)
 }
 
 #[cfg(test)]

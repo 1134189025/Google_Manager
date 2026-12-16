@@ -4,14 +4,18 @@ mod ai_quota;
 mod app_paths;
 mod asset_commands;
 mod assets_db;
+mod automation;
 mod browser;
 mod browser_probe;
+mod cdp;
 mod cloudflare;
 mod colab_probe;
 mod commands;
 mod database;
 mod domain_probe;
 mod fx;
+mod google_auto_login;
+mod membership_probe;
 mod sms;
 mod ssh_client;
 mod totp;
@@ -40,6 +44,7 @@ pub fn run() {
         .manage(ai_quota::AiOAuthManager::new())
         .manage(account_probe::AccountProbeInFlight::new())
         .manage(browser_probe::BrowserProbeCoordinator::new())
+        .manage(automation::BrowserAutomationManager::new())
         .manage(ssh_client::SshSessionManager::new())
         .manage(agent::AgentStreamManager::new())
         .manage(tray::AppCloseState::new())
@@ -191,12 +196,25 @@ pub fn run() {
             asset_commands::probe_account,
             asset_commands::apply_detected_account_status,
             asset_commands::set_account_manual_status_lock,
+            asset_commands::get_automation_settings,
+            asset_commands::save_automation_settings,
+            asset_commands::start_automation_job,
+            asset_commands::get_automation_job_state,
+            asset_commands::pause_automation_job,
+            asset_commands::resume_automation_job,
+            asset_commands::stop_automation_job,
+            asset_commands::focus_automation_window,
+            asset_commands::scan_resume_automation_item,
+            asset_commands::skip_automation_item,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            if let Some(mgr) = app_handle.try_state::<automation::BrowserAutomationManager>() {
+                mgr.stop_all_sync();
+            }
             if let Some(coord) = app_handle.try_state::<browser_probe::BrowserProbeCoordinator>() {
                 coord.kill_all_active();
             }
