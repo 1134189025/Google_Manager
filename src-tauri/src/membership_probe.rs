@@ -8,7 +8,7 @@
 //! - 当家庭组页未识别到明确付费套餐时，在同一后台标签页补充探测 `one.google.com/settings`，
 //!   并严格限定在当前方案上下文区域匹配，避免把页面推销升级广告误判为已订阅
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,17 @@ use crate::browser_probe::canonicalize_google_email;
 use crate::cdp::{wait_for_target_ws, CdpClient};
 
 const TARGET_WS_TIMEOUT: Duration = Duration::from_secs(8);
+const FAMILY_READY_WAIT: Duration = Duration::from_secs(12);
 const FAMILY_EVAL_TIMEOUT: Duration = Duration::from_secs(24);
-const GOOGLE_ONE_RENDER_WAIT: Duration = Duration::from_secs(6);
+const GOOGLE_ONE_NAV_SETTLE_WAIT: Duration = Duration::from_millis(500);
+const GOOGLE_ONE_READY_WAIT: Duration = Duration::from_secs(10);
 const GOOGLE_ONE_EVAL_TIMEOUT: Duration = Duration::from_secs(12);
+const TAB_READY_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const TAB_READY_STABLE_WAIT: Duration = Duration::from_millis(700);
+const RETRY_WAIT_BEFORE_RECHECK: Duration = Duration::from_millis(600);
+const RETRY_READY_WAIT: Duration = Duration::from_secs(5);
+const FAMILY_EXPECTED_HOSTS: &[&str] = &["myaccount.google.com", "families.google.com"];
+const GOOGLE_ONE_EXPECTED_HOSTS: &[&str] = &["one.google.com"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FamilyMemberInfo {
@@ -134,12 +142,21 @@ async fn run_probe_in_tab(
     let ws_url = wait_for_target_ws(cdp_port, target_id, TARGET_WS_TIMEOUT).await?;
     let tab_cdp = CdpClient::connect(&ws_url).await?;
     let _ = tab_cdp.send("Page.enable", json!({})).await;
+    let _ = tab_cdp.send("Runtime.enable", json!({})).await;
 
-    // 1) 在 /family/details 执行多层家庭组采集脚本
-    let family_val = tab_cdp
-        .eval_json_async_timeout(FAMILY_GROUP_PROBE_JS, FAMILY_EVAL_TIMEOUT)
+    // 1) 等待 /family/details 完成重定向与文档初始化，再执行抗导航销毁的多层家庭组采集脚本
+    wait_for_tab_page_ready(&tab_cdp, FAMILY_EXPECTED_HOSTS, FAMILY_READY_WAIT)
         .await
-        .map_err(|e| format!("采集 Google 家庭组页面失败: {}", e))?;
+        .map_err(|e| format!("等待 Google 家庭组页面就绪失败: {}", e))?;
+    let family_val = eval_probe_js_with_retry(
+        &tab_cdp,
+        FAMILY_EXPECTED_HOSTS,
+        FAMILY_GROUP_PROBE_JS,
+        FAMILY_EVAL_TIMEOUT,
+        4,
+    )
+    .await
+    .map_err(|e| format!("采集 Google 家庭组页面失败: {}", e))?;
 
     let mut result = parse_family_probe_payload(&family_val, target_email, checked_at);
 
@@ -153,23 +170,72 @@ async fn run_probe_in_tab(
         if let Ok(one_url) =
             build_authuser_url("https://one.google.com/settings", target_email)
         {
-            if tab_cdp
+            match tab_cdp
                 .send_with_timeout(
                     "Page.navigate",
                     json!({ "url": one_url }),
                     Duration::from_secs(8),
                 )
                 .await
-                .is_ok()
             {
-                sleep(GOOGLE_ONE_RENDER_WAIT).await;
-                if let Ok(one_val) = tab_cdp
-                    .eval_json_async_timeout(GOOGLE_ONE_PLAN_PROBE_JS, GOOGLE_ONE_EVAL_TIMEOUT)
-                    .await
-                {
-                    if let Some(plan) = parse_google_one_plan(&one_val) {
-                        result.membership_plan = Some(plan);
-                        result.plan_source = Some("google_one".to_string());
+                Ok(nav_res) => {
+                    let nav_err = nav_res
+                        .get("errorText")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(err_text) = nav_err {
+                        if result.error.is_none() {
+                            result.error =
+                                Some(format!("跳转 Google One 设置页失败: {}", err_text));
+                        }
+                    } else {
+                        sleep(GOOGLE_ONE_NAV_SETTLE_WAIT).await;
+                        match wait_for_tab_page_ready(
+                            &tab_cdp,
+                            GOOGLE_ONE_EXPECTED_HOSTS,
+                            GOOGLE_ONE_READY_WAIT,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                match eval_probe_js_with_retry(
+                                    &tab_cdp,
+                                    GOOGLE_ONE_EXPECTED_HOSTS,
+                                    GOOGLE_ONE_PLAN_PROBE_JS,
+                                    GOOGLE_ONE_EVAL_TIMEOUT,
+                                    3,
+                                )
+                                .await
+                                {
+                                    Ok(one_val) => {
+                                        if let Some(plan) = parse_google_one_plan(&one_val) {
+                                            result.membership_plan = Some(plan);
+                                            result.plan_source = Some("google_one".to_string());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if result.error.is_none() {
+                                            result.error = Some(format!(
+                                                "采集 Google One 设置页失败: {}",
+                                                e
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if result.error.is_none() {
+                                    result.error =
+                                        Some(format!("等待 Google One 设置页就绪失败: {}", e));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if result.error.is_none() {
+                        result.error = Some(format!("跳转 Google One 设置页失败: {}", e));
                     }
                 }
             }
@@ -177,6 +243,257 @@ async fn run_probe_in_tab(
     }
 
     Ok(result)
+}
+
+fn is_transient_eval_context_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("execution context")
+        || lower.contains("cannot find context with specified id")
+        || lower.contains("inspected target navigated or closed")
+        || lower.contains("target closed")
+    {
+        return true;
+    }
+    lower.contains("-32000") && (lower.contains("context") || lower.contains("navigat"))
+}
+
+fn is_accounts_google_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "accounts.google.com" {
+        return true;
+    }
+    let Some(suffix) = lower.strip_prefix("accounts.google.") else {
+        return false;
+    };
+    let is_cc = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
+    if is_cc(suffix) {
+        return true;
+    }
+    if let Some(cc) = suffix.strip_prefix("co.") {
+        return is_cc(cc);
+    }
+    if let Some(cc) = suffix.strip_prefix("com.") {
+        return is_cc(cc);
+    }
+    false
+}
+
+fn is_google_passive_auth_hop(raw_url: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if u.scheme() != "https" || u.port().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let host_ok =
+        is_accounts_google_host(host) || host.eq_ignore_ascii_case("accounts.youtube.com");
+    if !host_ok {
+        return false;
+    }
+    let path_lower = u.path().to_ascii_lowercase();
+    path_lower.contains("checkcookie")
+        || path_lower.contains("setsid")
+        || path_lower.contains("rotatecookies")
+        || path_lower.contains("setosid")
+        || path_lower.contains("postmessagerelay")
+        || (path_lower.contains("servicelogin")
+            && u.query_pairs().any(|(k, v)| {
+                if !k.eq_ignore_ascii_case("passive") {
+                    return false;
+                }
+                let vt = v.trim();
+                vt.eq_ignore_ascii_case("true")
+                    || (!vt.is_empty()
+                        && vt.bytes().all(|b| b.is_ascii_digit())
+                        && vt.bytes().any(|b| b != b'0'))
+            }))
+}
+
+fn is_google_interactive_signin(raw_url: &str) -> bool {
+    if is_google_passive_auth_hop(raw_url) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if u.scheme() != "https" || u.port().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    if !is_accounts_google_host(host) {
+        return false;
+    }
+    let path_lower = u.path().to_ascii_lowercase();
+    path_lower.contains("/v3/signin")
+        || path_lower.contains("/servicelogin")
+        || path_lower.contains("/interactive/")
+        || path_lower.contains("/signin")
+        || path_lower.contains("/accountchooser")
+        || path_lower.contains("/interactivelogin")
+}
+
+fn url_matches_expected_hosts(raw_url: &str, expected_hosts: &[&str]) -> bool {
+    if expected_hosts.is_empty() {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    expected_hosts
+        .iter()
+        .any(|expected| host_lower == expected.to_ascii_lowercase())
+}
+
+async fn wait_for_tab_page_ready(
+    tab_cdp: &CdpClient,
+    expected_hosts: &[&str],
+    max_wait: Duration,
+) -> Result<String, String> {
+    const READY_PROBE_JS: &str = "({ url: String(location.href || ''), ready: String(document.readyState || ''), len: (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0 })";
+
+    let started = Instant::now();
+    let deadline = started + max_wait;
+    let mut last_url = String::new();
+    let mut last_err: Option<String> = None;
+
+    while Instant::now() < deadline {
+        match tab_cdp.eval_json(READY_PROBE_JS).await {
+            Ok(v) => {
+                let url = v
+                    .get("url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let ready = v
+                    .get("ready")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let len = v.get("len").and_then(|x| x.as_u64()).unwrap_or(0);
+
+                if !url.is_empty() {
+                    last_url = url.clone();
+                }
+
+                let lower_url = url.to_ascii_lowercase();
+                if lower_url.is_empty() || lower_url == "about:blank" {
+                    sleep(TAB_READY_POLL_INTERVAL).await;
+                    continue;
+                }
+
+                if lower_url.starts_with("chrome-error://")
+                    || lower_url.starts_with("edge-error://")
+                {
+                    return Err("页面加载失败（网络或代理异常：chrome-error）".to_string());
+                }
+
+                if is_google_passive_auth_hop(&url) {
+                    sleep(TAB_READY_POLL_INTERVAL).await;
+                    continue;
+                }
+
+                if is_google_interactive_signin(&url) && ready == "complete" {
+                    return Ok(url);
+                }
+
+                if !url_matches_expected_hosts(&url, expected_hosts) {
+                    sleep(TAB_READY_POLL_INTERVAL).await;
+                    continue;
+                }
+
+                let elapsed = started.elapsed();
+                let ready_enough = (ready == "complete"
+                    || (ready == "interactive" && elapsed >= Duration::from_secs(2)))
+                    && len > 80;
+                let fallback_complete =
+                    ready == "complete" && elapsed >= Duration::from_secs(3);
+
+                if ready_enough || fallback_complete {
+                    sleep(TAB_READY_STABLE_WAIT).await;
+                    return Ok(url);
+                }
+            }
+            Err(e) => {
+                if tab_cdp.is_closed() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+        sleep(TAB_READY_POLL_INTERVAL).await;
+    }
+
+    let last_lower = last_url.to_ascii_lowercase();
+    if last_lower.is_empty() || last_lower == "about:blank" {
+        if let Some(err) = last_err {
+            return Err(format!("页面等待超时且未加载到目标页: {}", err));
+        }
+        return Err("页面等待超时（停留在空白页）".to_string());
+    }
+    if !expected_hosts.is_empty()
+        && !url_matches_expected_hosts(&last_url, expected_hosts)
+        && !is_google_interactive_signin(&last_url)
+    {
+        if let Some(err) = last_err {
+            return Err(format!(
+                "页面等待超时且未进入目标域（当前: {}，最后错误: {}）",
+                last_url, err
+            ));
+        }
+        return Err(format!(
+            "页面等待超时且未进入目标域（当前: {}）",
+            last_url
+        ));
+    }
+
+    Ok(last_url)
+}
+
+async fn eval_probe_js_with_retry(
+    tab_cdp: &CdpClient,
+    expected_hosts: &[&str],
+    js: &str,
+    per_attempt_timeout: Duration,
+    max_attempts: usize,
+) -> Result<serde_json::Value, String> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+
+    for attempt in 0..attempts {
+        match tab_cdp.eval_json_async_timeout(js, per_attempt_timeout).await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if attempt + 1 < attempts
+                    && !tab_cdp.is_closed()
+                    && is_transient_eval_context_err(&err)
+                {
+                    sleep(RETRY_WAIT_BEFORE_RECHECK).await;
+                    if let Err(wait_err) =
+                        wait_for_tab_page_ready(tab_cdp, expected_hosts, RETRY_READY_WAIT).await
+                    {
+                        if tab_cdp.is_closed() || wait_err.contains("chrome-error") {
+                            return Err(wait_err);
+                        }
+                    }
+                    last_err = err;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 fn build_authuser_url(base: &str, email: &str) -> Result<String, String> {
@@ -189,7 +506,7 @@ fn build_authuser_url(base: &str, email: &str) -> Result<String, String> {
 }
 
 /// 家庭组采集脚本：
-/// - 等待文档渲染完成（最多 18×500ms + 900ms 稳定期）
+/// - 等待文档渲染完成（外层已就绪，内部保留最多 8×400ms + 500ms 作为第二道保险）
 /// - 登录重定向检查
 /// - Layer 1: 扫描 `a[href*="family/member/"], a[href*="family/pendingmember/"]`，同源 fetch 解析 `AF_initDataCallback(` JSON 树
 /// - Layer 1.5: 无成员时查 `/family/pendinginvitations?hl=en` 判定 `pending_invitation`
@@ -199,13 +516,62 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
 
-  // 等待文档渲染完成（最多 18 * 500ms）
-  for (let i = 0; i < 18; i++) {
+  function isAccountsGoogleHost(host) {
+    const h = String(host || '').toLowerCase();
+    if (h === 'accounts.google.com') return true;
+    if (!h.startsWith('accounts.google.')) return false;
+    const suffix = h.slice('accounts.google.'.length);
+    return /^[a-z]{2}$/.test(suffix) || /^(?:co|com)\.[a-z]{2}$/.test(suffix);
+  }
+
+  function isPassiveAuthHop(href) {
+    try {
+      const u = new URL(String(href || ''));
+      if (u.protocol !== 'https:' || u.port) return false;
+      const host = u.hostname.toLowerCase();
+      if (!isAccountsGoogleHost(host) && host !== 'accounts.youtube.com') return false;
+      const p = u.pathname.toLowerCase();
+      if (p.includes('checkcookie') || p.includes('setsid') || p.includes('rotatecookies')
+          || p.includes('setosid') || p.includes('postmessagerelay')) {
+        return true;
+      }
+      if (p.includes('servicelogin')) {
+        for (const [k, v] of u.searchParams.entries()) {
+          if (k.toLowerCase() === 'passive') {
+            const vt = String(v || '').trim();
+            if (vt.toLowerCase() === 'true' || (/^\d+$/.test(vt) && /[1-9]/.test(vt))) return true;
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isInteractiveSignIn(href) {
+    if (isPassiveAuthHop(href)) return false;
+    try {
+      const u = new URL(String(href || ''));
+      if (u.protocol !== 'https:' || u.port) return false;
+      if (!isAccountsGoogleHost(u.hostname)) return false;
+      const p = u.pathname.toLowerCase();
+      return p.includes('/v3/signin') || p.includes('/servicelogin')
+        || p.includes('/interactive/') || p.includes('/signin')
+        || p.includes('/accountchooser') || p.includes('/interactivelogin');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 等待文档渲染与被动 Cookie 同步跳完成（最多 8 * 400ms，作为第二道保险）
+  for (let i = 0; i < 8; i++) {
     const href = String(window.location.href || '');
-    const lowerHref = href.toLowerCase();
-    if (lowerHref.includes('accounts.google.com/v3/signin')
-        || lowerHref.includes('accounts.google.com/servicelogin')
-        || lowerHref.includes('accounts.google.com/interactive/')) {
+    if (isPassiveAuthHop(href)) {
+      await sleep(400);
+      continue;
+    }
+    if (isInteractiveSignIn(href)) {
       return { family_status: 'not_logged_in', url: href, members: [], plan_hint: null, error: null };
     }
     const textLen = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
@@ -213,15 +579,13 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     if (document.readyState === 'complete' && (hasLinks || textLen > 80)) {
       break;
     }
-    await sleep(500);
+    await sleep(400);
   }
-  await sleep(900);
+  await sleep(500);
 
   const finalHref = String(window.location.href || '');
   const finalLowerHref = finalHref.toLowerCase();
-  if (finalLowerHref.includes('accounts.google.com/v3/signin')
-      || finalLowerHref.includes('accounts.google.com/servicelogin')
-      || finalLowerHref.includes('accounts.google.com/signin')) {
+  if (isInteractiveSignIn(finalHref)) {
     return { family_status: 'not_logged_in', url: finalHref, members: [], plan_hint: null, error: null };
   }
 
@@ -536,11 +900,68 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
 /// 仅在包含当前方案上下文标记的区域（current plan / your plan / 当前方案 / 已订阅 / manage 等）中匹配，
 /// 严格过滤页面底部的升级/推销广告卡片，宁可返回 null 也绝不误判已订阅。
 const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function isAccountsGoogleHost(host) {
+    const h = String(host || '').toLowerCase();
+    if (h === 'accounts.google.com') return true;
+    if (!h.startsWith('accounts.google.')) return false;
+    const suffix = h.slice('accounts.google.'.length);
+    return /^[a-z]{2}$/.test(suffix) || /^(?:co|com)\.[a-z]{2}$/.test(suffix);
+  }
+
+  function isPassiveAuthHop(href) {
+    try {
+      const u = new URL(String(href || ''));
+      if (u.protocol !== 'https:' || u.port) return false;
+      const host = u.hostname.toLowerCase();
+      if (!isAccountsGoogleHost(host) && host !== 'accounts.youtube.com') return false;
+      const p = u.pathname.toLowerCase();
+      if (p.includes('checkcookie') || p.includes('setsid') || p.includes('rotatecookies')
+          || p.includes('setosid') || p.includes('postmessagerelay')) {
+        return true;
+      }
+      if (p.includes('servicelogin')) {
+        for (const [k, v] of u.searchParams.entries()) {
+          if (k.toLowerCase() === 'passive') {
+            const vt = String(v || '').trim();
+            if (vt.toLowerCase() === 'true' || (/^\d+$/.test(vt) && /[1-9]/.test(vt))) return true;
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isInteractiveSignIn(href) {
+    if (isPassiveAuthHop(href)) return false;
+    try {
+      const u = new URL(String(href || ''));
+      if (u.protocol !== 'https:' || u.port) return false;
+      if (!isAccountsGoogleHost(u.hostname)) return false;
+      const p = u.pathname.toLowerCase();
+      return p.includes('/v3/signin') || p.includes('/servicelogin')
+        || p.includes('/interactive/') || p.includes('/signin')
+        || p.includes('/accountchooser') || p.includes('/interactivelogin');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < 6; i++) {
+    const curHref = String(window.location.href || '');
+    if (isPassiveAuthHop(curHref)) {
+      await sleep(400);
+      continue;
+    }
+    break;
+  }
+
   const href = String(window.location.href || '');
   const lowerHref = href.toLowerCase();
-  if (lowerHref.includes('accounts.google.com/v3/signin')
-      || lowerHref.includes('accounts.google.com/servicelogin')
-      || lowerHref.includes('accounts.google.com/signin')) {
+  if (isInteractiveSignIn(href)) {
     return { not_logged_in: true, plan: null };
   }
 
