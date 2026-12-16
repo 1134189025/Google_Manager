@@ -192,7 +192,7 @@ const BatchToolbar = ({
                         title="仅走纯 OAuth 零压力通道串行检测权益、反重力与已授权 Colab（不拉起无头浏览器）"
                     >
                         <FluentIcon name="sparkle" size={15} />
-                        <span>纯 OAuth 快检</span>
+                        <span>批量检测</span>
                     </button>
                 )}
 
