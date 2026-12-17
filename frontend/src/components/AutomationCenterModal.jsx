@@ -57,16 +57,27 @@ function hasGeminiOauthConfigError(item) {
 
 const AutoScrollLogBox = ({ logs }) => {
     const containerRef = useRef(null);
+    const shouldStickBottomRef = useRef(true);
+    const lastLogLine = logs.length > 0 ? logs[logs.length - 1] : '';
+
+    const handleScroll = useCallback(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        shouldStickBottomRef.current = distanceToBottom < 40;
+    }, []);
+
     useEffect(() => {
         const el = containerRef.current;
-        if (el) {
+        if (el && shouldStickBottomRef.current) {
             el.scrollTop = el.scrollHeight;
         }
-    }, [logs.length]);
+    }, [logs.length, lastLogLine]);
 
     return (
         <div
             ref={containerRef}
+            onScroll={handleScroll}
             className="mt-2 ml-7 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] space-y-1 font-mono text-[10.5px] gm-text-2 overflow-y-auto"
             style={{ maxHeight: 220 }}
         >
@@ -76,6 +87,48 @@ const AutoScrollLogBox = ({ logs }) => {
                 </div>
             ))}
         </div>
+    );
+};
+
+const LiveTotpCopyButton = ({ secret, copied, onCopyCode }) => {
+    const [tick, setTick] = useState(() => Math.floor(Date.now() / 1000));
+
+    useEffect(() => {
+        if (!secret) return undefined;
+        const refreshNow = () => setTick(Math.floor(Date.now() / 1000));
+        const handleVisibility = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            refreshNow();
+        };
+        refreshNow();
+        const timer = setInterval(refreshNow, 1000);
+        document.addEventListener('visibilitychange', handleVisibility);
+        window.addEventListener('focus', refreshNow);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            window.removeEventListener('focus', refreshNow);
+        };
+    }, [secret]);
+
+    const totp = useMemo(() => (secret ? computeLocalTotp(secret, tick) : null), [secret, tick]);
+    if (!totp) return null;
+
+    return (
+        <button
+            type="button"
+            onClick={() => onCopyCode(totp.code)}
+            className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 inline-flex items-center gap-1.5"
+            title="点击复制 6 位实时 2FA 验证码"
+        >
+            <span className="font-mono font-semibold" style={{ color: 'var(--primary)' }}>
+                {copied ? '已复制 2FA' : `2FA ${totp.code}`}
+            </span>
+            <span className="font-mono text-[10px] gm-text-3 tabular-nums">{totp.expiry}s</span>
+            <span className="w-8">
+                <CountdownBar remaining={totp.expiry} period={30} />
+            </span>
+        </button>
     );
 };
 
@@ -145,13 +198,76 @@ const RUNNING_STATUS_SET = new Set([
 
 const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24];
 
+const ROTATE_META_STORAGE_KEY = 'gm.automation.rotateMetaByJobId';
+
+function readStoredRotateMeta(jobId) {
+    if (!jobId || typeof sessionStorage === 'undefined') return null;
+    try {
+        const raw = sessionStorage.getItem(ROTATE_META_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        const entry = parsed[String(jobId)];
+        if (!entry || typeof entry !== 'object') return null;
+        return {
+            rotatePassword: Boolean(entry.rotatePassword),
+            rotateTotp: Boolean(entry.rotateTotp),
+            passwordMode: entry.passwordMode === 'custom' ? 'custom' : (entry.passwordMode === 'random' ? 'random' : null),
+            passwordLength: entry.passwordLength != null ? Number(entry.passwordLength) || 16 : null,
+            circuitBreakerThreshold: entry.circuitBreakerThreshold != null ? Number(entry.circuitBreakerThreshold) : 4,
+        };
+    } catch {
+        return null;
+    }
+}
+
+function writeStoredRotateMeta(jobId, meta) {
+    if (!jobId || !meta || typeof sessionStorage === 'undefined') return;
+    try {
+        let map = {};
+        try {
+            const raw = sessionStorage.getItem(ROTATE_META_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') map = parsed;
+            }
+        } catch {
+            map = {};
+        }
+        // 严格只存非敏感策略元数据，绝不持久化 customPassword 明文
+        map[String(jobId)] = {
+            rotatePassword: Boolean(meta.rotatePassword),
+            rotateTotp: Boolean(meta.rotateTotp),
+            passwordMode: meta.passwordMode === 'custom' ? 'custom' : (meta.passwordMode === 'random' ? 'random' : null),
+            passwordLength: meta.passwordLength != null ? Number(meta.passwordLength) || 16 : null,
+            circuitBreakerThreshold: meta.circuitBreakerThreshold != null ? Number(meta.circuitBreakerThreshold) : 4,
+        };
+        // 仅保留最近 10 个 jobId 记录，避免 sessionStorage 膨胀
+        const keys = Object.keys(map);
+        if (keys.length > 10) {
+            for (const oldKey of keys.slice(0, keys.length - 10)) {
+                delete map[oldKey];
+            }
+        }
+        sessionStorage.setItem(ROTATE_META_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+        // 忽略受限存储环境
+    }
+}
+
 function validateCustomPasswordInput(value) {
     const pwd = String(value ?? '');
     if (pwd.length === 0 || pwd.trim().length === 0) {
         return '自定义密码不能为空或纯空白';
     }
+    if (pwd !== pwd.trim() || /^\s|\s$/.test(pwd)) {
+        return '自定义密码不能以空白字符开头或结尾';
+    }
     if (/[\u0000-\u001F\u007F]/.test(pwd)) {
         return '自定义密码不能包含换行或控制字符';
+    }
+    if (/[^\x20-\x7E]/.test(pwd)) {
+        return '自定义密码仅支持可打印 ASCII 字符（英文、数字及常用符号）';
     }
     const charLen = Array.from(pwd).length;
     if (charLen < 8) {
@@ -163,9 +279,28 @@ function validateCustomPasswordInput(value) {
     return '';
 }
 
+function getCustomPasswordImportWarning(value) {
+    const pwd = String(value ?? '');
+    if (!pwd) return '';
+    if (/[|<>]|--|——/.test(pwd)) {
+        return '提示：密码包含 | / -- / < > 等导入分隔或标签字符，导出后重新导入时可能被误拆';
+    }
+    return '';
+}
+
 const DEAD_END_STEP_BADGES = {
     identity_unverifiable: '无法验证 · 已自动结束',
     security_change_blocked: '风控限制 · 已结束',
+    account_disabled: '账号停用 · 已结束',
+    totp_setup_required: '未开 2FA · 已结束',
+    password_rejected: '密码被拒 · 已结束',
+    watchdog_timeout: '超时 · 已自动退出',
+    worker_aborted: '工作线程中断 · 已终止',
+};
+
+const PARTIAL_ROTATE_STEP_BADGES = {
+    partial_rotated_totp_failed: '密码已改 · 2FA 未完成',
+    partial_rotated_totp_cancelled: '密码已改 · 2FA 已跳过',
 };
 
 const JOB_STATUS_LABELS = {
@@ -281,6 +416,7 @@ const AutomationCenterModal = ({
     const [mode, setMode] = useState(initialMode);
     const [scope, setScope] = useState(initialScope);
     const [lockedSingleAccountId, setLockedSingleAccountId] = useState(singleTargetAccountId ?? null);
+    const [lockedRerunIds, setLockedRerunIds] = useState(null);
     const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
     const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
     const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
@@ -306,33 +442,59 @@ const AutomationCenterModal = ({
     const [localSmsMap, setLocalSmsMap] = useState({});
     const [localSmsLoadingMap, setLocalSmsLoadingMap] = useState({});
     const [fetchedAccountsMap, setFetchedAccountsMap] = useState({});
-    const [totpTick, setTotpTick] = useState(() => Math.floor(Date.now() / 1000));
 
     const copiedTimerRef = useRef(null);
     const wasOpenRef = useRef(false);
     const lastOpenSeqRef = useRef(openSeq);
     const userEditedConfigRef = useRef(false);
-    const lastRotateConfigRef = useRef(null);
+    // 仅在内存保存最近一次 rotate_security 的策略元数据（按 jobId 索引，绝不跨任务泄漏 customPassword）
+    const lastRotateMetaByJobIdRef = useRef({});
+    const confirmingStopRef = useRef(false);
     const fetchingAccountIdsRef = useRef(new Set());
     const prevExternalSmsSigRef = useRef({});
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
 
+    const clearSensitiveRotateInputs = useCallback(() => {
+        setCustomPassword('');
+        setShowCustomPassword(false);
+    }, []);
+
+    const resetRotateConfigToDefault = useCallback(() => {
+        setRotatePassword(true);
+        setRotateTotp(true);
+        setPasswordMode('random');
+        setPasswordLength(16);
+        setCustomPassword('');
+        setShowCustomPassword(false);
+        setCircuitBreakerEnabled(true);
+        setCircuitBreakerThreshold(4);
+    }, []);
+
     const markConfigEdited = useCallback(() => {
         userEditedConfigRef.current = true;
     }, []);
 
-    // 在弹窗打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时初始化模式、范围、视图与配置
+    // 在弹窗关闭沿清空敏感明文密码输入；在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
     useEffect(() => {
+        const closedNow = wasOpenRef.current && !isOpen;
         const openedNow = !wasOpenRef.current && isOpen;
         const seqChanged = isOpen && openSeq !== lastOpenSeqRef.current;
         wasOpenRef.current = isOpen;
         lastOpenSeqRef.current = openSeq;
+
+        if (closedNow) {
+            clearSensitiveRotateInputs();
+            setLockedRerunIds(null);
+            return;
+        }
         if (!openedNow && !seqChanged) return;
 
         userEditedConfigRef.current = false;
         setMode(initialMode || 'full_probe');
         setLockedSingleAccountId(singleTargetAccountId ?? null);
+        setLockedRerunIds(null);
+        resetRotateConfigToDefault();
         if (initialScope === 'selected' && selectedIds.length > 0) {
             setScope('selected');
         } else if (initialScope === 'filtered') {
@@ -354,7 +516,26 @@ const AutomationCenterModal = ({
             ? initialViewMode
             : 'auto';
         setViewMode(resolvedInitialView);
-    }, [isOpen, openSeq, initialMode, initialScope, initialViewMode, singleTargetAccountId, selectedIds.length, settings]);
+    }, [
+        isOpen,
+        openSeq,
+        initialMode,
+        initialScope,
+        initialViewMode,
+        singleTargetAccountId,
+        selectedIds.length,
+        settings,
+        clearSensitiveRotateInputs,
+        resetRotateConfigToDefault,
+    ]);
+
+    // 任务结束时同步清理输入框中的明文自定义密码，防止跨任务残留
+    const jobStatusForCleanup = job?.status;
+    useEffect(() => {
+        if (jobStatusForCleanup === 'completed' || jobStatusForCleanup === 'stopped') {
+            clearSensitiveRotateInputs();
+        }
+    }, [jobStatusForCleanup, clearSensitiveRotateInputs]);
 
     // settings 异步加载更新时，仅在弹窗打开且用户尚未手动修改配置时同步表单字段，绝不覆盖 viewMode
     useEffect(() => {
@@ -366,11 +547,12 @@ const AutomationCenterModal = ({
         setEnableMembershipScan(settings.enableMembershipScan !== false);
     }, [isOpen, settings]);
 
-    // 弹窗打开期间注册 Escape 关闭监听
+    // 弹窗打开期间注册 Escape 关闭监听（停止确认框弹出期间屏蔽 Escape 防连带关闭）
     useEffect(() => {
         if (!isOpen) return undefined;
         const onKeyDown = (e) => {
             if (e.key === 'Escape') {
+                if (confirmingStopRef.current) return;
                 e.preventDefault();
                 onCloseRef.current?.();
             }
@@ -447,25 +629,6 @@ const AutomationCenterModal = ({
         });
     }, [smsCodes]);
 
-    // 待人工区实时 2FA 每秒刷新 + 窗口回到前台/聚焦时立刻刷新
-    useEffect(() => {
-        if (!isOpen || waitingHumanItems.length === 0) return undefined;
-        const refreshNow = () => setTotpTick(Math.floor(Date.now() / 1000));
-        const handleVisibility = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            refreshNow();
-        };
-        refreshNow();
-        const timer = setInterval(refreshNow, 1000);
-        document.addEventListener('visibilitychange', handleVisibility);
-        window.addEventListener('focus', refreshNow);
-        return () => {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', handleVisibility);
-            window.removeEventListener('focus', refreshNow);
-        };
-    }, [isOpen, waitingHumanItems.length]);
-
     // 展示监控面板还是配置面板
     const hasFinishedJob = Boolean(job && (job.status === 'completed' || job.status === 'stopped'));
     const showMonitor = viewMode === 'monitor'
@@ -505,7 +668,7 @@ const AutomationCenterModal = ({
     }, [isOpen, lockedSingleAccountId, accountsById, fetchedAccountsMap]);
 
     const baseTargetIds = useMemo(() => {
-        if (scope === 'selected' && selectedIds.length > 0) return selectedIds;
+        if (scope === 'selected') return selectedIds.length > 0 ? selectedIds : [];
         if (scope === 'filtered') return filteredIds;
         return allIds;
     }, [scope, selectedIds, filteredIds, allIds]);
@@ -513,6 +676,9 @@ const AutomationCenterModal = ({
     const effectiveTargetIds = useMemo(() => {
         if (lockedSingleAccountId != null) {
             return [lockedSingleAccountId];
+        }
+        if (Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0) {
+            return lockedRerunIds;
         }
         if (!onlyUnprocessed || mode === 'rotate_security') return baseTargetIds;
         return baseTargetIds.filter((id) => {
@@ -528,12 +694,17 @@ const AutomationCenterModal = ({
                 || !p?.antigravityStatus
                 || p.antigravityStatus === 'unknown';
         });
-    }, [lockedSingleAccountId, baseTargetIds, onlyUnprocessed, probesById, mode]);
+    }, [lockedSingleAccountId, lockedRerunIds, baseTargetIds, onlyUnprocessed, probesById, mode]);
 
     const customPasswordError = useMemo(() => {
         if (!rotatePassword || passwordMode !== 'custom') return '';
         return validateCustomPasswordInput(customPassword);
     }, [rotatePassword, passwordMode, customPassword]);
+
+    const customPasswordWarning = useMemo(() => {
+        if (!rotatePassword || passwordMode !== 'custom' || customPasswordError) return '';
+        return getCustomPasswordImportWarning(customPassword);
+    }, [rotatePassword, passwordMode, customPassword, customPasswordError]);
 
     const rotateValidationError = useMemo(() => {
         if (mode !== 'rotate_security') return '';
@@ -568,25 +739,26 @@ const AutomationCenterModal = ({
 
     const failedOrCancelledIds = useMemo(() => {
         if (!Array.isArray(job?.items)) return [];
+        const includeProbeError = job?.mode === 'full_probe' || job?.mode === 'probe_fast_oauth';
         const seen = new Set();
         const ids = [];
         for (const it of job.items) {
             const id = it?.accountId;
             if (id == null || seen.has(id)) continue;
             const st = it?.status;
-            const probeStatus = probesById?.[id]?.antigravityStatus;
+            const probeStatus = includeProbeError ? probesById?.[id]?.antigravityStatus : null;
             if (
                 st === 'failed'
                 || st === 'cancelled'
                 || st === 'skipped'
-                || probeStatus === 'error'
+                || (includeProbeError && probeStatus === 'error')
             ) {
                 seen.add(id);
                 ids.push(id);
             }
         }
         return ids;
-    }, [job?.items, probesById]);
+    }, [job?.items, job?.mode, probesById]);
 
     const filteredQueueItems = useMemo(() => {
         const list = Array.isArray(job?.items) ? job.items : [];
@@ -682,11 +854,14 @@ const AutomationCenterModal = ({
                 : res;
             const status = String(payload?.status || (res?.success === false ? 'error' : 'empty'));
             const isFailure = res?.success === false || status === 'error' || status === 'invalid_link';
+            const errMsg = String(payload?.error || payload?.message || res?.message || '获取失败');
+            if (isFailure) {
+                onNotify?.(`短信验证码获取失败：${errMsg}`, 'error');
+            }
             setLocalSmsMap(prev => {
                 const prevEntry = prev[id] || smsCodes[id];
                 const prevCode = prevEntry?.code ? String(prevEntry.code) : null;
                 if (isFailure) {
-                    const errMsg = String(payload?.error || payload?.message || res?.message || '获取失败');
                     return {
                         ...prev,
                         [id]: {
@@ -714,6 +889,7 @@ const AutomationCenterModal = ({
             });
         } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err || '获取失败');
+            onNotify?.(`短信验证码获取失败：${errMsg}`, 'error');
             setLocalSmsMap(prev => {
                 const prevEntry = prev[id] || smsCodes[id];
                 const prevCode = prevEntry?.code ? String(prevEntry.code) : null;
@@ -731,7 +907,20 @@ const AutomationCenterModal = ({
         } finally {
             setLocalSmsLoadingMap(prev => ({ ...prev, [id]: false }));
         }
-    }, [onSmsRefresh, smsCodes]);
+    }, [onNotify, onSmsRefresh, smsCodes]);
+
+    const persistRotateMetaForJob = useCallback((jobId, rotateCfg) => {
+        if (!jobId || !rotateCfg) return;
+        const meta = {
+            rotatePassword: Boolean(rotateCfg.rotatePassword),
+            rotateTotp: Boolean(rotateCfg.rotateTotp),
+            passwordMode: rotateCfg.passwordMode || null,
+            passwordLength: rotateCfg.passwordLength ?? null,
+            circuitBreakerThreshold: rotateCfg.circuitBreakerThreshold ?? 4,
+        };
+        lastRotateMetaByJobIdRef.current[String(jobId)] = meta;
+        writeStoredRotateMeta(jobId, meta);
+    }, []);
 
     const handleStart = async () => {
         if (submitting || effectiveTargetIds.length === 0 || Boolean(rotateValidationError)) return;
@@ -747,13 +936,19 @@ const AutomationCenterModal = ({
                 skipAlreadyLoggedIn: Boolean(skipAlreadyLoggedIn),
                 forceRecheck: Boolean(forceRecheck),
             };
+            let rotateCfg = null;
             if (mode === 'rotate_security') {
-                const rotateCfg = buildRotatePayload();
-                lastRotateConfigRef.current = rotateCfg;
+                rotateCfg = buildRotatePayload();
                 Object.assign(payload, rotateCfg);
             }
             const res = await startJob?.(payload);
             if (res?.success) {
+                if (mode === 'rotate_security' && rotateCfg && res.data?.jobId) {
+                    persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                }
+                // 任务启动成功后立即清空明文自定义密码与一次性重跑锁定，杜绝跨任务残留
+                clearSensitiveRotateInputs();
+                setLockedRerunIds(null);
                 setViewMode('monitor');
             }
         } finally {
@@ -764,22 +959,71 @@ const AutomationCenterModal = ({
     const handleRerunFailed = async () => {
         if (submitting || failedOrCancelledIds.length === 0 || !job) return;
         const rerunMode = job.mode || 'full_probe';
-        const rotateCfg = rerunMode === 'rotate_security'
-            ? (lastRotateConfigRef.current || buildRotatePayload())
-            : null;
-        if (rerunMode === 'rotate_security' && rotateCfg) {
-            if (!rotateCfg.rotatePassword && !rotateCfg.rotateTotp) {
+
+        let rotateCfg = null;
+        if (rerunMode === 'rotate_security') {
+            const jobIdKey = job.jobId ? String(job.jobId) : '';
+            const storedMeta = (jobIdKey && lastRotateMetaByJobIdRef.current[jobIdKey])
+                || readStoredRotateMeta(jobIdKey);
+
+            // 找不回上次策略元数据（如跨会话重启）：绝不静默按默认「改密+换 2FA」开跑，退回配置页并预选失败账号
+            if (!storedMeta) {
+                markConfigEdited();
+                resetRotateConfigToDefault();
+                setMode('rotate_security');
+                setLockedSingleAccountId(null);
+                setLockedRerunIds([...failedOrCancelledIds]);
+                setViewMode('config');
+                onNotify?.(
+                    '未找到上次改密 / 换 2FA 策略记录，已为您预选异常账号，请确认策略与密码后再启动',
+                    'warning',
+                );
+                return;
+            }
+
+            // 上次策略为自定义密码，但明文密码已在关闭/结束后清空：禁止静默退回 random，回配置页要求重输
+            if (storedMeta.rotatePassword && storedMeta.passwordMode === 'custom') {
+                markConfigEdited();
+                setMode('rotate_security');
+                setLockedSingleAccountId(null);
+                setLockedRerunIds([...failedOrCancelledIds]);
+                setRotatePassword(Boolean(storedMeta.rotatePassword));
+                setRotateTotp(Boolean(storedMeta.rotateTotp));
+                setPasswordMode('custom');
+                setPasswordLength(storedMeta.passwordLength || 16);
+                const threshold = Number(storedMeta.circuitBreakerThreshold);
+                if (threshold === 0) {
+                    setCircuitBreakerEnabled(false);
+                } else {
+                    setCircuitBreakerEnabled(true);
+                    setCircuitBreakerThreshold(Math.max(2, Math.min(10, threshold || 4)));
+                }
+                clearSensitiveRotateInputs();
+                setViewMode('config');
+                onNotify?.(
+                    '自定义密码不会持久保存，已恢复原策略并预选异常账号，请重新输入自定义密码后再执行',
+                    'warning',
+                );
+                return;
+            }
+
+            if (!storedMeta.rotatePassword && !storedMeta.rotateTotp) {
                 onNotify?.('请先配置至少一项改密或换 2FA 策略后再重跑', 'error');
                 return;
             }
-            if (rotateCfg.rotatePassword && rotateCfg.passwordMode === 'custom') {
-                const pwdErr = validateCustomPasswordInput(rotateCfg.customPassword || '');
-                if (pwdErr) {
-                    onNotify?.(`${pwdErr}，请重新发起任务并设置密码`, 'error');
-                    return;
-                }
-            }
+
+            rotateCfg = {
+                rotatePassword: Boolean(storedMeta.rotatePassword),
+                rotateTotp: Boolean(storedMeta.rotateTotp),
+                passwordMode: storedMeta.rotatePassword ? 'random' : null,
+                customPassword: null,
+                passwordLength: storedMeta.rotatePassword ? (Number(storedMeta.passwordLength) || 16) : null,
+                circuitBreakerThreshold: Number.isFinite(Number(storedMeta.circuitBreakerThreshold))
+                    ? Number(storedMeta.circuitBreakerThreshold)
+                    : 4,
+            };
         }
+
         setSubmitting(true);
         try {
             const payload = {
@@ -793,11 +1037,13 @@ const AutomationCenterModal = ({
                 forceRecheck: true,
             };
             if (rotateCfg) {
-                lastRotateConfigRef.current = rotateCfg;
                 Object.assign(payload, rotateCfg);
             }
             const res = await startJob?.(payload);
             if (res?.success) {
+                if (rotateCfg && res.data?.jobId) {
+                    persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                }
                 setQueueFilter('all');
                 setViewMode('monitor');
             }
@@ -807,17 +1053,23 @@ const AutomationCenterModal = ({
     };
 
     const handleStopConfirm = async () => {
-        const confirmed = await confirmDialog(
-            '确定要停止当前浏览器自动化任务吗？\n\n未开始的排队账号将标记为已取消，正在等待人工验证的窗口将停止监控。',
-            {
-                title: '停止自动化任务',
-                kind: 'warning',
-                okLabel: '确认全部停止',
-                cancelLabel: '继续执行',
-            },
-        );
-        if (!confirmed) return;
-        await stopJob?.();
+        if (confirmingStopRef.current) return;
+        confirmingStopRef.current = true;
+        try {
+            const confirmed = await confirmDialog(
+                '确定要停止当前浏览器自动化任务吗？\n\n未开始的排队账号将标记为已取消，正在等待人工验证的窗口将停止监控。',
+                {
+                    title: '停止自动化任务',
+                    kind: 'warning',
+                    okLabel: '确认全部停止',
+                    cancelLabel: '继续执行',
+                },
+            );
+            if (!confirmed) return;
+            await stopJob?.();
+        } finally {
+            confirmingStopRef.current = false;
+        }
     };
 
     if (!isOpen) return null;
@@ -883,6 +1135,9 @@ const AutomationCenterModal = ({
                                                 type="button"
                                                 onClick={() => {
                                                     markConfigEdited();
+                                                    if (card.id !== 'rotate_security') {
+                                                        clearSensitiveRotateInputs();
+                                                    }
                                                     setMode(card.id);
                                                 }}
                                                 className={`gm-auto-mode-card ${active ? 'is-active' : ''}`}
@@ -917,7 +1172,10 @@ const AutomationCenterModal = ({
                                 {lockedSingleAccountId != null ? (
                                     <div className="flex items-center justify-between gap-2.5 flex-wrap px-3 py-2 rounded-lg border border-[var(--primary)]/35 bg-[var(--primary)]/10">
                                         <div className="flex items-center gap-2 min-w-0">
-                                            <KeyRound size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                                            {(() => {
+                                                const ActiveModeIcon = MODE_CARDS.find(c => c.id === mode)?.icon || KeyRound;
+                                                return <ActiveModeIcon size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />;
+                                            })()}
                                             <span className="text-xs gm-text-1 truncate">
                                                 当前目标：单个账号{' '}
                                                 <strong className="font-mono">
@@ -936,8 +1194,27 @@ const AutomationCenterModal = ({
                                             切回批量范围
                                         </button>
                                     </div>
+                                ) : Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0 ? (
+                                    <div className="flex items-center justify-between gap-2.5 flex-wrap px-3 py-2 rounded-lg border border-[var(--primary)]/35 bg-[var(--primary)]/10">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                            <RotateCcw size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                                            <span className="text-xs gm-text-1 truncate">
+                                                已预选上次异常账号（共 <strong className="font-mono">{lockedRerunIds.length}</strong> 个），请确认策略后启动
+                                            </span>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                markConfigEdited();
+                                                setLockedRerunIds(null);
+                                            }}
+                                            className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 shrink-0"
+                                        >
+                                            改选其他范围
+                                        </button>
+                                    </div>
                                 ) : (
-                                    <>
+                                    <div className="space-y-2">
                                         <div className="flex items-center gap-3 flex-wrap">
                                             {selectedIds.length > 0 && (
                                                 <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
@@ -981,36 +1258,45 @@ const AutomationCenterModal = ({
                                                 <span>全部账号 ({allIds.length} 个)</span>
                                             </label>
                                         </div>
-
-                                        {mode !== 'rotate_security' && (
-                                            <div className="pt-1 border-t border-[var(--border-light)] flex items-center justify-between gap-3 flex-wrap">
-                                                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={onlyUnprocessed}
-                                                        onChange={(e) => {
-                                                            markConfigEdited();
-                                                            setOnlyUnprocessed(e.target.checked);
-                                                        }}
-                                                        className="gm-checkbox"
-                                                    />
-                                                    <span>仅处理未登录 / 未检测账号</span>
-                                                </label>
-                                                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={forceRecheck}
-                                                        onChange={(e) => {
-                                                            markConfigEdited();
-                                                            setForceRecheck(e.target.checked);
-                                                        }}
-                                                        className="gm-checkbox"
-                                                    />
-                                                    <span>强制重检（忽略近期检测缓存）</span>
-                                                </label>
+                                        {scope === 'selected' && selectedIds.length === 0 && (
+                                            <div className="text-[11px] text-amber-500">
+                                                当前已勾选账号列表为空，请重新勾选账号或切换到「当前筛选 / 全部账号」后再启动。
                                             </div>
                                         )}
-                                    </>
+                                    </div>
+                                )}
+
+                                {mode !== 'rotate_security' && (
+                                    <div className="pt-1 border-t border-[var(--border-light)] flex items-center justify-between gap-3 flex-wrap">
+                                        {lockedSingleAccountId == null && !(Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0) && (
+                                            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={onlyUnprocessed}
+                                                    onChange={(e) => {
+                                                        markConfigEdited();
+                                                        setOnlyUnprocessed(e.target.checked);
+                                                    }}
+                                                    className="gm-checkbox"
+                                                />
+                                                <span>仅处理未登录 / 未检测账号</span>
+                                            </label>
+                                        )}
+                                        {mode !== 'login_only' && (
+                                            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={forceRecheck}
+                                                    onChange={(e) => {
+                                                        markConfigEdited();
+                                                        setForceRecheck(e.target.checked);
+                                                    }}
+                                                    className="gm-checkbox"
+                                                />
+                                                <span>强制重检（忽略近期检测缓存）</span>
+                                            </label>
+                                        )}
+                                    </div>
                                 )}
                             </div>
 
@@ -1159,9 +1445,17 @@ const AutomationCenterModal = ({
                                                                     <span>随机填充</span>
                                                                 </button>
                                                             </div>
-                                                            {customPasswordError && (
+                                                            {customPasswordError ? (
                                                                 <div className="text-[11px] text-red-500">
                                                                     {customPasswordError}
+                                                                </div>
+                                                            ) : customPasswordWarning ? (
+                                                                <div className="text-[11px] text-amber-500">
+                                                                    {customPasswordWarning}
+                                                                </div>
+                                                            ) : (
+                                                                <div className="text-[10.5px] gm-text-3">
+                                                                    8~100 位可打印 ASCII 字符，不能以空格开头或结尾（关闭弹窗后自动清空，不会持久化）
                                                                 </div>
                                                             )}
                                                         </div>
@@ -1479,7 +1773,6 @@ const AutomationCenterModal = ({
                                     <div className="space-y-2">
                                         {waitingHumanItems.map((item) => {
                                             const acc = accountsById[item.accountId] || fetchedAccountsMap[item.accountId];
-                                            const totp = acc?.secret ? computeLocalTotp(acc.secret, totpTick) : null;
                                             const recoveryPrimary = extractPrimaryRecoveryEmail(acc?.recovery);
                                             const smsEntry = localSmsMap[item.accountId] || smsCodes[item.accountId];
                                             const smsCode = smsEntry?.code ? String(smsEntry.code) : '';
@@ -1571,21 +1864,12 @@ const AutomationCenterModal = ({
                                                                     <span>{copiedKey === `pwd-${acc.id}` ? '已复制密码' : '复制密码'}</span>
                                                                 </button>
                                                             )}
-                                                            {totp && (
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleQuickCopy(`totp-${acc.id}`, totp.code, '2FA 验证码')}
-                                                                    className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 inline-flex items-center gap-1.5"
-                                                                    title="点击复制 6 位实时 2FA 验证码"
-                                                                >
-                                                                    <span className="font-mono font-semibold" style={{ color: 'var(--primary)' }}>
-                                                                        2FA {totp.code}
-                                                                    </span>
-                                                                    <span className="font-mono text-[10px] gm-text-3 tabular-nums">{totp.expiry}s</span>
-                                                                    <span className="w-8">
-                                                                        <CountdownBar remaining={totp.expiry} period={30} />
-                                                                    </span>
-                                                                </button>
+                                                            {acc.secret && (
+                                                                <LiveTotpCopyButton
+                                                                    secret={acc.secret}
+                                                                    copied={copiedKey === `totp-${acc.id}`}
+                                                                    onCopyCode={(code) => handleQuickCopy(`totp-${acc.id}`, code, '2FA 验证码')}
+                                                                />
                                                             )}
                                                             {recoveryPrimary && (
                                                                 <button
@@ -1679,9 +1963,21 @@ const AutomationCenterModal = ({
                                                 || fetchedAccountsMap[item.accountId]
                                                 || { id: item.accountId, email: item.email };
                                             const showOauthConfigGuide = hasGeminiOauthConfigError(item);
-                                            const deadEndBadgeLabel = item.status === 'failed'
-                                                ? DEAD_END_STEP_BADGES[String(item.step || '').trim().toLowerCase()] || null
+                                            const normalizedStep = String(item.step || '').trim().toLowerCase();
+                                            const partialRotateBadgeLabel = (
+                                                item.status === 'failed'
+                                                || item.status === 'skipped'
+                                                || item.status === 'cancelled'
+                                            )
+                                                ? PARTIAL_ROTATE_STEP_BADGES[normalizedStep] || null
                                                 : null;
+                                            const deadEndBadgeLabel = !partialRotateBadgeLabel && item.status === 'failed'
+                                                ? DEAD_END_STEP_BADGES[normalizedStep] || null
+                                                : null;
+                                            const rawStatusMessage = String(item.lastMessage || item.message || '');
+                                            const showDeadEndPasswordSavedBadge = Boolean(
+                                                deadEndBadgeLabel && rawStatusMessage.includes('密码已修改并保存'),
+                                            );
                                             const cleanedMessage = cleanAutomationLogText(item.message || item.step);
                                             return (
                                                 <div
@@ -1707,6 +2003,15 @@ const AutomationCenterModal = ({
                                                                 {meta.spinning && <Loader2 size={10} className="animate-spin" />}
                                                                 <span>{meta.label}</span>
                                                             </span>
+                                                            {partialRotateBadgeLabel && (
+                                                                <span
+                                                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium shrink-0 border border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                                                                    title={formatAutomationHumanReason(item.step)}
+                                                                >
+                                                                    <AlertTriangle size={10} className="shrink-0" />
+                                                                    <span>{partialRotateBadgeLabel}</span>
+                                                                </span>
+                                                            )}
                                                             {deadEndBadgeLabel && (
                                                                 <span
                                                                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium shrink-0 border border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300"
@@ -1714,6 +2019,15 @@ const AutomationCenterModal = ({
                                                                 >
                                                                     <ShieldAlert size={10} className="shrink-0" />
                                                                     <span>{deadEndBadgeLabel}</span>
+                                                                </span>
+                                                            )}
+                                                            {showDeadEndPasswordSavedBadge && (
+                                                                <span
+                                                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium shrink-0 border border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                                                                    title="登录密码已修改并保存到本地，但后续 2FA 更换因风控/验证限制未完成"
+                                                                >
+                                                                    <AlertTriangle size={10} className="shrink-0" />
+                                                                    <span>密码已改 · 2FA 未完成</span>
                                                                 </span>
                                                             )}
                                                             {agyMeta && (
@@ -1822,6 +2136,9 @@ const AutomationCenterModal = ({
                                         type="button"
                                         onClick={() => {
                                             markConfigEdited();
+                                            setLockedSingleAccountId(null);
+                                            setLockedRerunIds(null);
+                                            resetRotateConfigToDefault();
                                             setViewMode('config');
                                         }}
                                         className="gm-btn gm-btn-secondary text-xs"

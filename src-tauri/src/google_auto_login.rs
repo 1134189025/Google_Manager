@@ -99,11 +99,11 @@ impl LoginControl {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::SeqCst)
     }
 
     pub fn request_cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::SeqCst);
         self.manual_scan_notify.notify_waiters();
     }
 
@@ -523,13 +523,39 @@ where
         let _ = cdp.send("Network.enable", json!({})).await;
     }
 
-    on_step("navigate", "正在打开 Google 登录页面...");
-    cdp.send("Page.navigate", json!({ "url": target_url }))
-        .await
-        .map_err(|e| format!("导航至登录页失败: {}", e))?;
-    sleep(Duration::from_millis(800)).await;
+    // 归一 MyAccountReauth 目标 URL：若调用方传入 accounts.google.com/...?continue=...，
+    // 保留原页不二次 Page.navigate（避免破坏一次性挑战 token），同时解码出真实 myaccount 目标供落地校验与根页重导航
+    let effective_target_url = if goal == LoginGoal::MyAccountReauth {
+        normalize_myaccount_target_url(target_url)
+    } else {
+        target_url.to_string()
+    };
+
+    let should_skip_initial_navigate = if goal == LoginGoal::MyAccountReauth
+        && is_accounts_google_host(target_url)
+    {
+        let cur_url = cdp
+            .eval_string("String(location.href || '')", false)
+            .await
+            .unwrap_or_default();
+        is_accounts_google_host(&cur_url)
+    } else {
+        false
+    };
+
+    if !should_skip_initial_navigate {
+        on_step("navigate", "正在打开 Google 登录页面...");
+        cdp.send("Page.navigate", json!({ "url": target_url }))
+            .await
+            .map_err(|e| format!("导航至登录页失败: {}", e))?;
+        sleep(Duration::from_millis(800)).await;
+    } else {
+        on_step("reauth_inplace", "已在 Google 身份验证页，直接继续自动二次验证...");
+        sleep(Duration::from_millis(250)).await;
+    }
 
     let mut steps_completed: Vec<String> = Vec::new();
+    let mut sticky_cred_errors = StickyCredentialErrors::default();
 
     // 3) 外层恢复循环（最多 5 次人工接管续跑周期）
     for takeover_cycle in 0..=MAX_HUMAN_TAKEOVER_CYCLES {
@@ -537,11 +563,12 @@ where
             cdp,
             creds,
             goal,
-            target_url,
+            &effective_target_url,
             sms_service,
             control,
             &mut events_rx,
             &mut steps_completed,
+            &mut sticky_cred_errors,
             &mut on_step,
         )
         .await?;
@@ -601,7 +628,7 @@ where
         match wait_for_human_takeover_and_scan(
             cdp,
             goal,
-            target_url,
+            &effective_target_url,
             &outcome.step,
             &outcome.url,
             human_timeout,
@@ -637,15 +664,33 @@ where
                         steps_completed,
                     });
                 }
-                if reason == "identity_unverifiable" || reason == "security_change_blocked" {
-                    let message = if reason == "identity_unverifiable" {
-                        "Google 提示「无法验证你的身份」，已自动终止当前账号，避免无效卡死"
+                if reason == "identity_unverifiable"
+                    || reason == "security_change_blocked"
+                    || reason == "account_disabled"
+                {
+                    let (status, message) = if reason == "identity_unverifiable" {
+                        (
+                            "terminal_failed",
+                            "Google 提示「无法验证你的身份」，已自动终止当前账号，避免无效卡死",
+                        )
+                    } else if reason == "security_change_blocked" {
+                        (
+                            "terminal_failed",
+                            "Google 风控提示当前暂时无法修改此安全设置，已自动终止当前账号",
+                        )
                     } else {
-                        "Google 风控提示当前暂时无法修改此安全设置，已自动终止当前账号"
+                        (
+                            if goal == LoginGoal::MyAccountReauth {
+                                "terminal_failed"
+                            } else {
+                                "manual_action_needed"
+                            },
+                            "检测到账号被停用或登录被拒绝，请人工检查账号状态",
+                        )
                     };
                     on_step(&reason, message);
                     return Ok(AutoLoginOutcome {
-                        status: "terminal_failed".to_string(),
+                        status: status.to_string(),
                         step: reason,
                         url: outcome.url,
                         message: message.to_string(),
@@ -737,6 +782,14 @@ async fn verify_session_with_brief_retry(cdp: &CdpClient, email: &str) -> Result
     Err(last_err)
 }
 
+/// 跨人工接管周期透传的已知凭据失败标记，避免用户未改页面误点「立即扫描」时反复提交同一错误凭据导致风控锁号
+#[derive(Debug, Clone, Default)]
+struct StickyCredentialErrors {
+    email_failed: bool,
+    password_failed: bool,
+    totp_failed: bool,
+}
+
 /// 单轮自动登录状态机（最多 110 轮）
 #[allow(clippy::too_many_arguments)]
 async fn cdp_google_auto_login_pass<FStep>(
@@ -748,6 +801,7 @@ async fn cdp_google_auto_login_pass<FStep>(
     control: &LoginControl,
     events_rx: &mut broadcast::Receiver<CdpEvent>,
     steps_completed: &mut Vec<String>,
+    sticky_cred_errors: &mut StickyCredentialErrors,
     on_step: &mut FStep,
 ) -> Result<AutoLoginOutcome, String>
 where
@@ -789,6 +843,7 @@ where
     let mut unverified_advanced_clicks: u32 = 0;
     let mut unverified_proceed_clicks: u32 = 0;
     let mut oauth_checkbox_attempts: u32 = 0;
+    let mut oauth_renavigate_attempts: u32 = 0;
     let mut non_google_stable_hits: u32 = 0;
     let mut reauth_stable_hits: u32 = 0;
     let mut reauth_root_renavigate_attempts: u32 = 0;
@@ -849,12 +904,22 @@ where
             drain_events_discard(events_rx);
         }
 
-        let snap = match scan_page_snapshot(cdp).await {
-            Ok(s) => {
+        let snap = match scan_page_snapshot_cancellable(cdp, control).await {
+            None => {
+                return Ok(AutoLoginOutcome {
+                    status: "cancelled".to_string(),
+                    step: "cancelled".to_string(),
+                    url: last_url,
+                    message: "已取消自动登录".to_string(),
+                    oauth_callback_url: None,
+                    steps_completed: steps_completed.clone(),
+                });
+            }
+            Some(Ok(s)) => {
                 eval_failures = 0;
                 s
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 eval_failures += 1;
                 if cdp.is_closed() {
                     return Ok(AutoLoginOutcome {
@@ -998,9 +1063,9 @@ where
 
         // 6) GoogleSession / MyAccountReauth 终态检查
         if goal == LoginGoal::GoogleSession {
-            if is_post_login_landing_url(&snap.url) {
+            if is_post_login_landing_url(&snap.url) && !snap.has_speedbump && !snap.page_busy {
                 non_google_stable_hits += 1;
-                if non_google_stable_hits >= 2 || snap.url.contains("myaccount.google.com") {
+                if non_google_stable_hits >= 2 {
                     push_unique_step(steps_completed, "logged_in");
                     on_step("logged_in", "已离开登录页并进入 Google 账号页面");
                     return Ok(AutoLoginOutcome {
@@ -1021,7 +1086,11 @@ where
             if is_myaccount_target_landing_url(&snap.url, target_url) {
                 if !snap.has_speedbump && !snap.page_busy && snap.ready_state == "complete" {
                     reauth_stable_hits += 1;
-                    if reauth_stable_hits >= 2 {
+                    // 携带 rapt= 说明刚通过 Reauth（2 轮 × 700ms 稳态即可）；
+                    // 不带 rapt= 时可能是 Boq/Wiz 骨架屏刚完成、后端鉴权 XHR 仍在飞（1.5~2.5s 后才客户端 JS 跳往 accounts.google.com），
+                    // 需要更长稳态窗口（4 轮 × 700ms ≈ 2.8s）确认未发生延迟跳转
+                    let required_hits = if url_has_rapt_param(&snap.url) { 2 } else { 4 };
+                    if reauth_stable_hits >= required_hits {
                         push_unique_step(steps_completed, "reauth_done");
                         on_step("reauth_done", "已完成二次验证并稳定落地 myaccount 目标页");
                         return Ok(AutoLoginOutcome {
@@ -1062,6 +1131,41 @@ where
                     sleep(Duration::from_millis(1200)).await;
                     continue;
                 }
+            }
+        } else if goal == LoginGoal::OAuthAuthorize {
+            // 若 OAuth 登录中途被插页/重定向带偏至 myaccount 等普通已登录业务域（非 accounts / OAuth 域），
+            // 主动受控重导航回原始 OAuth 授权地址（最多 2 次），彻底杜绝与人工接管形成 5 轮乒乓循环
+            if is_post_login_landing_url(&snap.url)
+                && !snap.has_speedbump
+                && !snap.page_busy
+                && snap.ready_state == "complete"
+                && oauth_renavigate_attempts < 2
+            {
+                oauth_renavigate_attempts += 1;
+                stalled_rounds = 0;
+                on_step(
+                    "oauth_renavigate_authorize",
+                    "登录已生效但页面偏离 OAuth 授权流，正在重新导航回授权页面...",
+                );
+                let _ = cdp
+                    .send_with_timeout(
+                        "Page.navigate",
+                        json!({ "url": target_url }),
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                if let Some(cb_url) = wait_with_oauth_events(
+                    events_rx,
+                    expected_oauth_cb.as_ref(),
+                    control,
+                    cdp,
+                    Duration::from_millis(1200),
+                )
+                .await
+                {
+                    return handle_captured_oauth_callback(cb_url, steps_completed, on_step);
+                }
+                continue;
             }
         }
 
@@ -1165,7 +1269,17 @@ where
                         last_oauth_btn_text = snap.oauth_btn_text.clone();
                         stalled_rounds = 0;
                         push_unique_step(steps_completed, "oauth_consent");
-                        sleep(Duration::from_millis(1000)).await;
+                        if let Some(cb_url) = wait_with_oauth_events(
+                            events_rx,
+                            expected_oauth_cb.as_ref(),
+                            control,
+                            cdp,
+                            Duration::from_millis(1000),
+                        )
+                        .await
+                        {
+                            return handle_captured_oauth_callback(cb_url, steps_completed, on_step);
+                        }
                         continue;
                     }
                 } else {
@@ -1254,7 +1368,10 @@ where
 
         // 10) Step 1: 邮箱输入
         if snap.has_email_input {
-            if email_attempts > 0 && looks_like_email_error(&snap.inline_error) {
+            if (email_attempts > 0 || sticky_cred_errors.email_failed)
+                && looks_like_email_error(&snap.inline_error)
+            {
+                sticky_cred_errors.email_failed = true;
                 return Ok(AutoLoginOutcome {
                     status: "manual_action_needed".to_string(),
                     step: "email_error".to_string(),
@@ -1264,7 +1381,19 @@ where
                     steps_completed: steps_completed.clone(),
                 });
             }
+            if sticky_cred_errors.email_failed {
+                return Ok(AutoLoginOutcome {
+                    status: "manual_action_needed".to_string(),
+                    step: "email_error".to_string(),
+                    url: snap.url,
+                    message: "当前仍停留在邮箱错误步骤，请在浏览器中手动修正并推进后再点击继续"
+                        .to_string(),
+                    oauth_callback_url: None,
+                    steps_completed: steps_completed.clone(),
+                });
+            }
             if email_attempts >= 3 {
+                sticky_cred_errors.email_failed = true;
                 return Ok(AutoLoginOutcome {
                     status: "manual_action_needed".to_string(),
                     step: "email_error".to_string(),
@@ -1312,7 +1441,8 @@ where
                 });
             };
 
-            if totp_attempts >= 2 {
+            if totp_attempts >= 2 || sticky_cred_errors.totp_failed {
+                sticky_cred_errors.totp_failed = true;
                 let detail = if snap.inline_error.is_empty() {
                     "2FA 验证码跨窗口重试仍未通过，请人工输入".to_string()
                 } else {
@@ -1400,7 +1530,10 @@ where
                     steps_completed: steps_completed.clone(),
                 });
             }
-            if password_attempts > 0 && looks_like_password_error(&snap.inline_error) {
+            if (password_attempts > 0 || sticky_cred_errors.password_failed)
+                && looks_like_password_error(&snap.inline_error)
+            {
+                sticky_cred_errors.password_failed = true;
                 return Ok(AutoLoginOutcome {
                     status: "manual_action_needed".to_string(),
                     step: "password_error".to_string(),
@@ -1410,7 +1543,19 @@ where
                     steps_completed: steps_completed.clone(),
                 });
             }
+            if sticky_cred_errors.password_failed {
+                return Ok(AutoLoginOutcome {
+                    status: "manual_action_needed".to_string(),
+                    step: "password_error".to_string(),
+                    url: snap.url,
+                    message: "当前仍停留在密码错误步骤，请在浏览器中手动输入正确密码后再点击继续"
+                        .to_string(),
+                    oauth_callback_url: None,
+                    steps_completed: steps_completed.clone(),
+                });
+            }
             if password_attempts >= 2 {
+                sticky_cred_errors.password_failed = true;
                 return Ok(AutoLoginOutcome {
                     status: "manual_action_needed".to_string(),
                     step: "password_error".to_string(),
@@ -1640,7 +1785,21 @@ where
             });
         }
 
-        sleep(Duration::from_millis(800)).await;
+        if goal == LoginGoal::OAuthAuthorize {
+            if let Some(cb_url) = wait_with_oauth_events(
+                events_rx,
+                expected_oauth_cb.as_ref(),
+                control,
+                cdp,
+                Duration::from_millis(800),
+            )
+            .await
+            {
+                return handle_captured_oauth_callback(cb_url, steps_completed, on_step);
+            }
+        } else {
+            sleep(Duration::from_millis(800)).await;
+        }
     }
 
     Ok(AutoLoginOutcome {
@@ -1702,10 +1861,10 @@ async fn wait_for_human_takeover_and_scan(
         Some(Instant::now() + human_timeout)
     };
     let pause_path = url_path_key(pause_url);
-    let initial_sig: Option<InputSignature> = scan_page_snapshot(cdp)
-        .await
-        .ok()
-        .map(|s| InputSignature::from_snapshot(&s));
+    let initial_sig: Option<InputSignature> = match scan_page_snapshot_cancellable(cdp, control).await {
+        Some(Ok(s)) => Some(InputSignature::from_snapshot(&s)),
+        _ => None,
+    };
     let mut next_scan_at = Instant::now() + HUMAN_SCAN_INTERVAL;
 
     loop {
@@ -1753,9 +1912,7 @@ async fn wait_for_human_takeover_and_scan(
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            if cdp.is_closed() {
-                                return HumanWaitOutcome::BrowserClosed;
-                            }
+                            return HumanWaitOutcome::BrowserClosed;
                         }
                     }
                 }
@@ -1785,11 +1942,17 @@ async fn wait_for_human_takeover_and_scan(
         // 仅在到期扫描或用户手动唤醒时推进下一轮定时扫描时间点
         next_scan_at = Instant::now() + HUMAN_SCAN_INTERVAL;
 
-        let Ok(snap) = scan_page_snapshot(cdp).await else {
-            if cdp.is_closed() {
-                return HumanWaitOutcome::BrowserClosed;
+        let snap = match scan_page_snapshot_cancellable(cdp, control).await {
+            None => {
+                return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
             }
-            continue;
+            Some(Ok(s)) => s,
+            Some(Err(_)) => {
+                if cdp.is_closed() {
+                    return HumanWaitOutcome::BrowserClosed;
+                }
+                continue;
+            }
         };
 
         // 强信号终态：OAuth 回调地址已到达
@@ -1802,7 +1965,7 @@ async fn wait_for_human_takeover_and_scan(
             };
         }
 
-        // 强信号死胡同：人工操作过程中跳入无法验证身份或风控锁死，立即唤醒外层优雅终止
+        // 强信号死胡同：人工操作过程中跳入无法验证身份、风控锁死或账号停用，立即唤醒外层优雅终止
         if snap.has_identity_unverifiable {
             return HumanWaitOutcome::Resumed {
                 reason: "identity_unverifiable".to_string(),
@@ -1812,6 +1975,12 @@ async fn wait_for_human_takeover_and_scan(
         if snap.has_security_change_blocked {
             return HumanWaitOutcome::Resumed {
                 reason: "security_change_blocked".to_string(),
+                oauth_callback_url: None,
+            };
+        }
+        if snap.has_account_disabled && pause_reason != "account_disabled" {
+            return HumanWaitOutcome::Resumed {
+                reason: "account_disabled".to_string(),
                 oauth_callback_url: None,
             };
         }
@@ -1838,8 +2007,9 @@ async fn wait_for_human_takeover_and_scan(
             continue;
         };
 
-        // 防抖：等待 700ms 后二次只读确认状态一致（等待期间仍监听取消与 OAuth 事件）
+        // 防抖：等待 700ms 后二次只读确认状态一致（等待期间实时监听取消/手动扫描通知与 OAuth 事件）
         let confirm_end = Instant::now() + HUMAN_RESUME_DEBOUNCE;
+        let mut debounce_manual_triggered = false;
         while Instant::now() < confirm_end {
             if control.is_cancelled() {
                 return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
@@ -1848,16 +2018,32 @@ async fn wait_for_human_takeover_and_scan(
                 return HumanWaitOutcome::BrowserClosed;
             }
             let rem = confirm_end.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
             tokio::select! {
+                _ = control.manual_scan_notify.notified() => {
+                    if control.is_cancelled() {
+                        return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
+                    }
+                    debounce_manual_triggered = true;
+                    break;
+                }
                 ev_res = events_rx.recv() => {
-                    if let Ok(ev) = ev_res {
-                        if goal == LoginGoal::OAuthAuthorize {
-                            if let Some(cb) = extract_oauth_callback_from_event(&ev, expected_oauth_cb.as_ref()) {
-                                return HumanWaitOutcome::Resumed {
-                                    reason: "oauth_callback_event".to_string(),
-                                    oauth_callback_url: Some(cb),
-                                };
+                    match ev_res {
+                        Ok(ev) => {
+                            if goal == LoginGoal::OAuthAuthorize {
+                                if let Some(cb) = extract_oauth_callback_from_event(&ev, expected_oauth_cb.as_ref()) {
+                                    return HumanWaitOutcome::Resumed {
+                                        reason: "oauth_callback_event".to_string(),
+                                        oauth_callback_url: Some(cb),
+                                    };
+                                }
                             }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return HumanWaitOutcome::BrowserClosed;
                         }
                     }
                 }
@@ -1865,11 +2051,21 @@ async fn wait_for_human_takeover_and_scan(
             }
         }
 
-        let Ok(snap2) = scan_page_snapshot(cdp).await else {
-            if cdp.is_closed() {
-                return HumanWaitOutcome::BrowserClosed;
+        if control.is_cancelled() {
+            return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
+        }
+
+        let snap2 = match scan_page_snapshot_cancellable(cdp, control).await {
+            None => {
+                return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
             }
-            continue;
+            Some(Ok(s)) => s,
+            Some(Err(_)) => {
+                if cdp.is_closed() {
+                    return HumanWaitOutcome::BrowserClosed;
+                }
+                continue;
+            }
         };
 
         if goal == LoginGoal::OAuthAuthorize
@@ -1890,6 +2086,19 @@ async fn wait_for_human_takeover_and_scan(
         if snap2.has_security_change_blocked {
             return HumanWaitOutcome::Resumed {
                 reason: "security_change_blocked".to_string(),
+                oauth_callback_url: None,
+            };
+        }
+        if snap2.has_account_disabled && pause_reason != "account_disabled" {
+            return HumanWaitOutcome::Resumed {
+                reason: "account_disabled".to_string(),
+                oauth_callback_url: None,
+            };
+        }
+
+        if debounce_manual_triggered && !snap2.has_captcha {
+            return HumanWaitOutcome::Resumed {
+                reason: "manual_scan_requested".to_string(),
                 oauth_callback_url: None,
             };
         }
@@ -1974,11 +2183,17 @@ where
 
         next_scan_at = Instant::now() + HUMAN_SCAN_INTERVAL;
 
-        let Ok(snap) = scan_page_snapshot(cdp).await else {
-            if cdp.is_closed() {
-                return HumanWaitOutcome::BrowserClosed;
+        let snap = match scan_page_snapshot_cancellable(cdp, control).await {
+            None => {
+                return HumanWaitOutcome::Cancelled("用户取消了人工接管等待".to_string());
             }
-            continue;
+            Some(Ok(s)) => s,
+            Some(Err(_)) => {
+                if cdp.is_closed() {
+                    return HumanWaitOutcome::BrowserClosed;
+                }
+                continue;
+            }
         };
 
         if snap.has_identity_unverifiable
@@ -2051,12 +2266,16 @@ fn evaluate_resume_candidate(
         if is_myaccount_target_landing_url(&snap.url, target_url) {
             return Some("reauth_landed");
         }
-    } else if is_post_login_landing_url(&snap.url) {
-        return Some(match goal {
-            LoginGoal::GoogleSession => "left_accounts_login",
-            LoginGoal::OAuthAuthorize => "navigated_after_login",
-            LoginGoal::MyAccountReauth => "reauth_landed",
-        });
+    } else if goal == LoginGoal::GoogleSession {
+        if is_post_login_landing_url(&snap.url) {
+            return Some("left_accounts_login");
+        }
+    } else if goal == LoginGoal::OAuthAuthorize {
+        // OAuthAuthorize 仅在刚从非 post-login 页面离开（例如人工在登录挑战后被带到 myaccount）时才唤醒一次，
+        // 避免本来就停在 myaccount 触发停滞暂停后又立即唤醒造成 5 轮乒乓循环
+        if is_post_login_landing_url(&snap.url) && path_changed {
+            return Some("navigated_after_login");
+        }
     }
 
     // 3) OAuth 目标进入授权同意页
@@ -2166,7 +2385,8 @@ fn evaluate_resume_candidate(
     None
 }
 
-/// 填充输入框并提交（优先走 `type_into_visible_box`，失败时降级到 `fill_input_without_submit` + `click_live_next_btn`）
+/// 填充输入框并提交（优先走 `type_into_visible_box`；仅在返回 `Ok(false)` 时降级重试，
+/// 遇到 CDP `Err`（如点击瞬间触发页面导航或连接中断）时不再盲目重写提交，避免错页输入或重复提交）
 async fn type_and_submit_step(
     cdp: &CdpClient,
     input_selector_js: &str,
@@ -2175,11 +2395,20 @@ async fn type_and_submit_step(
     fallback_x: f64,
     fallback_y: f64,
 ) -> Result<bool, String> {
-    if let Ok(true) = cdp
+    match cdp
         .type_into_visible_box(input_selector_js, next_btn_js, value, fallback_x, fallback_y)
         .await
     {
-        return Ok(true);
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(err) => {
+            if cdp.is_closed() {
+                return Err(err);
+            }
+            // 若是点击提交瞬间页面发生导航导致 CDP 报错，不盲目二次填写，交给下一轮扫描核验新状态
+            log::debug!("type_into_visible_box 返回错误（可能页面已导航），跳过盲目重试: {}", err);
+            return Ok(false);
+        }
     }
 
     let filled = cdp
@@ -2599,7 +2828,8 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     }}
   }}
 
-  // A 类死胡同终态检测 1：无法验证身份（绝不误杀仍可输入凭据或可 Try another way 的正常挑战页）
+  // A 类死胡同终态检测 1：无法验证身份 / 限流锁死 / 手机号不可用且无其他验证方式
+  // （绝不误杀仍可输入凭据或可 Try another way 的正常挑战页）
   const hasAnyChallengeAction = hasCaptcha
     || !!passBox
     || !!totpBox
@@ -2608,10 +2838,21 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || !!tryAnother
     || !!totpOption
     || !!recoveryOption;
-  const isIdentityDeadEndUrl = !hasBrowserNotSecure && (
+  // 检测 /signin/rejected 等页面上是否仍有明确可点击的“重试/下一步/再次尝试”控件
+  let hasRetryAction = false;
+  if (lowerUrl.includes('/signin/rejected')) {{
+    for (const el of document.querySelectorAll('button, [role="button"], a')) {{
+      if (!isShown(el)) continue;
+      const t = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      if (t === 'try again' || t === 'next' || t === '重试' || t === '再试一次' || t === '下一步' || t === '重試' || t === '再試一次') {{
+        hasRetryAction = true;
+        break;
+      }}
+    }}
+  }}
+  const isStrictIdentityDeadEndUrl = !hasBrowserNotSecure && (
     lowerUrl.includes('/challenge/oof')
     || lowerUrl.includes('/signin/v2/deniedsigninrejected')
-    || lowerUrl.includes('/signin/rejected')
   );
   const hasIdentityDeadEndPhrase = bodyLower.includes("couldn't verify it's you")
     || bodyLower.includes("couldn\u2019t verify it\u2019s you")
@@ -2621,8 +2862,10 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes("couldn\u2019t verify your identity")
     || bodyLower.includes("google couldn't verify this account belongs to you")
     || bodyLower.includes("google couldn\u2019t verify this account belongs to you")
-    || bodyLower.includes("google couldn't verify")
-    || bodyLower.includes("google couldn\u2019t verify")
+    || bodyLower.includes("google couldn't verify that this account belongs to you")
+    || bodyLower.includes("google couldn\u2019t verify that this account belongs to you")
+    || bodyLower.includes("google couldn't verify it's you")
+    || bodyLower.includes("google couldn\u2019t verify it\u2019s you")
     || bodyLower.includes("you didn't provide enough info")
     || bodyLower.includes("you didn\u2019t provide enough info")
     || bodyLower.includes("we couldn't verify it's you")
@@ -2630,8 +2873,18 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes("can't verify it's you")
     || bodyLower.includes("can\u2019t verify it\u2019s you")
     || bodyLower.includes("unable to verify your identity")
+    || bodyLower.includes("you can't recover your account at this time")
+    || bodyLower.includes("you can\u2019t recover your account at this time")
+    || bodyLower.includes("there are no other ways to verify")
+    || bodyLower.includes("too many failed attempts")
+    || (bodyLower.includes("too many attempts") && bodyLower.includes("try again in a few hours"))
+    || bodyLower.includes("unavailable because of too many failed attempts")
+    || bodyLower.includes("try again in a few hours")
+    || bodyLower.includes("this phone number cannot be used for verification")
+    || bodyLower.includes("this phone number cannot be used")
+    || bodyLower.includes("this phone number has already been used too many times")
     || ((bodyLower.includes("verify it's you") || bodyLower.includes("verify it\u2019s you"))
-      && (bodyLower.includes('try again later') || bodyLower.includes('too many failed attempts')))
+      && bodyLower.includes('try again later'))
     || bodyLower.includes('无法验证你的身份')
     || bodyLower.includes('无法验证您的身份')
     || bodyLower.includes('google 无法验证此账号归您所有')
@@ -2640,6 +2893,16 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes('您提供的信息不足')
     || bodyLower.includes('你提供的信息不足')
     || bodyLower.includes('失败尝试次数过多')
+    || bodyLower.includes('尝试次数过多')
+    || bodyLower.includes('請過幾小時再試')
+    || bodyLower.includes('请几小时后重试')
+    || bodyLower.includes('此电话号码无法用于验证')
+    || bodyLower.includes('此電話號碼無法用於驗證')
+    || bodyLower.includes('此号码已使用太多次')
+    || bodyLower.includes('此號碼已使用太多次')
+    || bodyLower.includes('目前无法向此号码发送验证码')
+    || bodyLower.includes('没有其他验证方式')
+    || bodyLower.includes('沒有其他驗證方式')
     || bodyLower.includes('無法驗證您的身分')
     || bodyLower.includes('無法驗證你的身分')
     || bodyLower.includes('無法驗證您的身份')
@@ -2647,9 +2910,16 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes('google 無法驗證這個帳戶屬於您')
     || bodyLower.includes('google 無法驗證這個帳號屬於您')
     || bodyLower.includes('您提供的資訊不足')
-    || bodyLower.includes('嘗試失敗次數過多');
+    || bodyLower.includes('嘗試失敗次數過多')
+    || bodyLower.includes('嘗試次數過多');
+  const isRejectedDeadEnd = !hasBrowserNotSecure
+    && lowerUrl.includes('/signin/rejected')
+    && !hasAnyChallengeAction
+    && (hasIdentityDeadEndPhrase || !hasRetryAction);
   const hasIdentityUnverifiable = !hasBrowserNotSecure && (
-    isIdentityDeadEndUrl || (hasIdentityDeadEndPhrase && !hasAnyChallengeAction)
+    isStrictIdentityDeadEndUrl
+    || isRejectedDeadEnd
+    || (hasIdentityDeadEndPhrase && !hasAnyChallengeAction)
   );
 
   // A 类死胡同终态检测 2：Google 敏感修改 7 天保护 / 风控锁死
@@ -2664,6 +2934,8 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes("you can\u2019t change your password right now")
     || (bodyLower.includes('unusual activity')
       && (bodyLower.includes('try again later')
+        || bodyLower.includes('wait a few days')
+        || bodyLower.includes('7 days')
         || bodyLower.includes("can't change")
         || bodyLower.includes("can\u2019t change")))
     || bodyLower.includes('由于存在异常活动')
@@ -2675,9 +2947,13 @@ pub(crate) async fn scan_page_snapshot(cdp: &CdpClient) -> Result<PageSnapshot, 
     || bodyLower.includes('您目前无法更改密码')
     || bodyLower.includes('你目前无法更改密码')
     || bodyLower.includes('目前无法更改此设置')
+    || bodyLower.includes('无法更改此设置')
     || bodyLower.includes('基於安全考量，您目前無法變更')
     || bodyLower.includes('目前無法變更這項設定')
+    || bodyLower.includes('無法變更這項設定')
     || bodyLower.includes('为了保障您的账号安全，您目前无法更改')
+    || bodyLower.includes('过几天再试')
+    || bodyLower.includes('過幾天再試')
     || bodyLower.includes('使用这台设备的时间还不够长')
     || bodyLower.includes('使用這部裝置的時間還不夠長')
     || bodyLower.includes("haven't used this device long enough")
@@ -3059,6 +3335,60 @@ fn is_accounts_google_host(url: &str) -> bool {
     host_lower == "accounts.google.com" || host_lower.ends_with(".accounts.google.com")
 }
 
+fn url_has_rapt_param(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("rapt") && !v.trim().is_empty())
+}
+
+/// 剥离 `myaccount.google.com` 的多会话路径前缀 `/u/<数字>`（如 `/u/0/signinoptions/password` -> `/signinoptions/password`）
+fn strip_myaccount_session_prefix(path_lower: &str) -> &str {
+    if let Some(rest) = path_lower.strip_prefix("/u/") {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after_digits = &rest[digits_len..];
+            if after_digits.is_empty() {
+                return "";
+            }
+            if after_digits.starts_with('/') {
+                return after_digits;
+            }
+        }
+    }
+    path_lower
+}
+
+/// 当 `MyAccountReauth` 传入的 `target_url` 本身是 `accounts.google.com/...?continue=https%3A%2F%2Fmyaccount.google.com%2F...`
+/// 时，提取并 URL-decode 其中的 `continue`（或 `rart`）参数指向的真实 `myaccount.google.com` 目标地址；
+/// 若本身就是 myaccount 地址或无法提取，则返回原 URL。
+fn normalize_myaccount_target_url(target_url: &str) -> String {
+    let trimmed = target_url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host_lower == "accounts.google.com" || host_lower.ends_with(".accounts.google.com") {
+        for key in ["continue", "rart"] {
+            if let Some((_, val)) = parsed
+                .query_pairs()
+                .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+            {
+                let decoded = val.trim();
+                if let Ok(inner) = url::Url::parse(decoded) {
+                    let inner_host = inner.host_str().unwrap_or_default().to_ascii_lowercase();
+                    if inner_host == "myaccount.google.com" {
+                        return inner.into();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn is_myaccount_root_landing_url(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url.trim()) else {
         return false;
@@ -3071,11 +3401,12 @@ fn is_myaccount_root_landing_url(url: &str) -> bool {
     if host != "myaccount.google.com" {
         return false;
     }
-    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    let raw_path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    let norm_path = strip_myaccount_session_prefix(&raw_path).trim_end_matches('/');
     let has_rapt = parsed
         .query_pairs()
         .any(|(k, v)| k.eq_ignore_ascii_case("rapt") && !v.trim().is_empty());
-    path.is_empty() && !has_rapt
+    norm_path.is_empty() && !has_rapt
 }
 
 fn is_myaccount_target_landing_url(url: &str, target_url: &str) -> bool {
@@ -3101,7 +3432,8 @@ fn is_myaccount_target_landing_url(url: &str, target_url: &str) -> bool {
     if host != "myaccount.google.com" {
         return false;
     }
-    let path = parsed.path().to_ascii_lowercase();
+    let raw_path = parsed.path().to_ascii_lowercase();
+    let path = strip_myaccount_session_prefix(&raw_path);
     if path == "/intro"
         || path.starts_with("/intro/")
         || path == "/error"
@@ -3112,7 +3444,9 @@ fn is_myaccount_target_landing_url(url: &str, target_url: &str) -> bool {
         return false;
     }
 
-    let target_lower = target_url.trim().to_ascii_lowercase();
+    // 先将可能编码了 continue= 的 accounts.google.com URL 归一为真实 myaccount 目标地址
+    let effective_target = normalize_myaccount_target_url(target_url);
+    let target_lower = effective_target.to_ascii_lowercase();
     let has_rapt = parsed
         .query_pairs()
         .any(|(k, v)| k.eq_ignore_ascii_case("rapt") && !v.trim().is_empty());
@@ -3120,17 +3454,31 @@ fn is_myaccount_target_landing_url(url: &str, target_url: &str) -> bool {
     if target_lower.contains("/signinoptions/password") {
         return path.contains("/signinoptions/password");
     }
-    if target_lower.contains("/two-step-verification") {
-        return path.contains("/two-step-verification");
+    if target_lower.contains("/two-step-verification/authenticator") {
+        return path.contains("/two-step-verification/authenticator");
+    }
+    if target_lower.contains("/two-step-verification")
+        || target_lower.contains("/signinoptions/twosv")
+    {
+        return path.contains("/two-step-verification")
+            || path.contains("/signinoptions/two-step-verification")
+            || path.contains("/signinoptions/twosv");
     }
 
-    if let Ok(target_parsed) = url::Url::parse(target_url.trim()) {
-        let target_path = target_parsed
-            .path()
-            .trim_end_matches('/')
+    if let Ok(target_parsed) = url::Url::parse(&effective_target) {
+        let target_host = target_parsed
+            .host_str()
+            .unwrap_or_default()
             .to_ascii_lowercase();
-        if !target_path.is_empty() {
-            return path.contains(&target_path) || has_rapt;
+        if target_host == "myaccount.google.com" {
+            let raw_target_path = target_parsed
+                .path()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let target_path = strip_myaccount_session_prefix(&raw_target_path);
+            if !target_path.is_empty() {
+                return path.contains(target_path) || has_rapt;
+            }
         }
     }
 
@@ -3235,10 +3583,15 @@ fn looks_like_password_error(inline_error: &str) -> bool {
         return false;
     }
     let lower = inline_error.to_ascii_lowercase();
+    let has_cjk_pwd_changed = (lower.contains("密码") || lower.contains("密碼"))
+        && (lower.contains("前更改")
+            || lower.contains("前變更")
+            || lower.contains("已更改")
+            || lower.contains("已變更")
+            || lower.contains("已在"));
     lower.contains("wrong password")
         || lower.contains("your password was changed")
-        || lower.contains("您的密码已更改")
-        || lower.contains("您的密碼已變更")
+        || has_cjk_pwd_changed
         || lower.contains("密码错误")
         || lower.contains("密码不正确")
         || lower.contains("密碼錯誤")
@@ -3293,7 +3646,112 @@ async fn sleep_cancellable(cdp: &CdpClient, control: &LoginControl, total: Durat
             return false;
         }
         let chunk = Duration::from_millis(250).min(end.saturating_duration_since(Instant::now()));
-        sleep(chunk).await;
+        if chunk.is_zero() {
+            break;
+        }
+        tokio::select! {
+            _ = control.manual_scan_notify.notified() => {
+                if control.is_cancelled() {
+                    return false;
+                }
+            }
+            _ = sleep(chunk) => {}
+        }
     }
     !control.is_cancelled() && !cdp.is_closed()
+}
+
+/// 可即时取消的只读快照扫描：在页面卡死或慢加载导致 CDP `eval_json` 阻塞时，响应 `control.request_cancel()` 立即打断并返回 `None`
+async fn scan_page_snapshot_cancellable(
+    cdp: &CdpClient,
+    control: &LoginControl,
+) -> Option<Result<PageSnapshot, String>> {
+    if control.is_cancelled() {
+        return None;
+    }
+    let cancel_fut = async {
+        loop {
+            if control.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                _ = control.manual_scan_notify.notified() => {
+                    if control.is_cancelled() {
+                        return;
+                    }
+                }
+                _ = sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    };
+    tokio::select! {
+        _ = cancel_fut => None,
+        res = scan_page_snapshot(cdp) => Some(res),
+    }
+}
+
+/// 在等待期间实时监听 OAuth 回调 CDP 事件，避免重页面 `sleep` 期间因广播队列溢出漏捕短命 302 回调
+async fn wait_with_oauth_events(
+    events_rx: &mut broadcast::Receiver<CdpEvent>,
+    expected_oauth_cb: Option<&ExpectedOAuthRedirect>,
+    control: &LoginControl,
+    cdp: &CdpClient,
+    total: Duration,
+) -> Option<String> {
+    let end = Instant::now() + total;
+    while Instant::now() < end {
+        if control.is_cancelled() || cdp.is_closed() {
+            return None;
+        }
+        let rem = end.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::select! {
+            ev_res = events_rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if let Some(cb) = extract_oauth_callback_from_event(&ev, expected_oauth_cb) {
+                            return Some(cb);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+            _ = sleep(rem) => break,
+        }
+    }
+    None
+}
+
+fn handle_captured_oauth_callback<FStep>(
+    cb_url: String,
+    steps_completed: &mut Vec<String>,
+    on_step: &mut FStep,
+) -> Result<AutoLoginOutcome, String>
+where
+    FStep: FnMut(&str, &str),
+{
+    if let Some(err_code) = extract_oauth_callback_error(&cb_url) {
+        on_step("oauth_denied", "检测到 OAuth 授权回调返回错误");
+        return Ok(AutoLoginOutcome {
+            status: "error".to_string(),
+            step: "oauth_denied".to_string(),
+            url: cb_url,
+            message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
+            oauth_callback_url: None,
+            steps_completed: steps_completed.clone(),
+        });
+    }
+    push_unique_step(steps_completed, "oauth_done");
+    on_step("oauth_done", "已捕获 OAuth 授权回调");
+    Ok(AutoLoginOutcome {
+        status: "done".to_string(),
+        step: "oauth_done".to_string(),
+        url: cb_url.clone(),
+        message: "OAuth 授权回调已完成".to_string(),
+        oauth_callback_url: Some(cb_url),
+        steps_completed: steps_completed.clone(),
+    })
 }

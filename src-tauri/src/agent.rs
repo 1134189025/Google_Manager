@@ -1727,6 +1727,200 @@ fn contains_jwt_pattern(text: &str) -> bool {
     false
 }
 
+fn is_base32_totp_char(c: char) -> bool {
+    matches!(c, 'A'..='Z' | 'a'..='z' | '2'..='7')
+}
+
+fn looks_like_base32_secret_chars(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('=');
+    let len = trimmed.len();
+    if !(16..=64).contains(&len) {
+        return false;
+    }
+    if !trimmed.chars().all(is_base32_totp_char) {
+        return false;
+    }
+    // 至少包含字母和 Base32 数字(2-7)，避免误拦纯英文长词（如 INTERNATIONALIZATION）或纯数字串
+    let has_letter = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = trimmed.chars().any(|c| matches!(c, '2'..='7'));
+    if !has_letter || !has_digit {
+        return false;
+    }
+    // 至少 5 个不同字符，排除简单重复占位符
+    let mut seen = std::collections::HashSet::new();
+    for ch in trimmed.chars() {
+        seen.insert(ch.to_ascii_uppercase());
+    }
+    seen.len() >= 5
+}
+
+/// 检测裸 Base32 2FA 密钥（支持连续 16~64 位或 4 字符空格/连字符分组形式，如 `JBSW Y3DP EHPK 3PXP`）
+fn contains_bare_base32_secret_pattern(text: &str) -> bool {
+    // 1. 连续无分隔 token（排除 URL / 邮箱 / 文件路径等带斜杠/点/@ 的片段）
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '，' | '；' | '。' | ':' | '：' | '=' | '(' | ')' | '[' | ']' | '"' | '\'' | '`'
+            )
+    }) {
+        if raw.is_empty() {
+            continue;
+        }
+        // 只对纯大写+数字，或全小写且长度>=24 的连续 Base32 串触发，避免误伤常规英文/驼峰标识符
+        let stripped = raw.trim_end_matches('=');
+        let all_upper_or_digit = stripped
+            .chars()
+            .all(|c| matches!(c, 'A'..='Z' | '2'..='7'));
+        let all_lower_or_digit = stripped
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '2'..='7'));
+        if (all_upper_or_digit || (all_lower_or_digit && stripped.len() >= 24))
+            && looks_like_base32_secret_chars(raw)
+        {
+            return true;
+        }
+    }
+
+    // 2. 4 字符分组 Base32（至少 4 组，即 16+ 位，如 `DFBO FYMH R2L7 LBBP ...` 或 `DFBO-FYMH-R2L7-LBBP`，末组允许合法 `=` 填充如 `JBSW Y3DP EHPK 3P==`）
+    let tokens: Vec<&str> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '-' | ',' | ';' | '，' | '；' | '。' | ':' | '：' | '(' | ')' | '[' | ']' | '"' | '\'' | '`'
+                )
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut run = String::new();
+    let mut group_count = 0usize;
+    for raw_tok in tokens {
+        // 允许像 `secret=JBSW` 这种带前缀 `=` 的赋值形式取右侧片段；保留末尾 `=` 以支持末组 Base32 填充
+        let tok = if let Some(eq_pos) = raw_tok.find('=') {
+            if raw_tok[eq_pos..].chars().all(|c| c == '=') {
+                raw_tok
+            } else {
+                &raw_tok[eq_pos + 1..]
+            }
+        } else {
+            raw_tok
+        };
+        let is_four_base32 = tok.len() == 4
+            && (tok.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+                || tok.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
+        if is_four_base32 {
+            run.push_str(tok);
+            group_count += 1;
+            if group_count >= 4 && looks_like_base32_secret_chars(&run) {
+                return true;
+            }
+            continue;
+        }
+        // 末组允许携带 1~3 个末尾 `=` 填充（如 `3P==` / `3PX=`），满足总 4 字符且有效前缀为纯 Base32 字符
+        let trimmed_pad = tok.trim_end_matches('=');
+        let pad_len = tok.len().saturating_sub(trimmed_pad.len());
+        let is_padded_tail_group = tok.len() == 4
+            && (1..=3).contains(&pad_len)
+            && !trimmed_pad.is_empty()
+            && (trimmed_pad.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+                || trimmed_pad.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
+        if is_padded_tail_group && group_count >= 3 {
+            run.push_str(tok);
+            let stripped = run.trim_end_matches('=');
+            if stripped.len() >= 16 && looks_like_base32_secret_chars(&run) {
+                return true;
+            }
+            // 兼容 16 位 4 组末组带 `=` 填充（去 `=` 后 13~15 位，仍含字母+Base32数字+≥5种字符，如 `JBSW Y3DP EHPK 3P==`）
+            if group_count >= 3 && stripped.len() >= 13 {
+                let has_letter = stripped.chars().any(|c| c.is_ascii_alphabetic());
+                let has_digit = stripped.chars().any(|c| matches!(c, '2'..='7'));
+                let mut seen = std::collections::HashSet::new();
+                for ch in stripped.chars() {
+                    seen.insert(ch.to_ascii_uppercase());
+                }
+                if has_letter && has_digit && seen.len() >= 5 {
+                    return true;
+                }
+            }
+        }
+        run.clear();
+        group_count = 0;
+    }
+    false
+}
+
+/// 检测显式凭据标签（密码 / password / pwd / 2fa / totp / secret 等）后紧跟的高熵疑似明文凭据
+fn contains_labeled_credential_pattern(content: &str, lower: &str) -> bool {
+    let keywords = [
+        ("密码", false),
+        ("口令", false),
+        ("password", true),
+        ("passwd", true),
+        ("passphrase", true),
+        ("pwd", true),
+        ("totp", true),
+        ("2fa", true),
+        ("secret", true),
+    ];
+    let lower_bytes = lower.as_bytes();
+    for (kw, ascii_boundary) in keywords {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(kw) {
+            let abs = from + pos;
+            let before_ok = !ascii_boundary
+                || abs == 0
+                || {
+                    let prev = lower_bytes[abs - 1];
+                    !(prev.is_ascii_alphanumeric() || prev == b'_')
+                };
+            let after_idx = abs + kw.len();
+            let after_kw = &lower[after_idx..];
+            // 标签词后必须紧跟分隔符（可选空白 + `:` / `：` / `=` / `是` / `为`）才视为键值凭据，避免误伤“不要保存密码”等普通说明
+            let trimmed_ws = after_kw.trim_start_matches([' ', '\t']);
+            let sep_len = if trimmed_ws.starts_with(':') || trimmed_ws.starts_with('=') {
+                1
+            } else if trimmed_ws.starts_with('：')
+                || trimmed_ws.starts_with('是')
+                || trimmed_ws.starts_with('为')
+            {
+                trimmed_ws.chars().next().map_or(0, char::len_utf8)
+            } else {
+                0
+            };
+            if before_ok && sep_len > 0 {
+                let ws_offset = after_kw.len() - trimmed_ws.len();
+                let val_start = after_idx + ws_offset + sep_len;
+                if let Some(orig_after) = content.get(val_start..) {
+                    let val_trimmed = orig_after.trim_start_matches([' ', '\t', '"', '\'', '`']);
+                    let token: String = val_trimmed
+                        .chars()
+                        .take_while(|c| {
+                            !c.is_whitespace()
+                                && !matches!(c, ',' | ';' | '，' | '；' | '。' | '"' | '\'' | '`' | ')' | ']')
+                        })
+                        .collect();
+                    if token.len() >= 8 && token.is_ascii() {
+                        let has_upper = token.chars().any(|c| c.is_ascii_uppercase());
+                        let has_lower = token.chars().any(|c| c.is_ascii_lowercase());
+                        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+                        let has_punct = token.chars().any(|c| c.is_ascii_punctuation());
+                        let classes = usize::from(has_upper)
+                            + usize::from(has_lower)
+                            + usize::from(has_digit)
+                            + usize::from(has_punct);
+                        if classes >= 2 || looks_like_base32_secret_chars(&token) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            from = after_idx;
+        }
+    }
+    false
+}
+
 pub fn validate_memory_content_safety(content: &str) -> Result<(), String> {
     let lower = content.to_ascii_lowercase();
     let has_pem = lower.contains("-----begin ") && lower.contains("private key-----");
@@ -1751,6 +1945,8 @@ pub fn validate_memory_content_safety(content: &str) -> Result<(), String> {
         || contains_jwt_pattern(content)
         || contains_bank_card_pattern(content)
         || contains_cvv_pattern(&lower)
+        || contains_bare_base32_secret_pattern(content)
+        || contains_labeled_credential_pattern(content, &lower)
     {
         return Err(
             "为保护资产安全，本地记忆禁止保存私钥、API Key、OAuth 令牌、2FA 密钥或银行卡号等敏感凭据"

@@ -1,11 +1,14 @@
 use crate::app_paths;
-use rusqlite::{params, Connection, Result, Row};
+use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static SECURITY_ROTATE_RECOVERY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const MAX_RECOVERY_REASON_CHARS: usize = 2000;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Account {
@@ -294,8 +297,38 @@ pub fn update_account(conn: &Connection, id: i64, input: &AccountInput) -> Resul
     get_account_by_id(conn, id)
 }
 
+/// 原子防串号更新失败（影响行数为 0）时，区分精确原因并返回友好提示。
+fn diagnose_security_rotate_update_miss(
+    conn: &Connection,
+    id: i64,
+    expected_email: &str,
+) -> String {
+    match conn
+        .query_row(
+            "SELECT email, deleted_at FROM accounts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+    {
+        Ok(None) => "安全轮换写库中止：账号不存在".to_string(),
+        Ok(Some((_, Some(_)))) => "安全轮换写库中止：账号已被删除（已进入回收站）".to_string(),
+        Ok(Some((current_email, None))) => {
+            if !current_email
+                .trim()
+                .eq_ignore_ascii_case(expected_email.trim())
+            {
+                "安全轮换写库中止：账号邮箱已变更，已拒绝写入以防串号".to_string()
+            } else {
+                "安全轮换写库中止：账号状态在写库瞬间发生变化，请重试".to_string()
+            }
+        }
+        Err(e) => format!("安全轮换写库中止：账号不存在、已删除或邮箱不匹配 ({})", e),
+    }
+}
+
 /// 仅原子更新单个账号的密码字段（绝不触碰其他字段、不写 account_history、不锁 manual_status_locked）。
-/// 写库前必须在同一连接上通过 `verify_account_email_unchanged` 防串号校验。
+/// 防串号邮箱比对与未软删除条件直接并入单条原子 UPDATE，彻底消除先查后改的 TOCTOU 窗口。
 #[allow(dead_code)]
 pub fn update_account_password_only(
     conn: &Connection,
@@ -310,18 +343,25 @@ pub fn update_account_password_only(
         return Err("新密码不能包含控制字符".to_string());
     }
 
-    if !crate::assets_db::verify_account_email_unchanged(conn, id, expected_email)? {
-        return Err("安全轮换写库中止：账号邮箱已变更或账号已被删除".to_string());
+    let expected_trimmed = expected_email.trim();
+    if expected_trimmed.is_empty() {
+        return Err("安全轮换写库中止：预期邮箱不能为空".to_string());
     }
 
     let changed = conn
         .execute(
-            "UPDATE accounts SET password = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
-            params![new_password, id],
+            "UPDATE accounts \
+             SET password = ?1, updated_at = CURRENT_TIMESTAMP \
+             WHERE id = ?2 AND deleted_at IS NULL AND LOWER(TRIM(email)) = LOWER(TRIM(?3))",
+            params![new_password, id, expected_trimmed],
         )
         .map_err(|e| e.to_string())?;
     if changed != 1 {
-        return Err("安全轮换写库中止：账号不存在或已被删除".to_string());
+        return Err(diagnose_security_rotate_update_miss(
+            conn,
+            id,
+            expected_trimmed,
+        ));
     }
 
     get_account_by_id(conn, id)
@@ -329,6 +369,7 @@ pub fn update_account_password_only(
 
 /// 仅原子更新单个账号的 2FA secret 字段（自动经 `totp::normalize_secret` 校验并规范化为连续大写 Base32）。
 /// 绝不触碰其他字段、不写 account_history、不锁 manual_status_locked。
+/// 防串号邮箱比对与未软删除条件直接并入单条原子 UPDATE，彻底消除先查后改的 TOCTOU 窗口。
 #[allow(dead_code)]
 pub fn update_account_secret_only(
     conn: &Connection,
@@ -337,22 +378,38 @@ pub fn update_account_secret_only(
     new_secret: &str,
 ) -> Result<Account, String> {
     let normalized = crate::totp::normalize_secret(new_secret)?;
-
-    if !crate::assets_db::verify_account_email_unchanged(conn, id, expected_email)? {
-        return Err("安全轮换写库中止：账号邮箱已变更或账号已被删除".to_string());
+    let expected_trimmed = expected_email.trim();
+    if expected_trimmed.is_empty() {
+        return Err("安全轮换写库中止：预期邮箱不能为空".to_string());
     }
 
     let changed = conn
         .execute(
-            "UPDATE accounts SET secret = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
-            params![normalized, id],
+            "UPDATE accounts \
+             SET secret = ?1, updated_at = CURRENT_TIMESTAMP \
+             WHERE id = ?2 AND deleted_at IS NULL AND LOWER(TRIM(email)) = LOWER(TRIM(?3))",
+            params![normalized, id, expected_trimmed],
         )
         .map_err(|e| e.to_string())?;
     if changed != 1 {
-        return Err("安全轮换写库中止：账号不存在或已被删除".to_string());
+        return Err(diagnose_security_rotate_update_miss(
+            conn,
+            id,
+            expected_trimmed,
+        ));
     }
 
     get_account_by_id(conn, id)
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...(已截断)", prefix)
+    } else {
+        prefix
+    }
 }
 
 /// 提交歧义（Ambiguous Commit）防丢凭证兜底：
@@ -367,24 +424,56 @@ pub fn append_security_rotate_recovery_record(
     candidate_value: &str,
     reason: &str,
 ) -> Result<String, String> {
+    let lock = SECURITY_ROTATE_RECOVERY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let dir = data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {}", e))?;
     let path = dir.join("security_rotate_recovery.jsonl");
+    let safe_reason = truncate_chars_with_ellipsis(reason, MAX_RECOVERY_REASON_CHARS);
     let record = serde_json::json!({
         "recorded_at": chrono::Utc::now().to_rfc3339(),
         "account_id": account_id,
         "email": email.trim(),
         "kind": kind,
         "candidate_value": candidate_value,
-        "reason": reason,
+        "reason": safe_reason,
     });
-    let line = serde_json::to_string(&record).map_err(|e| format!("序列化恢复记录失败: {}", e))?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut line =
+        serde_json::to_string(&record).map_err(|e| format!("序列化恢复记录失败: {}", e))?;
+    line.push('\n');
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(&path)
         .map_err(|e| format!("打开安全轮换恢复记录文件失败: {}", e))?;
-    writeln!(file, "{}", line).map_err(|e| format!("写入安全轮换恢复记录失败: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "收紧安全轮换恢复记录文件权限为 0600 失败 ({}): {}",
+                path.display(),
+                e
+            );
+        }
+    }
+    if let Err(e) = file.write_all(line.as_bytes()) {
+        log::warn!(
+            "写入安全轮换恢复记录失败（文件可能存在部分写入，account_id={}）: {}",
+            account_id,
+            e
+        );
+        return Err(format!("写入安全轮换恢复记录失败: {}", e));
+    }
+    file.sync_data()
+        .map_err(|e| format!("刷新安全轮换恢复记录到磁盘失败: {}", e))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -844,7 +933,9 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
 
 /// 启动时的例行备份最多保留份数
 const KEEP_STARTUP_BACKUPS: usize = 10;
-/// 其余备份（删除全部 / 恢复 / 迁移前等保护性备份）最多保留份数
+/// 安全轮换（批量改密 / 换 2FA）触发的自动备份独立保留份数，不挤占迁移/删库/手动备份配额
+const KEEP_SECURITY_ROTATE_BACKUPS: usize = 10;
+/// 其余备份（删除全部 / 恢复 / 迁移前 / 手动等保护性备份）最多保留份数
 const KEEP_OTHER_BACKUPS: usize = 20;
 
 /// 是否为启动时的例行备份（文件名形如 `data_<时间>_startup_<纳秒>.db`）
@@ -852,6 +943,14 @@ fn is_startup_backup(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.contains("_startup_"))
+        .unwrap_or(false)
+}
+
+/// 是否为安全轮换（批量改密 / 换 2FA）触发的自动备份（文件名形如 `data_<时间>_before_security_rotate_<纳秒>.db`）
+fn is_security_rotate_backup(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.contains("_before_security_rotate_"))
         .unwrap_or(false)
 }
 
@@ -867,10 +966,11 @@ fn remove_backup_files(path: &Path) {
     }
 }
 
-/// 清理旧备份：例行备份与保护性备份分开计数，
-/// 频繁启动产生的例行备份不会把删除 / 恢复 / 迁移前的备份挤掉
+/// 清理旧备份：启动例行备份、安全轮换自动备份与其余保护性备份分开计数，
+/// 频繁启动或高频轮换不会把删除 / 恢复 / 迁移前 / 手动备份挤掉
 fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
     let mut startup = Vec::new();
+    let mut security_rotate = Vec::new();
     let mut others = Vec::new();
     for entry in fs::read_dir(dir)
         .map_err(|e| format!("读取备份目录失败: {}", e))?
@@ -886,6 +986,8 @@ fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         if is_startup_backup(&path) {
             startup.push((modified, path));
+        } else if is_security_rotate_backup(&path) {
+            security_rotate.push((modified, path));
         } else {
             others.push((modified, path));
         }
@@ -893,9 +995,11 @@ fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
 
     for (mut group, keep) in [
         (startup, KEEP_STARTUP_BACKUPS),
+        (security_rotate, KEEP_SECURITY_ROTATE_BACKUPS),
         (others, KEEP_OTHER_BACKUPS),
     ] {
-        group.sort_by(|a, b| b.0.cmp(&a.0));
+        // 先按修改时间降序，时间相同时按文件名（含毫秒+纳秒时间戳）降序稳定排序
+        group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         for (_, path) in group.into_iter().skip(keep) {
             remove_backup_files(&path);
         }
@@ -940,8 +1044,25 @@ fn create_backup_in(
     }
     let escaped = backup_path.to_string_lossy().replace('\'', "''");
 
-    conn.execute_batch("PRAGMA wal_checkpoint(FULL);")
-        .map_err(|e| format!("WAL checkpoint 失败: {}", e))?;
+    match conn.query_row("PRAGMA wal_checkpoint(FULL);", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log_frames, checkpointed)) => {
+            if busy != 0 {
+                log::warn!(
+                    "备份前 WAL checkpoint 未完全刷空 (busy={}, log={}, checkpointed={})，将继续使用 VACUUM INTO 生成一致性快照",
+                    busy,
+                    log_frames,
+                    checkpointed
+                );
+            }
+        }
+        Err(e) => return Err(format!("WAL checkpoint 失败: {}", e)),
+    }
     conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))
         .map_err(|e| format!("创建备份失败: {}", e))?;
 

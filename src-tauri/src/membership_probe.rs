@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::sleep;
 
-use crate::browser_probe::canonicalize_google_email;
+use crate::browser_probe::{
+    canonicalize_google_email, is_google_passive_auth_url, is_interactive_google_login_url,
+};
 use crate::cdp::{wait_for_target_ws, CdpClient};
 
 const TARGET_WS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -51,17 +53,21 @@ pub struct MembershipProbeResult {
     pub error: Option<String>,
 }
 
-/// 临时后台标签页清理守卫：确保任何返回路径都不残留后台 tab
+/// 临时后台标签页清理守卫：
+/// - 正常路径显式调用 `close().await` 发送 `Target.closeTarget`
+/// - 若外层 future 被取消（timeout/select/abort）或发生 panic，`Drop` 通过 Tokio runtime 经 CDP HTTP `/json/close/{id}` 兜底关闭后台 tab，防止泄漏
 struct TabGuard<'a> {
     main_cdp: &'a CdpClient,
+    cdp_port: u16,
     target_id: String,
     closed: bool,
 }
 
 impl<'a> TabGuard<'a> {
-    fn new(main_cdp: &'a CdpClient, target_id: String) -> Self {
+    fn new(main_cdp: &'a CdpClient, cdp_port: u16, target_id: String) -> Self {
         Self {
             main_cdp,
+            cdp_port,
             target_id,
             closed: false,
         }
@@ -80,6 +86,29 @@ impl<'a> TabGuard<'a> {
                 Duration::from_secs(4),
             )
             .await;
+    }
+}
+
+impl<'a> Drop for TabGuard<'a> {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let port = self.cdp_port;
+        let target_id = self.target_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let close_url = format!("http://127.0.0.1:{}/json/close/{}", port, target_id);
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .no_proxy()
+                    .build()
+                {
+                    let _ = client.get(&close_url).send().await;
+                }
+            });
+        }
     }
 }
 
@@ -120,7 +149,7 @@ pub async fn probe_membership_on_open_cdp(
         .ok_or_else(|| "Target.createTarget 未返回有效的 targetId".to_string())?
         .to_string();
 
-    let tab_guard = TabGuard::new(main_cdp, target_id.clone());
+    let tab_guard = TabGuard::new(main_cdp, cdp_port, target_id.clone());
 
     // 统一在受保护作用域内执行探测，确保无论任何 Ok/Err 早返回路径都 100% 必经 tab_guard.close().await
     let outcome = async {
@@ -148,10 +177,11 @@ async fn run_probe_in_tab(
     wait_for_tab_page_ready(&tab_cdp, FAMILY_EXPECTED_HOSTS, FAMILY_READY_WAIT)
         .await
         .map_err(|e| format!("等待 Google 家庭组页面就绪失败: {}", e))?;
+    let family_js = build_family_group_probe_js(target_email)?;
     let family_val = eval_probe_js_with_retry(
         &tab_cdp,
         FAMILY_EXPECTED_HOSTS,
-        FAMILY_GROUP_PROBE_JS,
+        &family_js,
         FAMILY_EVAL_TIMEOUT,
         4,
     )
@@ -267,84 +297,12 @@ fn is_transient_eval_context_err(err: &str) -> bool {
     lower.contains("-32000") && (lower.contains("context") || lower.contains("navigat"))
 }
 
-fn is_accounts_google_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "accounts.google.com" {
-        return true;
-    }
-    let Some(suffix) = lower.strip_prefix("accounts.google.") else {
-        return false;
-    };
-    let is_cc = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
-    if is_cc(suffix) {
-        return true;
-    }
-    if let Some(cc) = suffix.strip_prefix("co.") {
-        return is_cc(cc);
-    }
-    if let Some(cc) = suffix.strip_prefix("com.") {
-        return is_cc(cc);
-    }
-    false
-}
-
 fn is_google_passive_auth_hop(raw_url: &str) -> bool {
-    let Ok(u) = url::Url::parse(raw_url) else {
-        return false;
-    };
-    if u.scheme() != "https" || u.port().is_some() {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    let host_ok =
-        is_accounts_google_host(host) || host.eq_ignore_ascii_case("accounts.youtube.com");
-    if !host_ok {
-        return false;
-    }
-    let path_lower = u.path().to_ascii_lowercase();
-    path_lower.contains("checkcookie")
-        || path_lower.contains("setsid")
-        || path_lower.contains("rotatecookies")
-        || path_lower.contains("setosid")
-        || path_lower.contains("postmessagerelay")
-        || (path_lower.contains("servicelogin")
-            && u.query_pairs().any(|(k, v)| {
-                if !k.eq_ignore_ascii_case("passive") {
-                    return false;
-                }
-                let vt = v.trim();
-                vt.eq_ignore_ascii_case("true")
-                    || (!vt.is_empty()
-                        && vt.bytes().all(|b| b.is_ascii_digit())
-                        && vt.bytes().any(|b| b != b'0'))
-            }))
+    is_google_passive_auth_url(raw_url)
 }
 
 fn is_google_interactive_signin(raw_url: &str) -> bool {
-    if is_google_passive_auth_hop(raw_url) {
-        return false;
-    }
-    let Ok(u) = url::Url::parse(raw_url) else {
-        return false;
-    };
-    if u.scheme() != "https" || u.port().is_some() {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    if !is_accounts_google_host(host) {
-        return false;
-    }
-    let path_lower = u.path().to_ascii_lowercase();
-    path_lower.contains("/v3/signin")
-        || path_lower.contains("/servicelogin")
-        || path_lower.contains("/interactive/")
-        || path_lower.contains("/signin")
-        || path_lower.contains("/accountchooser")
-        || path_lower.contains("/interactivelogin")
+    is_interactive_google_login_url(raw_url)
 }
 
 fn url_matches_expected_hosts(raw_url: &str, expected_hosts: &[&str]) -> bool {
@@ -515,14 +473,21 @@ fn build_authuser_url(base: &str, email: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
+fn build_family_group_probe_js(target_email: &str) -> Result<String, String> {
+    let email_json =
+        serde_json::to_string(target_email).map_err(|e| format!("序列化目标邮箱失败: {}", e))?;
+    Ok(FAMILY_GROUP_PROBE_JS.replace("__TARGET_EMAIL_JSON__", &email_json))
+}
+
 /// 家庭组采集脚本：
 /// - 等待文档渲染完成（外层已就绪，内部保留最多 8×400ms + 500ms 作为第二道保险）
 /// - 登录重定向检查
 /// - Layer 1: 扫描 `a[href*="family/member/"], a[href*="family/pendingmember/"]`，同源 fetch 解析 `AF_initDataCallback(` JSON 树
-/// - Layer 1.5: 无成员时查 `/family/pendinginvitations?hl=en` 判定 `pending_invitation`
+/// - Layer 1.5: 无成员时查 `/family/pendinginvitations?hl=en`（保留 `/u/<n>/` 与 `authuser`）判定 `pending_invitation`
 /// - Layer 2: 检测 `/family/create` 或 `create a family group` -> `solo`
 /// - 检测家庭组共享 AI 套餐（ultra_lite / ultra / pro）
 const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
+  const TARGET_EMAIL = __TARGET_EMAIL_JSON__;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
 
@@ -603,12 +568,14 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
   const bodyLower = bodyText.toLowerCase();
 
   // 仅在排除升级/推销广告文案的局部块内提取家庭共享套餐，避免整页底部的 Google One 升级广告条误判
+  // 注意：使用精准促销短语，避免泛词「订阅 / 訂閱 / 升级 / 升級」误杀「已共享的订阅」「Google One 订阅」等正常卡片
   const FAMILY_PROMO_MARKERS = [
-    'upgrade to', 'upgrade now', 'upgrade', 'try google ai', 'try ', 'get offer',
+    'upgrade to', 'upgrade now', 'try google ai', 'try for free', 'try it free', 'get offer',
     'get more storage', 'start trial', 'free trial', 'get started', 'explore plans',
-    'learn more', 'subscribe', 'buy now', 'choose plan', '立即升级', '升级到',
-    '升级', '免费试用', '试用', '查看方案', '了解更多', '立即订阅', '订阅',
-    '立即购买', '選擇方案', '升級', '免費試用', '試用', '訂閱'
+    'learn more', 'subscribe now', 'subscribe to', 'buy now', 'choose plan',
+    '立即升级', '升级到', '升级至', '免费试用', '查看方案', '了解更多', '立即订阅',
+    '订阅即可', '立即购买', '選擇方案', '立即升級', '升級到', '升級至', '免費試用',
+    '立即訂閱', '訂閱即可', '立即購買'
   ];
   const FAMILY_SHARED_CONTEXT_MARKERS = [
     'shared with family', 'sharing with family', 'shared with your family',
@@ -670,6 +637,7 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
       return 'ultra';
     }
     if (lower.includes('google ai pro') || lower.includes('google one ai premium')
+        || lower.includes('google one ai 進階版') || lower.includes('google ai 專業版')
         || lower.includes('ai 进阶版') || lower.includes('ai 進階版')) {
       return 'pro';
     }
@@ -724,9 +692,9 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
       if (rawRole === 5) return 'invited';
     }
     const s = String(rawRole || '').toLowerCase();
-    if (s.includes('manager') || s.includes('管理员') || s.includes('head of household')) return 'manager';
-    if (s.includes('parent') || s.includes('家长')) return 'parent';
-    if (s.includes('invit') || s.includes('pending') || s.includes('受邀') || s.includes('待处理')) return 'invited';
+    if (s.includes('manager') || s.includes('管理员') || s.includes('管理員') || s.includes('head of household')) return 'manager';
+    if (s.includes('parent') || s.includes('家长') || s.includes('家長')) return 'parent';
+    if (s.includes('invit') || s.includes('pending') || s.includes('受邀') || s.includes('待处理') || s.includes('待處理')) return 'invited';
     return 'member';
   }
 
@@ -817,7 +785,10 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
             const sl = s.toLowerCase();
             if (sl.includes('family manager') || sl === 'manager' || sl === 'parent'
                 || sl === 'member' || sl.includes('invited') || sl.includes('pending')
-                || sl.includes('管理员') || sl.includes('家长') || sl.includes('成员')) {
+                || sl.includes('管理员') || sl.includes('管理員')
+                || sl.includes('家长') || sl.includes('家長')
+                || sl.includes('成员') || sl.includes('成員')
+                || sl.includes('受邀') || sl.includes('待处理') || sl.includes('待處理')) {
               if (!roleText) roleText = s;
             } else if (!displayName && s !== email && !/^[0-9a-f_-]{16,}$/i.test(s)) {
               displayName = s;
@@ -895,13 +866,54 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     }
   } catch (_) {}
 
-  // 同源 fetch 第一个成员详情页（带 ?hl=en）深度解析 AF_initDataCallback 树
+  // 提取当前页面的多账号路径前缀（如 `/u/1`），防止二次跳转丢失 `/u/<n>/` 串读到 `authuser=0`
+  function extractUserPrefix(href) {
+    try {
+      const p = new URL(String(href || '')).pathname || '';
+      const m = p.match(/^\/u\/(\d+)(?:\/|$)/i);
+      return m ? `/u/${m[1]}` : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildScopedFamilyUrl(relativePath) {
+    const cleanPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
+    const uPrefix = extractUserPrefix(finalHref);
+    const fullPath = uPrefix && !cleanPath.toLowerCase().startsWith(`${uPrefix.toLowerCase()}/`)
+      ? `${uPrefix}${cleanPath}`
+      : cleanPath;
+    const u = new URL(fullPath, window.location.origin);
+    u.searchParams.set('hl', 'en');
+    try {
+      const authuser = new URL(finalHref).searchParams.get('authuser');
+      if (authuser) {
+        u.searchParams.set('authuser', authuser);
+      } else if (!uPrefix && TARGET_EMAIL) {
+        u.searchParams.set('authuser', TARGET_EMAIL);
+      }
+    } catch (_) {
+      if (!uPrefix && TARGET_EMAIL) u.searchParams.set('authuser', TARGET_EMAIL);
+    }
+    return u;
+  }
+
+  // 同源 fetch 第一个成员详情页（带 ?hl=en，并保留 `/u/<n>/` 或 `authuser`）深度解析 AF_initDataCallback 树
   if (memberAnchors.length > 0) {
     const firstHref = memberAnchors[0].getAttribute('href') || '';
     if (firstHref) {
       try {
-        const u = new URL(firstHref, window.location.origin);
+        const u = new URL(firstHref, window.location.href);
+        const uPrefix = extractUserPrefix(finalHref);
+        if (uPrefix && !/^\/u\/\d+(?:\/|$)/i.test(u.pathname)) {
+          u.pathname = `${uPrefix}${u.pathname.startsWith('/') ? u.pathname : '/' + u.pathname}`;
+        }
         u.searchParams.set('hl', 'en');
+        if (!u.searchParams.get('authuser')) {
+          const curAuth = (() => { try { return new URL(finalHref).searchParams.get('authuser'); } catch (_) { return null; } })();
+          if (curAuth) u.searchParams.set('authuser', curAuth);
+          else if (!/^\/u\/\d+(?:\/|$)/i.test(u.pathname) && TARGET_EMAIL) u.searchParams.set('authuser', TARGET_EMAIL);
+        }
         const resp = await fetch(u.toString(), { credentials: 'include' });
         if (resp.ok) {
           const html = await resp.text();
@@ -925,7 +937,7 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
         const match = emailLine.match(EMAIL_RE);
         if (match) {
           const email = match[0].toLowerCase();
-          const roleLine = lines.find((l) => /manager|parent|member|invit|pending|管理员|家长|成员|受邀/i.test(l)) || '';
+          const roleLine = lines.find((l) => /manager|parent|member|invit|pending|管理员|管理員|家长|家長|成员|成員|受邀|待处理|待處理/i.test(l)) || '';
           const nameLine = lines.find((l) => l !== emailLine && l !== roleLine) || '';
           domMembers.push({
             display_name: nameLine,
@@ -949,24 +961,59 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     };
   }
 
-  // Layer 1.5: 无成员时查 /family/pendinginvitations?hl=en 判定 pending_invitation
+  // Layer 1.5: 无成员时查 /family/pendinginvitations?hl=en（保留 /u/<n>/ 与 authuser）判定 pending_invitation
+  // 用 DOMParser 解析可见文本与邀请链接，避免原始 HTML 源码中的内联 JS/i18n 字典字符串导致误判
   try {
-    const invUrl = new URL('/family/pendinginvitations', window.location.origin);
-    invUrl.searchParams.set('hl', 'en');
-    const authuser = new URL(finalHref).searchParams.get('authuser');
-    if (authuser) invUrl.searchParams.set('authuser', authuser);
+    const invUrl = buildScopedFamilyUrl('/family/pendinginvitations');
     const invResp = await fetch(invUrl.toString(), { credentials: 'include' });
     if (invResp.ok) {
       const invHtml = await invResp.text();
-      const invLower = invHtml.toLowerCase();
-      const hasInvitation = (invLower.includes('accept invitation')
-        || invLower.includes('join family')
-        || invLower.includes('invited you to join')
-        || invLower.includes('family/invitation/')
-        || invLower.includes('接受邀请')
-        || invLower.includes('接受邀請'))
-        && !invLower.includes('no pending invitations')
-        && !invLower.includes('don\'t have any pending invitations');
+      let invDoc = null;
+      try {
+        invDoc = new DOMParser().parseFromString(invHtml, 'text/html');
+      } catch (_) {}
+
+      let hasInvLink = false;
+      let visibleTextLower = '';
+      if (invDoc && invDoc.body) {
+        hasInvLink = !!invDoc.querySelector('a[href*="family/invitation/"], [data-href*="family/invitation/"]');
+        const clone = invDoc.body.cloneNode(true);
+        clone.querySelectorAll('script, style, noscript, template').forEach((n) => n.remove());
+        visibleTextLower = String(clone.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      }
+
+      const hasNoPendingPhrase = visibleTextLower.includes('no pending invitations')
+        || visibleTextLower.includes('don\'t have any pending invitations')
+        || visibleTextLower.includes('do not have any pending invitations')
+        || visibleTextLower.includes('没有待处理的邀请')
+        || visibleTextLower.includes('没有待处理的家庭组邀请')
+        || visibleTextLower.includes('沒有待處理的邀請')
+        || visibleTextLower.includes('目前沒有待處理的邀請')
+        || visibleTextLower.includes('尚無待處理的邀請');
+
+      const hasPendingText = visibleTextLower.includes('accept invitation')
+        || visibleTextLower.includes('join family')
+        || visibleTextLower.includes('invited you to join')
+        || visibleTextLower.includes('接受邀请')
+        || visibleTextLower.includes('接受邀請')
+        || visibleTextLower.includes('邀请你加入家庭')
+        || visibleTextLower.includes('邀請你加入家庭');
+
+      let hasCallbackInvitation = false;
+      if (!hasNoPendingPhrase && !hasInvLink && !hasPendingText) {
+        try {
+          const invTrees = extractCallbacks(invHtml);
+          for (const t of invTrees) {
+            const s = JSON.stringify(t);
+            if (/family\/invitation\/[A-Za-z0-9_-]{6,}/i.test(s)) {
+              hasCallbackInvitation = true;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+
+      const hasInvitation = !hasNoPendingPhrase && (hasInvLink || hasPendingText || hasCallbackInvitation);
       if (hasInvitation) {
         return {
           family_status: 'pending_invitation',
@@ -980,12 +1027,13 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     }
   } catch (_) {}
 
-  // Layer 2: 检测 /family/create 或 "create a family group" -> solo
+  // Layer 2: 检测 /family/create 或明确的创建家庭组动作文案 -> solo（移除过宽的 'your family on google' 防止错误页误判）
   const hasCreateLink = !!document.querySelector('a[href*="family/create"], [data-href*="family/create"]');
   const hasSoloPhrase = finalLowerHref.includes('/family/create')
     || bodyLower.includes('create a family group')
     || bodyLower.includes('get started with a family group')
-    || bodyLower.includes('your family on google')
+    || bodyLower.includes('you\'re not in a family group')
+    || bodyLower.includes('you are not in a family group')
     || bodyLower.includes('创建家庭群组')
     || bodyLower.includes('开始使用家庭群组')
     || bodyLower.includes('创建家庭组')
@@ -993,7 +1041,8 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
     || bodyLower.includes('建立家庭群組')
     || bodyLower.includes('開始使用家庭群組')
     || bodyLower.includes('尚未加入家庭群組')
-    || bodyLower.includes('您不在家庭群組中');
+    || bodyLower.includes('您不在家庭群組中')
+    || bodyLower.includes('您不在家庭群组中');
 
   if (hasCreateLink || hasSoloPhrase) {
     return {
@@ -1109,25 +1158,32 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     '当前套餐',
     '您的方案',
     '已订阅',
+    '已訂閱',
     '目前方案',
     '目前的方案',
+    '目前的訂閱',
     '目前計劃'
   ];
 
   const MANAGE_MARKERS = [
     'manage',
-    'member',
+    'manage membership',
+    'active member',
+    'member since',
     'renews',
     'next billing',
     'cancel membership',
     '管理',
+    '管理方案',
     '活跃',
+    '有效',
     '续订',
     '取消会员',
     '續訂',
     '取消會員'
   ];
 
+  // 使用精准拉新/促销短语，严禁放入宽泛词「订阅 / 訂閱 / 升级 / 升級 / 获取」误杀「已订阅 / 管理订阅 / 取消订阅」
   const HARD_PROMO_MARKERS = [
     'upgrade to',
     'upgrade now',
@@ -1138,17 +1194,24 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     'get started',
     'buy now',
     'get plan',
-    'subscribe',
+    'subscribe now',
+    'subscribe to',
     '立即升级',
     '升级到',
+    '升级至',
+    '立即升級',
+    '升級到',
+    '升級至',
     '免费试用',
     '免費試用',
     '立即购买',
+    '立即購買',
     '立即订阅',
-    '订阅',
-    '訂閱',
-    '升級',
-    '获取'
+    '立即訂閱',
+    '订阅即可',
+    '訂閱即可',
+    '获取方案',
+    '取得方案'
   ];
 
   const SOFT_NAV_MARKERS = [
@@ -1158,30 +1221,35 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     'learn more',
     '查看方案',
     '选择方案',
+    '選擇方案',
     '了解更多'
   ];
 
-  const FREE_MARKERS = ['15 gb', '15gb', 'free', '免费', '免費', '0/'];
-
-  const NON_AI_PLAN_MARKERS = [
-    '15 gb',
-    '15gb',
-    '100 gb',
-    '100gb',
-    '200 gb',
-    '200gb',
-    'basic',
-    'standard',
-    '基础方案',
-    '基本方案',
-    '标准方案',
-    '基礎方案',
-    '標準方案',
-    'free',
-    '免费',
-    '免費',
-    '0/'
+  // 使用精确短语与词边界正则，避免把付费卡片中的 "0/2 TB used"、"Free up space"、"basic/standard" 说明文字误杀
+  const FREE_MARKER_PATTERNS = [
+    /\b15\s*gb\b/i,
+    /\bfree\s+plan\b/i,
+    /\bfree\s+tier\b/i,
+    /\bno-?cost\b/i,
+    /免费方案|免费版|免費方案|免費版/,
+    /^\s*free\s*$/im,
+    /\b0(?:\.\d+)?\s*(?:mb|gb|tb)?\s*\/\s*15\s*gb\b/i
   ];
+
+  const NON_AI_PLAN_PATTERNS = [
+    /\b15\s*gb\b/i,
+    /\b100\s*gb\b/i,
+    /\b200\s*gb\b/i,
+    /\bbasic\s*(?:\(\s*100\s*gb\s*\)|plan|tier|100\s*gb)\b/i,
+    /\bstandard\s*(?:\(\s*200\s*gb\s*\)|plan|tier|200\s*gb)\b/i,
+    /\bfree\s+plan\b/i,
+    /\bfree\s+tier\b/i,
+    /基础方案|基本方案|标准方案|基礎方案|標準方案|免费方案|免費方案/
+  ];
+
+  function matchesAnyPattern(text, patterns) {
+    return patterns.some((re) => re.test(text));
+  }
 
   const bodyLower = ((document.body && document.body.innerText) ? String(document.body.innerText) : '').toLowerCase();
   const isPureMarketingPath = pathname.includes('/about') || pathname.includes('/getstarted');
@@ -1209,6 +1277,8 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     }
     if (textLower.includes('google ai pro')
         || textLower.includes('ai premium')
+        || textLower.includes('google one ai 進階版')
+        || textLower.includes('google ai 專業版')
         || textLower.includes('ai 进阶版')
         || textLower.includes('ai 進階版')) {
       matched.push('pro');
@@ -1260,8 +1330,8 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     const hasManage = MANAGE_MARKERS.some((m) => lower.includes(m));
     const hasHardPromo = HARD_PROMO_MARKERS.some((m) => lower.includes(m));
     const hasSoftNav = SOFT_NAV_MARKERS.some((m) => lower.includes(m));
-    const hasFreeMarker = FREE_MARKERS.some((m) => lower.includes(m));
-    const hasNonAiPlanMarker = NON_AI_PLAN_MARKERS.some((m) => lower.includes(m));
+    const hasFreeMarker = matchesAnyPattern(lower, FREE_MARKER_PATTERNS);
+    const hasNonAiPlanMarker = matchesAnyPattern(lower, NON_AI_PLAN_PATTERNS);
 
     // 检测当前免费方案卡片（无付费套餐名，含当前方案标记与免费存储标记）
     if (plans.length === 0) {
@@ -1292,7 +1362,11 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
     }
   }
 
-  if (candidates.length === 0) {
+  const effectiveCandidates = hasFreeCurrentCard
+    ? candidates.filter((c) => c.score > 1)
+    : candidates;
+
+  if (effectiveCandidates.length === 0) {
     const isLoggedInSettingsOrStorage = !isPureMarketingPath
       && (pathname.includes('/settings') || pathname.includes('/storage') || pathname.includes('/home'));
     if (isLoggedInSettingsOrStorage && hasFreeCurrentCard) {
@@ -1302,8 +1376,8 @@ const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
   }
 
   // 优先取置信度最高、上下文块最紧凑（更贴近当前方案卡片）的结果
-  candidates.sort((a, b) => (b.score - a.score) || (a.len - b.len));
-  return { not_logged_in: false, plan: candidates[0].plan };
+  effectiveCandidates.sort((a, b) => (b.score - a.score) || (a.len - b.len));
+  return { not_logged_in: false, plan: effectiveCandidates[0].plan };
 })()"##;
 
 fn parse_family_probe_payload(

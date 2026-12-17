@@ -39,9 +39,12 @@ const EditModal = ({
     onNotify,
     onBrowserStateChanged,
     onOpenRotateSecurity,
+    isAutomating = false,
 }) => {
     const phoneRef = useRef(null);
     const smsUrlRef = useRef(null);
+    const passwordRef = useRef(null);
+    const secretRef = useRef(null);
     const currentAccountId = account?.id ?? null;
     const currentEmail = account?.email ?? '';
     const mountedRef = useRef(true);
@@ -49,9 +52,19 @@ const EditModal = ({
     const activeEmailRef = useRef(currentEmail);
     const modalSessionRef = useRef(0);
     const browserBusyRef = useRef(null);
+    const initialCredentialsRef = useRef({
+        accountId: currentAccountId,
+        password: account?.password ?? '',
+        secret: String(account?.secret ?? '').replace(/\s/g, ''),
+    });
     if (activeAccountIdRef.current !== currentAccountId) {
         modalSessionRef.current += 1;
         activeAccountIdRef.current = currentAccountId;
+        initialCredentialsRef.current = {
+            accountId: currentAccountId,
+            password: account?.password ?? '',
+            secret: String(account?.secret ?? '').replace(/\s/g, ''),
+        };
         if (browserBusyRef.current && browserBusyRef.current.accountId !== currentAccountId) {
             browserBusyRef.current = null;
         }
@@ -77,6 +90,47 @@ const EditModal = ({
         status: (currentEmail && typeof api?.getBrowserStatuses === 'function') ? 'loading' : 'none',
     }));
     const [browserBusyState, setBrowserBusyState] = useState(null);
+    const [externalCredNotice, setExternalCredNotice] = useState('');
+
+    // 外部（例如后台自动化改密/换 2FA）更新了账号密码或 2FA 时：
+    // 若用户尚未在输入框内改动该字段，自动同步为最新值；若已改动则明确提示避免静默覆盖
+    useEffect(() => {
+        if (!account?.id || initialCredentialsRef.current.accountId !== account.id) return;
+        const latestPassword = account.password ?? '';
+        const latestSecret = String(account.secret ?? '').replace(/\s/g, '');
+        const prev = initialCredentialsRef.current;
+        const notices = [];
+
+        if (latestPassword !== prev.password) {
+            const inputVal = passwordRef.current?.value;
+            if (passwordRef.current && inputVal === prev.password) {
+                passwordRef.current.value = latestPassword;
+                prev.password = latestPassword;
+                notices.push('登录密码已由外部/自动化同步更新');
+            } else {
+                prev.password = latestPassword;
+                notices.push('登录密码已在外部更新，请核对后再保存');
+            }
+        }
+        if (latestSecret !== prev.secret) {
+            const inputVal = String(secretRef.current?.value ?? '').replace(/\s/g, '');
+            if (secretRef.current && inputVal === prev.secret) {
+                secretRef.current.value = account.secret ?? '';
+                prev.secret = latestSecret;
+                notices.push('2FA 密钥已由外部/自动化同步更新');
+            } else {
+                prev.secret = latestSecret;
+                notices.push('2FA 密钥已在外部更新，请核对后再保存');
+            }
+        }
+        if (notices.length > 0) {
+            setExternalCredNotice(notices.join('；'));
+        }
+    }, [account?.id, account?.password, account?.secret]);
+
+    useEffect(() => {
+        setExternalCredNotice('');
+    }, [account?.id]);
 
     const browserStatus = (
         browserStatusState.session === currentSession
@@ -391,6 +445,11 @@ const EditModal = ({
     };
 
     const handleSubmit = (event) => {
+        if (isAutomating) {
+            event.preventDefault();
+            onNotify?.('该账号正在执行浏览器自动化任务（含排队中），暂不可保存编辑', 'warning');
+            return;
+        }
         if (browserBusyRef.current || browserBusyAction) {
             event.preventDefault();
             return;
@@ -416,8 +475,14 @@ const EditModal = ({
         if (finalSmsUrl && smsUrlRef.current) {
             smsUrlRef.current.value = finalSmsUrl;
         }
+        const currentPwdVal = passwordRef.current?.value ?? '';
+        const currentSecretNormalized = String(secretRef.current?.value ?? '').replace(/\s/g, '');
+        const meta = {
+            passwordDirty: currentPwdVal !== initialCredentialsRef.current.password,
+            secretDirty: currentSecretNormalized !== initialCredentialsRef.current.secret,
+        };
         setSmsError('');
-        onSubmit(event);
+        onSubmit(event, meta);
     };
 
     return renderInBody(
@@ -439,6 +504,23 @@ const EditModal = ({
                 </div>
                 <form key={account.id} onSubmit={handleSubmit}>
                     <div className="gm-modal-body space-y-4">
+                        {isAutomating && (
+                            <div
+                                role="alert"
+                                className="px-3 py-2 rounded-lg text-xs border border-amber-500/45 bg-amber-500/12"
+                                style={{ color: 'var(--warning)' }}
+                            >
+                                该账号当前处于浏览器自动化任务队列中，已锁定保存操作以防与后台自动改密 / 换 2FA 冲突。
+                            </div>
+                        )}
+                        {externalCredNotice && (
+                            <div
+                                role="status"
+                                className="px-3 py-2 rounded-lg text-xs border border-[color:var(--primary)]/35 bg-[color:var(--primary)]/10 gm-text-1"
+                            >
+                                {externalCredNotice}
+                            </div>
+                        )}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                             <div>
                                 <label className="block text-xs font-medium gm-text-2 mb-1">邮箱账号</label>
@@ -457,7 +539,7 @@ const EditModal = ({
                             </div>
                             <div>
                                 <label className="block text-xs font-medium gm-text-2 mb-1">登录密码</label>
-                                <input name="password" defaultValue={account.password} required className={inputClassName} />
+                                <input ref={passwordRef} name="password" defaultValue={account.password} required className={inputClassName} />
                             </div>
                             <div>
                                 <label className="block text-xs font-medium gm-text-2 mb-1">恢复邮箱</label>
@@ -465,7 +547,7 @@ const EditModal = ({
                             </div>
                             <div>
                                 <label className="block text-xs font-medium gm-text-2 mb-1">2FA 密钥</label>
-                                <input name="secret" defaultValue={account.secret} className={inputClassName} />
+                                <input ref={secretRef} name="secret" defaultValue={account.secret} className={inputClassName} />
                             </div>
                             <div>
                                 <label className="block text-xs font-medium gm-text-2 mb-1">手机号</label>
@@ -613,16 +695,18 @@ const EditModal = ({
                                 </div>
                                 <button
                                     type="button"
-                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction)}
+                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating}
                                     onClick={() => {
-                                        if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction) return;
+                                        if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction || isAutomating) return;
                                         onClose?.();
                                         onOpenRotateSecurity(account);
                                     }}
                                     className="gm-btn gm-btn-secondary gm-btn-sm shrink-0"
-                                    title={hasUnsavedEmailChange
-                                        ? '请先保存修改后的邮箱'
-                                        : '打开自动化任务中心为该账号自动修改密码或更换 2FA'}
+                                    title={isAutomating
+                                        ? '该账号正在自动化任务队列中'
+                                        : hasUnsavedEmailChange
+                                            ? '请先保存修改后的邮箱'
+                                            : '打开自动化任务中心为该账号自动修改密码或更换 2FA'}
                                 >
                                     <KeyRound size={13} />
                                     <span>自动改密 / 换 2FA</span>
@@ -715,9 +799,11 @@ const EditModal = ({
                         </button>
                         <button
                             type="submit"
-                            disabled={Boolean(browserBusyAction)}
+                            disabled={Boolean(browserBusyAction) || isAutomating}
                             className="gm-btn gm-btn-primary flex-1"
-                            title={browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined}
+                            title={isAutomating
+                                ? '该账号正在自动化任务队列中，暂不可保存编辑'
+                                : (browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined)}
                         >
                             确认保存
                         </button>

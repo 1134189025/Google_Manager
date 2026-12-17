@@ -1473,21 +1473,7 @@ fn is_google_com_host(host: &str) -> bool {
         .is_some_and(|sub| !sub.is_empty() && sub.split('.').all(|seg| !seg.is_empty()))
 }
 
-fn is_google_login_url(raw_url: &str) -> bool {
-    let Ok(u) = url::Url::parse(raw_url) else {
-        return false;
-    };
-    if u.scheme() != "https" || u.port().is_some() {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    is_accounts_google_host(host)
-        || (is_google_com_host(host) && u.path().to_ascii_lowercase().contains("servicelogin"))
-}
-
-fn is_google_passive_auth_url(raw_url: &str) -> bool {
+pub(crate) fn is_google_passive_auth_url(raw_url: &str) -> bool {
     let Ok(u) = url::Url::parse(raw_url) else {
         return false;
     };
@@ -1505,16 +1491,45 @@ fn is_google_passive_auth_url(raw_url: &str) -> bool {
     let path_lower = u.path().to_ascii_lowercase();
     path_lower.contains("checkcookie")
         || path_lower.contains("setsid")
+        || path_lower.contains("rotatecookies")
+        || path_lower.contains("setosid")
+        || path_lower.contains("postmessagerelay")
         || (path_lower.contains("servicelogin")
             && u.query_pairs().any(|(k, v)| {
-                k.eq_ignore_ascii_case("passive")
-                    && (v.eq_ignore_ascii_case("true")
-                        || v.parse::<u64>().is_ok_and(|n| n > 0))
+                if !k.eq_ignore_ascii_case("passive") {
+                    return false;
+                }
+                let vt = v.trim();
+                vt.eq_ignore_ascii_case("true")
+                    || (!vt.is_empty()
+                        && vt.bytes().all(|b| b.is_ascii_digit())
+                        && vt.bytes().any(|b| b != b'0'))
             }))
 }
 
-fn is_interactive_google_login_url(raw_url: &str) -> bool {
-    is_google_login_url(raw_url) && !is_google_passive_auth_url(raw_url)
+pub(crate) fn is_interactive_google_login_url(raw_url: &str) -> bool {
+    if is_google_passive_auth_url(raw_url) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if u.scheme() != "https" || u.port().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let path_lower = u.path().to_ascii_lowercase();
+    if is_accounts_google_host(host) {
+        return path_lower.contains("/v3/signin")
+            || path_lower.contains("/servicelogin")
+            || path_lower.contains("/interactive/")
+            || path_lower.contains("/signin")
+            || path_lower.contains("/accountchooser")
+            || path_lower.contains("/interactivelogin");
+    }
+    is_google_com_host(host) && path_lower.contains("servicelogin")
 }
 
 fn map_colab_http_status_error(status: u16) -> String {
@@ -1599,10 +1614,11 @@ pub fn verify_list_accounts_payload(raw_text: &str, target_email: &str) -> Resul
     }
 
     let mut active_target_email: Option<String> = None;
+    let mut active_target_index: Option<usize> = None;
     let mut inactive_target_found = false;
     let mut other_active_found = false;
 
-    for entry in accounts {
+    for (idx, entry) in accounts.iter().enumerate() {
         let Some(row) = entry.as_array() else {
             return Err("Google 会话核验接口返回了无法识别的响应格式".to_string());
         };
@@ -1620,6 +1636,7 @@ pub fn verify_list_accounts_payload(raw_text: &str, target_email: &str) -> Resul
             if is_active {
                 if active_target_email.is_none() {
                     active_target_email = Some(entry_email_raw.to_ascii_lowercase());
+                    active_target_index = Some(idx);
                 }
             } else {
                 inactive_target_found = true;
@@ -1630,6 +1647,13 @@ pub fn verify_list_accounts_payload(raw_text: &str, target_email: &str) -> Resul
     }
 
     if let Some(matched_email) = active_target_email {
+        if other_active_found && active_target_index != Some(0) {
+            log::warn!(
+                "[browser_probe] 独立浏览器同时登录了多个活跃 Google 账号，目标账号 {} 位于 authuser={}（非默认主账号 authuser=0），后续探测需显式保持 authuser / /u/<n>/ 隔离",
+                matched_email,
+                active_target_index.unwrap_or(0)
+            );
+        }
         Ok(matched_email)
     } else if inactive_target_found {
         Err(
@@ -1745,7 +1769,12 @@ async fn verify_google_session_account(cdp: &mut CdpClient, email: &str) -> Resu
             )
             .await
         {
-            Some(loc) if is_google_login_url(&loc) => Err(BROWSER_NOT_LOGGED_IN_ERR.to_string()),
+            Some(loc) if is_interactive_google_login_url(&loc) => {
+                Err(BROWSER_NOT_LOGGED_IN_ERR.to_string())
+            }
+            Some(loc) if is_google_passive_auth_url(&loc) => {
+                Err("Google 会话核验遇到被动认证中转，请稍后重试".to_string())
+            }
             Some(loc) => Err(format!("Google 会话核验接口被重定向到非预期地址：{}", loc)),
             None => Err(
                 "Google 会话核验接口发生了重定向（请打开独立浏览器确认 Google 登录与网络状态后重试）"
@@ -1953,7 +1982,7 @@ async fn execute_colab_cdp_session(
             .main_doc_status
             .is_some_and(|st| !(200..=299).contains(&st));
 
-    if (!passive_non_2xx && is_google_login_url(&final_url))
+    if (!passive_non_2xx && is_interactive_google_login_url(&final_url))
         || (is_blank_or_error_page
             && nav_info
                 .main_doc_url
@@ -1961,6 +1990,8 @@ async fn execute_colab_cdp_session(
                 .is_some_and(is_interactive_google_login_url))
     {
         Err(BROWSER_NOT_LOGGED_IN_ERR.to_string())
+    } else if !passive_non_2xx && is_google_passive_auth_url(&final_url) {
+        Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string())
     } else if let Some(st) = nav_info
         .main_doc_status
         .filter(|st| !(200..=299).contains(st))
@@ -2007,8 +2038,11 @@ async fn execute_colab_cdp_session(
                         )
                         .await
                     {
-                        Some(loc) if is_google_login_url(&loc) => {
+                        Some(loc) if is_interactive_google_login_url(&loc) => {
                             Err(BROWSER_NOT_LOGGED_IN_ERR.to_string())
+                        }
+                        Some(loc) if is_google_passive_auth_url(&loc) => {
+                            Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string())
                         }
                         Some(loc) => Err(format!("Colab 接口被重定向到非预期地址：{}", loc)),
                         None => Err(
@@ -2020,7 +2054,7 @@ async fn execute_colab_cdp_session(
                 let st = snap.get("status").and_then(|s| s.as_u64()).unwrap_or(0);
                 let u = snap.get("url").and_then(|s| s.as_str()).unwrap_or("");
                 let t = snap.get("text").and_then(|s| s.as_str()).unwrap_or("");
-                if st == 401 || is_google_login_url(u) {
+                if st == 401 || is_interactive_google_login_url(u) {
                     Err(map_colab_http_status_error(401))
                 } else if st == 403 {
                     Err(map_colab_http_status_error(403))
@@ -2273,6 +2307,8 @@ pub async fn verify_google_session_on_cdp(
         ));
     }
 
+    let _ = cdp.send("Network.enable", serde_json::json!({})).await;
+    let mut net_rx = cdp.subscribe_events();
     let expr = format!(
         "(async () => {{ try {{ const r = await fetch({url_js}, {{ method: 'POST', credentials: 'include', redirect: 'manual' }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
     );
@@ -2298,7 +2334,23 @@ pub async fn verify_google_session_on_cdp(
     let resp_type = snap.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let status = snap.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
     if resp_type == "opaqueredirect" {
-        return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+        return match wait_for_shared_cdp_fetch_redirect_location(
+            &mut net_rx,
+            "/ListAccounts",
+            GOOGLE_LIST_ACCOUNTS_URL,
+            Duration::from_millis(250),
+        )
+        .await
+        {
+            Some(loc) if is_interactive_google_login_url(&loc) => {
+                Err(BROWSER_NOT_LOGGED_IN_ERR.to_string())
+            }
+            Some(loc) if is_google_passive_auth_url(&loc) => Err(
+                "Google 会话核验遇到被动认证中转，请稍后重试".to_string(),
+            ),
+            Some(loc) => Err(format!("Google 会话核验接口被重定向到非预期地址：{}", loc)),
+            None => Err(BROWSER_NOT_LOGGED_IN_ERR.to_string()),
+        };
     }
     if status == 401 {
         return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
@@ -2313,8 +2365,107 @@ pub async fn verify_google_session_on_cdp(
     verify_list_accounts_payload(text, email)
 }
 
+/// 异步取消安全的后台标签页清理守卫：
+/// - 正常路径显式调用 `close().await`
+/// - 若外层 future 被 `timeout`/`select`/abort 取消或发生 panic，`Drop` 通过当前 Tokio runtime 异步补发 `Target.closeTarget`，防止后台标签页泄漏
+struct OpenTabCloseGuard {
+    cdp_port: u16,
+    target_id: String,
+    closed: bool,
+}
+
+impl OpenTabCloseGuard {
+    fn new(cdp_port: u16, target_id: String) -> Self {
+        Self {
+            cdp_port,
+            target_id,
+            closed: false,
+        }
+    }
+
+    async fn close(mut self, main_cdp: &crate::cdp::CdpClient) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = main_cdp
+            .send_with_timeout(
+                "Target.closeTarget",
+                serde_json::json!({ "targetId": self.target_id }),
+                Duration::from_secs(4),
+            )
+            .await;
+    }
+}
+
+impl Drop for OpenTabCloseGuard {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let port = self.cdp_port;
+        let target_id = self.target_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let close_url = format!("http://127.0.0.1:{}/json/close/{}", port, target_id);
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .no_proxy()
+                    .build()
+                {
+                    let _ = client.get(&close_url).send().await;
+                }
+            });
+        }
+    }
+}
+
+/// 从 `crate::cdp::CdpClient` 的 `Network.*` 广播事件中提取某次 fetch 请求的 3xx `Location` 头
+async fn wait_for_shared_cdp_fetch_redirect_location(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::cdp::CdpEvent>,
+    expected_url_fragment: &str,
+    base_url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let mut matched_request_ids: HashSet<String> = HashSet::new();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                let val = serde_json::json!({
+                    "method": ev.method,
+                    "params": ev.params,
+                });
+                if let Some(req_id) =
+                    CdpClient::event_matches_fetch_fragment(&val, expected_url_fragment)
+                {
+                    matched_request_ids.insert(req_id);
+                }
+                if !matched_request_ids.is_empty() {
+                    if let Some(loc) = CdpClient::extract_redirect_location_for_requests(
+                        &val,
+                        &matched_request_ids,
+                    ) {
+                        return Some(resolve_redirect_location(base_url, &loc));
+                    }
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 /// 在已登录且通过 `ListAccounts` 校验的可见浏览器中，用后台临时标签页采集 Colab 剩余计算单元，
-/// 无论成功与否都保证用 `Target.closeTarget` 关闭该临时标签页。
+/// 无论成功、失败或异步取消都保证关闭该临时标签页。
 #[allow(dead_code)]
 pub async fn probe_colab_on_open_cdp(
     main_cdp: &crate::cdp::CdpClient,
@@ -2343,18 +2494,14 @@ pub async fn probe_colab_on_open_cdp(
         .ok_or_else(|| "创建 Colab 后台标签页未返回 targetId".to_string())?
         .to_string();
 
+    let tab_guard = OpenTabCloseGuard::new(cdp_port, target_id.clone());
+
     let res = async {
         probe_colab_in_target_tab(cdp_port, &target_id, &ccu_url, &checked_at).await
     }
     .await;
 
-    let _ = main_cdp
-        .send_with_timeout(
-            "Target.closeTarget",
-            serde_json::json!({ "targetId": target_id }),
-            Duration::from_secs(4),
-        )
-        .await;
+    tab_guard.close(main_cdp).await;
 
     res
 }
@@ -2370,6 +2517,7 @@ async fn probe_colab_in_target_tab(
     let tab_cdp = crate::cdp::CdpClient::connect(&ws_url).await?;
     let _ = tab_cdp.send("Page.enable", serde_json::json!({})).await;
     let _ = tab_cdp.send("Runtime.enable", serde_json::json!({})).await;
+    let _ = tab_cdp.send("Network.enable", serde_json::json!({})).await;
 
     const SNAP_EXPR: &str = "JSON.stringify({ url: String(location.href || ''), ready: String(document.readyState || ''), text: document.body ? String(document.body.innerText || '') : '' })";
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -2510,18 +2658,20 @@ async fn probe_colab_in_target_tab(
         return Ok(parsed);
     }
 
-    // 同源 fetch 兜底（瞬态执行上下文错误最多重试 3 次）
-    let ccu_url_js = serde_json::to_string(ccu_url)
-        .map_err(|e| format!("序列化 Colab 探测地址失败: {}", e))?;
-    let expr = format!(
-        "(async () => {{ try {{ const r = await fetch({ccu_url_js}, {{ credentials: 'include', redirect: 'manual', headers: {{ 'Accept': 'application/json' }} }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
-    );
+    // 同源 fetch 兜底（瞬态执行上下文错误最多重试 3 次，配合 CDP Network 事件检查真实重定向目标）
+    let mut active_fetch_url = ccu_url.to_string();
     let mut snap: serde_json::Value = serde_json::json!({});
-    let mut opaque_retried = false;
+    let mut opaque_attempts: u8 = 0;
     loop {
         if tab_cdp.is_closed() {
             return Err("Colab 采集标签页已被提前关闭".to_string());
         }
+        let mut net_rx = tab_cdp.subscribe_events();
+        let ccu_url_js = serde_json::to_string(&active_fetch_url)
+            .map_err(|e| format!("序列化 Colab 探测地址失败: {}", e))?;
+        let expr = format!(
+            "(async () => {{ try {{ const r = await fetch({ccu_url_js}, {{ credentials: 'include', redirect: 'manual', headers: {{ 'Accept': 'application/json' }} }}); const text = r.type === 'opaqueredirect' ? '' : await r.text(); return JSON.stringify({{ type: String(r.type || ''), status: r.status, url: String(r.url || ''), text, fetchError: '' }}); }} catch (e) {{ return JSON.stringify({{ type: '', status: 0, url: '', text: '', fetchError: String(e && e.message ? e.message : e) }}); }} }})()"
+        );
         let txt = eval_string_with_transient_retry(
             &tab_cdp,
             &expr,
@@ -2551,7 +2701,38 @@ async fn probe_colab_in_target_tab(
             break;
         }
 
-        // 检查当前标签页是否处于被动会话跳转或明确交互登录页
+        // 先通过 CDP Network 响应头确认真实重定向 Location，区分交互登录页、被动跳与同域规范化重定向
+        let redirect_loc = wait_for_shared_cdp_fetch_redirect_location(
+            &mut net_rx,
+            "/tun/m/ccu-info",
+            &active_fetch_url,
+            Duration::from_millis(300),
+        )
+        .await;
+        if let Some(loc) = redirect_loc {
+            if is_interactive_google_login_url(&loc) {
+                return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+            }
+            if is_exact_https_host(&loc, "colab.research.google.com")
+                && loc != active_fetch_url
+                && opaque_attempts < 2
+            {
+                active_fetch_url = loc;
+                opaque_attempts = opaque_attempts.saturating_add(1);
+                continue;
+            }
+            if is_google_passive_auth_url(&loc) {
+                if opaque_attempts >= 2 {
+                    return Err("Colab 页面登录态跳转超时，请检查网络或代理设置".to_string());
+                }
+                opaque_attempts = opaque_attempts.saturating_add(1);
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                continue;
+            }
+            return Err(format!("Colab 接口被重定向到非预期地址：{}", loc));
+        }
+
+        // 未捕获到 Location 头时再检查顶层标签页 URL，绝不把未知重定向静默误判为未登录
         let cur_href = eval_string_with_transient_retry(
             &tab_cdp,
             "String(location.href || '')",
@@ -2567,10 +2748,13 @@ async fn probe_colab_in_target_tab(
         if is_interactive_google_login_url(cur_href.trim()) {
             return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
         }
-        if opaque_retried {
-            return Err(BROWSER_NOT_LOGGED_IN_ERR.to_string());
+        if opaque_attempts >= 1 {
+            return Err(
+                "Colab 接口发生了重定向（请打开独立浏览器确认 Google 登录与网络状态后重试）"
+                    .to_string(),
+            );
         }
-        opaque_retried = true;
+        opaque_attempts = opaque_attempts.saturating_add(1);
         tokio::time::sleep(Duration::from_millis(800)).await;
         if tab_cdp.is_closed() {
             return Err("Colab 采集标签页已被提前关闭".to_string());

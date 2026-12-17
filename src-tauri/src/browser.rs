@@ -1018,7 +1018,7 @@ pub fn delete_profiles(
     let mut seen = std::collections::HashSet::new();
     for email in emails {
         let dir = profile_dir(root, email);
-        if !seen.insert(dir.clone()) || !dir.is_dir() {
+        if !seen.insert(dir.clone()) || !is_real_dir(&dir) {
             continue;
         }
         if in_use(email) || is_running(&dir) {
@@ -1119,8 +1119,9 @@ static ACTIVE_STAGING_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 /// 按目标配置目录键粒度的进程内互斥锁表：同一目录并发重置严格串行，不同目录保持 100% 并行
 static PROFILE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
-/// 协调单目录体积统计（读锁）与目录原子重命名（微秒级写锁），避免 Windows 上并发 `usage` 导致 `fs::rename` 报 `os error 5`
-static PROFILE_FS_RWLOCK: OnceLock<RwLock<()>> = OnceLock::new();
+/// 按目标配置目录粒度的读写锁表：协调单目录体积统计（读锁）与目录原子重命名（微秒级写锁），
+/// 避免大目录扫描时阻塞其他配置目录的原子重命名，同时防止 Windows 上同目录并发 `usage` 导致 `fs::rename` 报 `os error 5`
+static PROFILE_FS_RWLOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>> = OnceLock::new();
 
 fn lock_profile_dir(target_dir: &Path) -> Arc<Mutex<()>> {
     let key = staging_tracking_key(target_dir);
@@ -1134,8 +1135,16 @@ fn lock_profile_dir(target_dir: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn profile_fs_rwlock() -> &'static RwLock<()> {
-    PROFILE_FS_RWLOCK.get_or_init(|| RwLock::new(()))
+fn profile_fs_rwlock_for(target_dir: &Path) -> Arc<RwLock<()>> {
+    let key = staging_tracking_key(target_dir);
+    let mut table = PROFILE_FS_RWLOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table
+        .entry(key)
+        .or_insert_with(|| Arc::new(RwLock::new(())))
+        .clone()
 }
 
 fn active_staging_dirs() -> &'static Mutex<HashSet<PathBuf>> {
@@ -1309,9 +1318,10 @@ fn remove_profile_dir_completely(
         let mut last_err = None;
         let mut dir_vanished = false;
 
+        let dir_rwlock = profile_fs_rwlock_for(dir);
         for attempt in 0..attempts {
             let rename_res = {
-                let _write_guard = profile_fs_rwlock()
+                let _write_guard = dir_rwlock
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 fs::rename(dir, &staging)
@@ -1595,7 +1605,8 @@ pub fn usage(root: &Path) -> BrowserUsage {
     let total_bytes = dirs
         .iter()
         .map(|dir| {
-            let _read_guard = profile_fs_rwlock()
+            let rw = profile_fs_rwlock_for(dir);
+            let _read_guard = rw
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             profile_size(dir)
@@ -1617,7 +1628,8 @@ pub fn usage_with_emails(root: &Path, active_emails: &[String]) -> BrowserUsage 
 
     for dir in &dirs {
         let size = {
-            let _read_guard = profile_fs_rwlock()
+            let rw = profile_fs_rwlock_for(dir);
+            let _read_guard = rw
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             profile_size(dir)
@@ -1771,7 +1783,7 @@ pub fn open_profile(
     let dir = profile_dir(root, email);
 
     if let Some(pid) = find_running_pid(&dir) {
-        if focus_browser_window(pid) {
+        if focus_visible_browser_window(pid) {
             return Ok(OpenBrowserResult {
                 action: ACTION_FOCUSED.to_string(),
                 first_launch: false,
@@ -1891,6 +1903,16 @@ pub fn focus_browser_window(_pid: u32) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn focus_visible_browser_window(pid: u32) -> bool {
+    mac::focus_visible_browser_window(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn focus_visible_browser_window(pid: u32) -> bool {
+    focus_browser_window(pid)
+}
+
 #[cfg(not(any(windows, unix)))]
 pub fn close_running_profile(
     _profile_dir: &Path,
@@ -1988,22 +2010,33 @@ mod unix_lock {
         )
     }
 
-    /// 进程存在（非僵尸），且启动时间不晚于锁链接的创建时间：
+    /// 进程存在（非僵尸），且启动时间不晚于锁链接的创建时间；
     /// 浏览器崩溃后锁链接会残留，进程号可能已被之后启动的其他程序复用；
     /// 无法取得锁链接时间时保守返回 false。
+    /// 非测试构建下额外校验 `KERN_PROCARGS2` 命令行参数是否指向本配置目录，
+    /// 彻底避免残留锁恰好指向更早启动的无关系统进程（如 Finder/launchd）造成永久假运行。
     #[cfg(target_os = "macos")]
     fn process_is_lock_owner(
         pid: u32,
-        _profile_dir: &Path,
+        profile_dir: &Path,
         lock_created: Option<SystemTime>,
     ) -> bool {
         let Some(started) = process_start_time(pid) else {
             return false;
         };
-        match lock_created {
+        let time_ok = match lock_created {
             Some(created) => started <= created + START_TIME_TOLERANCE,
             None => false,
+        };
+        if !time_ok {
+            return false;
         }
+        // 单测 `find_running_pid_accepts_live_owner` 会用测试进程自身 PID 造合成锁；
+        // 生产运行时若目标 PID 不是本进程自身，则必须校验命令行参数不明确冲突
+        if pid != std::process::id() && macos_process_args_match_profile(pid, profile_dir) == Some(false) {
+            return false;
+        }
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -2362,10 +2395,53 @@ mod mac {
         })
     }
 
-    /// 把浏览器实例的窗口切到前台。
-    /// 当前桌面上没有可见窗口时（全部关闭、最小化或在其他桌面）返回 false，
-    /// 由调用方让该实例新开一个窗口。
-    pub fn focus_browser_window(pid: u32) -> bool {
+    /// 该进程在任意桌面（Space）或最小化状态下是否存在普通浏览器窗口（layer 0 且尺寸 ≥ 100×100）。
+    /// 用于区分「无任何窗口（例如 macOS 关掉最后一个窗口后驻留后台 / `--no-startup-window`）」与「窗口最小化或在另一桌面」。
+    fn has_any_normal_window(pid: u32) -> bool {
+        let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
+        let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+            return false;
+        };
+        // SAFETY: CGWindowListCopyWindowInfo 返回的是「字符串键 → 任意值」字典的数组
+        let list: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+            unsafe { CFRetained::cast_unchecked(list) };
+        // SAFETY: 以下均为 CoreGraphics 导出的常量字符串
+        let (owner_key, layer_key, bounds_key) =
+            unsafe { (kCGWindowOwnerPID, kCGWindowLayer, kCGWindowBounds) };
+        let width_key = CFString::from_static_str("Width");
+        let height_key = CFString::from_static_str("Height");
+
+        (0..list.len()).filter_map(|i| list.get(i)).any(|window| {
+            if number(&window, owner_key) != Some(f64::from(pid)) {
+                return false;
+            }
+            if number(&window, layer_key) != Some(0.0) {
+                return false;
+            }
+            let Some(bounds) = window.get(bounds_key) else {
+                return false;
+            };
+            let Some(bounds) = bounds.downcast_ref::<CFDictionary>() else {
+                return false;
+            };
+            // SAFETY: kCGWindowBounds 的值是「字符串键 → 数字」字典
+            let bounds: &CFDictionary<CFString, CFType> = unsafe { bounds.cast_unchecked() };
+            let width = number(bounds, &width_key).unwrap_or(0.0);
+            let height = number(bounds, &height_key).unwrap_or(0.0);
+            width >= MIN_WINDOW_SIZE && height >= MIN_WINDOW_SIZE
+        })
+    }
+
+    #[allow(deprecated)]
+    fn activate_app(app: &NSRunningApplication) -> bool {
+        let opts = NSApplicationActivationOptions::ActivateAllWindows
+            | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        app.activateWithOptions(opts)
+    }
+
+    /// 仅在当前桌面存在可见窗口（或被 ⌘H 隐藏）时聚焦到前台；
+    /// 若无可见窗口返回 false，供 `open_profile` 决策新开一个窗口。
+    pub(super) fn focus_visible_browser_window(pid: u32) -> bool {
         let Ok(pid_t) = libc::pid_t::try_from(pid) else {
             return false;
         };
@@ -2378,8 +2454,25 @@ mod mac {
         } else if !has_visible_window(pid) {
             return false;
         }
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-        true
+        activate_app(&app)
+    }
+
+    /// 把浏览器实例的窗口切到前台（供「切到浏览器窗口」/ 自动化任务聚焦调用）：
+    /// - 支持当前桌面可见窗口、被 ⌘H 隐藏的窗口，以及最小化到 Dock 或位于其他 Space 的普通窗口；
+    /// - 仅当进程根本不存在或没有任何普通窗口时返回 false。
+    pub fn focus_browser_window(pid: u32) -> bool {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid_t) else {
+            return false;
+        };
+        if app.isHidden() {
+            app.unhide();
+        } else if !has_visible_window(pid) && !has_any_normal_window(pid) {
+            return false;
+        }
+        activate_app(&app)
     }
 
     /// 优雅关闭指定配置目录对应的 macOS 浏览器实例，超时后二次核对并强制退出兜底

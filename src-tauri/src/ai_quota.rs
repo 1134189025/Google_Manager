@@ -2861,7 +2861,8 @@ pub(crate) fn classify_antigravity_health(
 
     // 4. 检查 loadCodeAssist 返回的 ineligibleTiers（地区受限 / 违规封禁 / 资格受限）
     if let Some(profile) = load_profile {
-        let has_active_tier = profile.get("paidTier").is_some() || profile.get("currentTier").is_some();
+        let has_active_tier = profile.get("paidTier").is_some_and(|v| v.is_object())
+            || profile.get("currentTier").is_some_and(|v| v.is_object());
         if let Some(ineligible) = profile.get("ineligibleTiers").and_then(|v| v.as_array()) {
             let mut region_hit: Option<(String, Option<String>)> = None;
             let mut verify_hit: Option<(String, Option<String>, Option<String>)> = None;
@@ -3067,9 +3068,9 @@ pub(crate) fn classify_antigravity_health(
 
     if load_profile.is_some() {
         return AntigravityHealth {
-            status: "normal".to_string(),
-            reason_code: None,
-            message: None,
+            status: "error".to_string(),
+            reason_code: Some("EMPTY_MODELS_RESPONSE".to_string()),
+            message: Some("Google Cloud Code 未返回任何可用模型列表，请稍后重试或重新授权".to_string()),
             action_url: None,
         };
     }
@@ -3303,55 +3304,156 @@ fn sse_has_meaningful_data(buf: &str) -> bool {
     })
 }
 
-/// 尝试从累积的 SSE 文本中提取已完整可解析的 JSON `{"error": ...}`
-fn try_parse_complete_sse_error_json(buf: &str) -> Option<String> {
-    let mut joined_data = String::new();
-    let mut event_data = String::new();
-    let check_candidate = |s: &str| -> Option<String> {
-        let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" || !trimmed.contains("\"error\"") {
-            return None;
+/// 将原始字节切片解码为合法 UTF-8 文本，保留末尾最多 3 字节的不完整 UTF-8 尾部等待下个 chunk 拼接；
+/// `flush == true` 时（流结束/超时）把所有剩余字节以 `from_utf8_lossy` 兜底刷出。
+fn decode_utf8_streaming(raw_buf: &mut Vec<u8>, out: &mut String, flush: bool) {
+    if raw_buf.is_empty() {
+        return;
+    }
+    match std::str::from_utf8(raw_buf) {
+        Ok(valid) => {
+            out.push_str(valid);
+            raw_buf.clear();
         }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if v.get("error").is_some() {
-                return Some(trimmed.to_string());
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to > 0 {
+                if let Ok(valid) = std::str::from_utf8(&raw_buf[..valid_up_to]) {
+                    out.push_str(valid);
+                }
+            }
+            if err.error_len().is_none() && !flush {
+                // 尾部是不完整的多字节 UTF-8 序列，保留至下个 chunk 拼接
+                raw_buf.drain(..valid_up_to);
+            } else if let Some(invalid_len) = err.error_len() {
+                out.push('\u{FFFD}');
+                raw_buf.drain(..valid_up_to + invalid_len);
+                decode_utf8_streaming(raw_buf, out, flush);
+            } else {
+                // flush == true 且尾部不完整
+                out.push_str(&String::from_utf8_lossy(&raw_buf[valid_up_to..]));
+                raw_buf.clear();
             }
         }
-        None
+    }
+}
+
+/// 枚举 SSE 缓冲中的所有完整（以及流结束时的尾部）事件载荷与单行载荷
+fn collect_sse_json_values(buf: &str) -> Vec<(String, serde_json::Value)> {
+    let mut results: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut event_data = String::new();
+    let mut joined_data = String::new();
+
+    let mut try_push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if val.is_object() {
+                results.push((trimmed.to_string(), val));
+            }
+        }
     };
 
     for line in buf.lines() {
         let l = line.trim();
         if l.is_empty() {
-            if let Some(found) = check_candidate(&event_data) {
-                return Some(found);
+            if !event_data.is_empty() {
+                try_push(&event_data);
+                event_data.clear();
             }
-            event_data.clear();
             continue;
         }
         if l.starts_with(':') {
+            continue;
+        }
+        // 忽略标准 SSE 元数据字段（event:/id:/retry:），避免污染 JSON 拼接
+        if l.starts_with("event:") || l.starts_with("id:") || l.starts_with("retry:") {
             continue;
         }
         let payload = l.strip_prefix("data:").map(str::trim).unwrap_or(l);
         if payload.is_empty() || payload == "[DONE]" {
             continue;
         }
-        if let Some(found) = check_candidate(payload) {
-            return Some(found);
+        try_push(payload);
+        if !event_data.is_empty() {
+            event_data.push('\n');
         }
         event_data.push_str(payload);
-        if let Some(found) = check_candidate(&event_data) {
-            return Some(found);
+        try_push(&event_data);
+        if !joined_data.is_empty() {
+            joined_data.push('\n');
         }
         joined_data.push_str(payload);
-        if let Some(found) = check_candidate(&joined_data) {
-            return Some(found);
+    }
+    if !event_data.is_empty() {
+        try_push(&event_data);
+    }
+    drop(try_push);
+    if results.is_empty() && !joined_data.is_empty() {
+        let trimmed = joined_data.trim();
+        if !trimmed.is_empty() && trimmed != "[DONE]" {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if val.is_object() {
+                    results.push((trimmed.to_string(), val));
+                }
+            }
         }
     }
-    if let Some(found) = check_candidate(&event_data) {
-        return Some(found);
+    results
+}
+
+/// 判断已解析的 JSON 对象是否为有效的推理响应载荷（必须含非空 candidates 且不含 error）
+fn is_valid_preflight_response_json(val: &serde_json::Value) -> bool {
+    if val.get("error").is_some_and(|e| !e.is_null()) {
+        return false;
     }
-    check_candidate(&joined_data)
+    if let Some(cands) = val.get("candidates").and_then(|v| v.as_array()) {
+        if !cands.is_empty() {
+            return true;
+        }
+    }
+    if let Some(resp) = val.get("response").and_then(|v| v.as_object()) {
+        if resp.get("error").is_some_and(|e| !e.is_null()) {
+            return false;
+        }
+        if let Some(cands) = resp.get("candidates").and_then(|v| v.as_array()) {
+            if !cands.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 尝试从累积的 SSE 文本中提取已完整可解析的 JSON `{"error": ...}`
+fn try_parse_complete_sse_error_json(buf: &str) -> Option<String> {
+    for (raw, val) in collect_sse_json_values(buf) {
+        if val.get("error").is_some_and(|e| !e.is_null()) {
+            return Some(raw);
+        }
+        if let Some(resp) = val.get("response").and_then(|v| v.as_object()) {
+            if resp.get("error").is_some_and(|e| !e.is_null()) {
+                return Some(raw);
+            }
+        }
+    }
+    None
+}
+
+/// 尝试从累积的 SSE 文本中确认是否已收到完整的有效推理响应 JSON（且不含 error）
+fn has_complete_sse_valid_response(buf: &str) -> bool {
+    let parsed = collect_sse_json_values(buf);
+    if parsed.iter().any(|(_, v)| {
+        v.get("error").is_some_and(|e| !e.is_null())
+            || v.get("response")
+                .and_then(|r| r.get("error"))
+                .is_some_and(|e| !e.is_null())
+    }) {
+        return false;
+    }
+    parsed.iter().any(|(_, v)| is_valid_preflight_response_json(v))
 }
 
 /// 从 200 SSE 响应中提取嵌入的 JSON error（如有）；支持跨块拼接与兜底返回原始片段
@@ -3359,17 +3461,12 @@ fn extract_sse_chunk_error_json(chunk_text: &str) -> Option<String> {
     if !sse_has_meaningful_data(chunk_text) {
         return None;
     }
-    let trimmed = chunk_text.trim();
-    if (trimmed.contains("\"candidates\"") || trimmed.contains("\"response\""))
-        && !trimmed.contains("\"error\"")
-    {
-        return None;
+    if let Some(parsed) = try_parse_complete_sse_error_json(chunk_text) {
+        return Some(parsed);
     }
+    let trimmed = chunk_text.trim();
     if !trimmed.contains("\"error\"") {
         return None;
-    }
-    if let Some(parsed) = try_parse_complete_sse_error_json(trimmed) {
-        return Some(parsed);
     }
     Some(trimmed.to_string())
 }
@@ -3411,6 +3508,8 @@ pub async fn run_antigravity_inference_preflight(
     let mut last_error_msg: Option<String> = None;
     let mut saw_rate_limited = false;
     let mut last_rate_limited_model: Option<String> = None;
+    let mut saw_timeout = false;
+    let mut last_timeout_model: Option<String> = None;
 
     let mut candidate_models: Vec<String> = Vec::new();
     for preferred in PREFLIGHT_CANDIDATE_MODELS {
@@ -3426,14 +3525,6 @@ pub async fn run_antigravity_inference_preflight(
             {
                 candidate_models.push(matched.to_string());
             }
-        }
-    }
-    for fallback in PREFLIGHT_CANDIDATE_MODELS {
-        if !candidate_models
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(fallback))
-        {
-            candidate_models.push((*fallback).to_string());
         }
     }
     let mut extra_gemini_added = 0usize;
@@ -3457,6 +3548,17 @@ pub async fn run_antigravity_inference_preflight(
         }
         candidate_models.push(cleaned.to_string());
         extra_gemini_added += 1;
+    }
+    // 仅在 available_models 为空或未命中任何文本生成 Gemini 模型时才回退到内置默认候选列表
+    if candidate_models.is_empty() {
+        for fallback in PREFLIGHT_CANDIDATE_MODELS {
+            if !candidate_models
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(fallback))
+            {
+                candidate_models.push((*fallback).to_string());
+            }
+        }
     }
 
     for model in &candidate_models {
@@ -3499,13 +3601,16 @@ pub async fn run_antigravity_inference_preflight(
         {
             Ok(r) => r,
             Err(e) => {
+                if e.is_timeout() {
+                    // 单模型超时可能是单个后端路由慢，记录并尝试下一个候选模型；全部失败时再报超时
+                    saw_timeout = true;
+                    last_timeout_model = Some(model.clone());
+                    last_error_msg = Some(format!("模型 {} 1-Token 推理预检超时：{}", model, e));
+                    continue;
+                }
                 return InferencePreflightResult {
                     status: "error".to_string(),
-                    reason_code: Some(if e.is_timeout() {
-                        "PREFLIGHT_TIMEOUT".to_string()
-                    } else {
-                        "PREFLIGHT_NETWORK_ERROR".to_string()
-                    }),
+                    reason_code: Some("PREFLIGHT_NETWORK_ERROR".to_string()),
                     message: Some(format!("1-Token 推理预检请求失败：{}", e)),
                     action_url: None,
                     model_used: Some(model.clone()),
@@ -3515,103 +3620,256 @@ pub async fn run_antigravity_inference_preflight(
 
         let status = resp.status();
         if status.is_success() {
-            // 在 4s 总截止时间与 64 KiB 缓冲上限内循环读取 SSE 块，防止 `: keepalive` 或跨块拆分的
-            // 嵌入 JSON error 被单块抽查误放行；一旦收到有效输出信号或完整错误 JSON 即刻返回并断开连接。
+            // 在 4s 总截止时间与 64 KiB 有效数据缓冲上限内循环读取 SSE 字节块：
+            // 1) 使用 Vec<u8> 缓冲并按 UTF-8 边界流式解码，防止多字节字符跨 TCP chunk 切分损坏；
+            // 2) 仅在收到完整可解析的 SSE data JSON 且包含有效 candidates（且无 error）时才判 passed；
+            // 3) 读流超时、读流 I/O 错误、空流或内嵌未归类 error 绝不静默放行成 passed。
             let sse_deadline = tokio::time::Instant::now() + SSE_READ_DEADLINE;
+            let mut raw_pending: Vec<u8> = Vec::new();
             let mut sse_buf = String::new();
+            let mut line_pending = String::new();
+            let mut dropping_comment_line = false;
+            let mut total_raw_read: usize = 0;
+            const SSE_MAX_RAW_BYTES: usize = 256 * 1024;
+            const SSE_MAX_LINE_BYTES: usize = 64 * 1024;
             let mut complete_err_json: Option<String> = None;
             let mut saw_valid_output = false;
             let mut saw_eof = false;
+            let mut timed_out = false;
+            let mut read_err_msg: Option<String> = None;
 
-            while sse_buf.len() < SSE_MAX_BYTES {
+            let push_sse_line = |buf: &mut String, line: &str| {
+                if line.trim_start().starts_with(':') || buf.len() >= SSE_MAX_BYTES {
+                    return;
+                }
+                let allow = SSE_MAX_BYTES.saturating_sub(buf.len());
+                if line.len() <= allow {
+                    buf.push_str(line);
+                } else {
+                    let clipped: String = line
+                        .char_indices()
+                        .take_while(|(idx, ch)| idx + ch.len_utf8() <= allow)
+                        .map(|(_, ch)| ch)
+                        .collect();
+                    buf.push_str(&clipped);
+                }
+            };
+
+            let feed_sse_text = |text: &str,
+                                 line_pending: &mut String,
+                                 dropping_comment: &mut bool,
+                                 buf: &mut String| {
+                for piece in text.split_inclusive('\n') {
+                    let ends_nl = piece.ends_with('\n');
+                    if *dropping_comment {
+                        if ends_nl {
+                            *dropping_comment = false;
+                        }
+                        continue;
+                    }
+                    let line_allow = SSE_MAX_LINE_BYTES.saturating_sub(line_pending.len());
+                    if piece.len() <= line_allow {
+                        line_pending.push_str(piece);
+                    } else if line_allow > 0 {
+                        let clipped: String = piece
+                            .char_indices()
+                            .take_while(|(idx, ch)| idx + ch.len_utf8() <= line_allow)
+                            .map(|(_, ch)| ch)
+                            .collect();
+                        line_pending.push_str(&clipped);
+                    }
+                    // 仅当收到整行结束或超长行触发上限时判定该整行是否为 `:` 注释
+                    if ends_nl {
+                        push_sse_line(buf, line_pending);
+                        line_pending.clear();
+                    } else if line_pending.trim_start().starts_with(':') {
+                        // 行首已确认是 SSE 注释，丢弃本行后续片段，防止超大心跳/注释行膨胀内存
+                        line_pending.clear();
+                        *dropping_comment = true;
+                    } else if line_pending.len() >= SSE_MAX_LINE_BYTES {
+                        // 超长非注释行直接刷出至 sse_buf（受 SSE_MAX_BYTES 上限保护）
+                        push_sse_line(buf, line_pending);
+                        line_pending.clear();
+                    }
+                }
+            };
+
+            while sse_buf.len() < SSE_MAX_BYTES && total_raw_read < SSE_MAX_RAW_BYTES {
                 let now = tokio::time::Instant::now();
                 if now >= sse_deadline {
+                    timed_out = true;
                     break;
                 }
                 let remaining = sse_deadline.saturating_duration_since(now);
                 match tokio::time::timeout(remaining, resp.chunk()).await {
                     Ok(Ok(Some(chunk))) => {
-                        let chunk_text = String::from_utf8_lossy(&chunk);
-                        if sse_buf.len() + chunk_text.len() > SSE_MAX_BYTES {
-                            let allow = SSE_MAX_BYTES.saturating_sub(sse_buf.len());
-                            let clipped: String = chunk_text
-                                .char_indices()
-                                .take_while(|(idx, ch)| idx + ch.len_utf8() <= allow)
-                                .map(|(_, ch)| ch)
-                                .collect();
-                            sse_buf.push_str(&clipped);
-                        } else {
-                            sse_buf.push_str(&chunk_text);
-                        }
+                        total_raw_read = total_raw_read.saturating_add(chunk.len());
+                        raw_pending.extend_from_slice(&chunk);
+
+                        let mut decoded = String::new();
+                        decode_utf8_streaming(&mut raw_pending, &mut decoded, false);
+
+                        // 跨 TCP chunk 维护行首状态机：仅按完整行首判定 `: keepalive` 注释，避免 JSON 在 `:` 处断包被误丢弃
+                        feed_sse_text(
+                            &decoded,
+                            &mut line_pending,
+                            &mut dropping_comment_line,
+                            &mut sse_buf,
+                        );
 
                         if !sse_has_meaningful_data(&sse_buf) {
                             continue;
                         }
 
-                        let has_error_kw = sse_buf.contains("\"error\"");
-                        let has_output_kw =
-                            sse_buf.contains("\"candidates\"") || sse_buf.contains("\"response\"");
-                        if has_output_kw && !has_error_kw {
-                            saw_valid_output = true;
+                        if let Some(parsed_err) = try_parse_complete_sse_error_json(&sse_buf) {
+                            complete_err_json = Some(parsed_err);
                             break;
                         }
 
-                        if has_error_kw {
-                            if let Some(parsed_err) = try_parse_complete_sse_error_json(&sse_buf) {
-                                complete_err_json = Some(parsed_err);
-                                break;
-                            }
-                            // 发现 "error" 关键字但 JSON 尚未完整，继续读取后续块
-                            continue;
+                        if has_complete_sse_valid_response(&sse_buf) {
+                            saw_valid_output = true;
+                            break;
                         }
                     }
                     Ok(Ok(None)) => {
                         saw_eof = true;
                         break;
                     }
-                    Ok(Err(_)) | Err(_) => break,
+                    Ok(Err(e)) => {
+                        read_err_msg = Some(e.to_string());
+                        break;
+                    }
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
                 }
             }
 
-            if !saw_valid_output {
-                let err_json_opt = complete_err_json
-                    .or_else(|| extract_sse_chunk_error_json(&sse_buf));
-                if let Some(err_json) = err_json_opt {
-                    let err_code = serde_json::from_str::<serde_json::Value>(&err_json)
-                        .ok()
-                        .and_then(|v| v.get("error")?.get("code")?.as_u64())
-                        .map(|c| c as u16)
-                        .unwrap_or(403);
-                    if err_code == 401 {
-                        return InferencePreflightResult {
-                            status: "auth_expired".to_string(),
-                            reason_code: Some("UNAUTHORIZED".to_string()),
-                            message: Some("OAuth 授权已失效或被撤销，请重新授权".to_string()),
-                            action_url: None,
-                            model_used: Some(model.clone()),
-                        };
-                    }
-                    let parsed = parse_google_api_error(err_code, &err_json, email_hint);
-                    if let Some(classified) =
-                        classify_preflight_error(&parsed, email_hint, model, true)
-                    {
-                        return classified;
-                    }
+            // 刷出末尾残留字节与未换行尾部（如有），并在最终文本上补做一次完整 JSON 判定
+            if !raw_pending.is_empty() {
+                let mut tail = String::new();
+                decode_utf8_streaming(&mut raw_pending, &mut tail, true);
+                feed_sse_text(
+                    &tail,
+                    &mut line_pending,
+                    &mut dropping_comment_line,
+                    &mut sse_buf,
+                );
+            }
+            if !dropping_comment_line && !line_pending.is_empty() {
+                push_sse_line(&mut sse_buf, &line_pending);
+                line_pending.clear();
+            }
+
+            if !saw_valid_output && complete_err_json.is_none() {
+                if let Some(parsed_err) = try_parse_complete_sse_error_json(&sse_buf) {
+                    complete_err_json = Some(parsed_err);
+                } else if has_complete_sse_valid_response(&sse_buf) {
+                    saw_valid_output = true;
                 }
-                if saw_eof && !sse_has_meaningful_data(&sse_buf) {
+            }
+
+            if saw_valid_output {
+                return InferencePreflightResult {
+                    status: "passed".to_string(),
+                    reason_code: None,
+                    message: None,
+                    action_url: None,
+                    model_used: Some(model.clone()),
+                };
+            }
+
+            let err_json_opt =
+                complete_err_json.or_else(|| extract_sse_chunk_error_json(&sse_buf));
+            if let Some(err_json) = err_json_opt {
+                let err_val = serde_json::from_str::<serde_json::Value>(&err_json).ok();
+                let err_obj = err_val
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("error")
+                            .or_else(|| v.get("response").and_then(|r| r.get("error")))
+                    });
+                let err_code = err_obj
+                    .and_then(|e| e.get("code"))
+                    .and_then(|v| v.as_u64())
+                    .map(|c| c as u16)
+                    .unwrap_or(500);
+                let err_status_str = err_obj
+                    .and_then(|e| e.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if err_code == 401 {
                     return InferencePreflightResult {
-                        status: "error".to_string(),
-                        reason_code: Some("PREFLIGHT_EMPTY_STREAM".to_string()),
-                        message: Some("1-Token 推理预检收到空响应流，请稍后重试".to_string()),
+                        status: "auth_expired".to_string(),
+                        reason_code: Some("UNAUTHORIZED".to_string()),
+                        message: Some("OAuth 授权已失效或被撤销，请重新授权".to_string()),
                         action_url: None,
                         model_used: Some(model.clone()),
                     };
                 }
+                let parsed = parse_google_api_error(err_code, &err_json, email_hint);
+                if let Some(classified) =
+                    classify_preflight_error(&parsed, email_hint, model, true)
+                {
+                    return classified;
+                }
+                if err_code == 429 || err_status_str.eq_ignore_ascii_case("RESOURCE_EXHAUSTED") {
+                    saw_rate_limited = true;
+                    last_rate_limited_model = Some(model.clone());
+                    continue;
+                }
+                if err_code == 400 || err_code == 404 {
+                    last_error_msg = Some(format!(
+                        "模型 {} SSE 返回错误 {}：{}",
+                        model, err_code, parsed.message
+                    ));
+                    continue;
+                }
+                return InferencePreflightResult {
+                    status: "error".to_string(),
+                    reason_code: parsed
+                        .reason
+                        .clone()
+                        .or_else(|| parsed.status_name.clone())
+                        .or_else(|| Some(format!("PREFLIGHT_SSE_ERROR_{}", err_code))),
+                    message: Some(format_google_api_error_message(&parsed)),
+                    action_url: None,
+                    model_used: Some(model.clone()),
+                };
+            }
+
+            if let Some(io_err) = read_err_msg {
+                return InferencePreflightResult {
+                    status: "error".to_string(),
+                    reason_code: Some("PREFLIGHT_STREAM_ERROR".to_string()),
+                    message: Some(format!("1-Token 推理预检读取响应流失败：{}", io_err)),
+                    action_url: None,
+                    model_used: Some(model.clone()),
+                };
+            }
+            if timed_out {
+                return InferencePreflightResult {
+                    status: "error".to_string(),
+                    reason_code: Some("PREFLIGHT_STREAM_TIMEOUT".to_string()),
+                    message: Some("1-Token 推理预检响应流读取超时，未收到有效推理输出".to_string()),
+                    action_url: None,
+                    model_used: Some(model.clone()),
+                };
+            }
+            if saw_eof && !sse_has_meaningful_data(&sse_buf) {
+                return InferencePreflightResult {
+                    status: "error".to_string(),
+                    reason_code: Some("PREFLIGHT_EMPTY_STREAM".to_string()),
+                    message: Some("1-Token 推理预检收到空响应流，请稍后重试".to_string()),
+                    action_url: None,
+                    model_used: Some(model.clone()),
+                };
             }
             return InferencePreflightResult {
-                status: "passed".to_string(),
-                reason_code: None,
-                message: None,
+                status: "error".to_string(),
+                reason_code: Some("PREFLIGHT_INVALID_STREAM".to_string()),
+                message: Some("1-Token 推理预检未收到有效的推理响应内容，请稍后重试".to_string()),
                 action_url: None,
                 model_used: Some(model.clone()),
             };
@@ -3645,6 +3903,10 @@ pub async fn run_antigravity_inference_preflight(
 
         if code == 400 || code == 404 {
             let parsed = parse_google_api_error(code, &body, email_hint);
+            // 若 400/404 响应中携带明确的验证/封禁/地区/资格拒绝信号，立即返回，不当作模型不兼容跳过
+            if let Some(classified) = classify_preflight_error(&parsed, email_hint, model, true) {
+                return classified;
+            }
             last_error_msg = Some(format!(
                 "模型 {} 返回 HTTP {}：{}",
                 model, code, parsed.message
@@ -3672,6 +3934,16 @@ pub async fn run_antigravity_inference_preflight(
             message: Some("推理接口暂时限流冷却（429），非封禁".to_string()),
             action_url: None,
             model_used: last_rate_limited_model,
+        };
+    }
+
+    if saw_timeout {
+        return InferencePreflightResult {
+            status: "error".to_string(),
+            reason_code: Some("PREFLIGHT_TIMEOUT".to_string()),
+            message: last_error_msg.or_else(|| Some("1-Token 推理预检请求超时".to_string())),
+            action_url: None,
+            model_used: last_timeout_model,
         };
     }
 
@@ -3781,9 +4053,9 @@ async fn probe_gemini_cloud_code_inner(
         }
         if status.is_success() {
             if let Ok(profile) = resp.json::<serde_json::Value>().await {
-                let paid_tier = profile.get("paidTier");
+                let paid_tier = profile.get("paidTier").filter(|v| v.is_object());
                 has_paid_tier = paid_tier.is_some();
-                let current_tier = profile.get("currentTier");
+                let current_tier = profile.get("currentTier").filter(|v| v.is_object());
                 let primary_tier = paid_tier.or(current_tier);
                 if let Some(tid) = primary_tier
                     .and_then(|t| t.get("id"))
@@ -4039,8 +4311,22 @@ async fn probe_gemini_cloud_code_inner(
             break;
         }
         if status.is_success() {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                combined = val;
+            let body_text = resp.text().await.unwrap_or_default();
+            match serde_json::from_str::<serde_json::Value>(&body_text) {
+                Ok(val) if val.is_object() => {
+                    combined = val;
+                }
+                _ => {
+                    models_error = Some(GoogleApiError {
+                        code: status.as_u16(),
+                        message: "Google Cloud Code 配额接口返回了非 JSON 响应（可能被代理拦截或会话异常）".to_string(),
+                        status_name: Some("INVALID_RESPONSE".to_string()),
+                        reason: Some("INVALID_MODELS_RESPONSE".to_string()),
+                        validation_url: None,
+                        appeal_url: None,
+                        help_url: None,
+                    });
+                }
             }
             break;
         }
@@ -4059,22 +4345,62 @@ async fn probe_gemini_cloud_code_inner(
         break;
     }
 
-    // Step 3: retrieveUserQuotaSummary（获取 5 小时与周维度汇总配额桶）
+    // Step 3: retrieveUserQuotaSummary（获取 5 小时与周维度汇总配额桶；遇 401 且尚未刷过令牌时原地刷新一次）
     let mut summary_error: Option<GoogleApiError> = None;
     let mut explicit_summary_denial: Option<GoogleApiError> = None;
-    if let Ok(res) = client
-        .post(format!(
-            "{}/{}",
-            effective_base, RETRIEVE_USER_QUOTA_SUMMARY_PATH
-        ))
-        .bearer_auth(&current.access_token)
-        .header(reqwest::header::USER_AGENT, &cloud_ua)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .json(&quota_payload)
-        .send()
-        .await
-    {
+    for summary_attempt in 0..2 {
+        let Ok(res) = client
+            .post(format!(
+                "{}/{}",
+                effective_base, RETRIEVE_USER_QUOTA_SUMMARY_PATH
+            ))
+            .bearer_auth(&current.access_token)
+            .header(reqwest::header::USER_AGENT, &cloud_ua)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&quota_payload)
+            .send()
+            .await
+        else {
+            break;
+        };
         let status = res.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            && summary_attempt == 0
+            && !*did_refresh
+            && current
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            *did_refresh = true;
+            match refresh_oauth_tokens(client, "gemini", p, current).await {
+                Ok(updated) => {
+                    *current = updated;
+                    continue;
+                }
+                Err(e) => {
+                    let health = classify_refresh_error_health(&e);
+                    sanitize_detected_tier_for_health(
+                        &health,
+                        has_paid_tier,
+                        &mut detected_status,
+                        &mut detected_tier_id,
+                        &mut detected_tier_name,
+                    );
+                    return CloudCodeProbeOutcome {
+                        usage: Err(e),
+                        detected_status,
+                        detected_tier_id,
+                        detected_tier_name,
+                        detected_credits,
+                        health,
+                        preflight_status: None,
+                        checked_at: checked_at.to_string(),
+                    };
+                }
+            }
+        }
         if status.is_success() {
             if let Ok(summary_val) = res.json::<serde_json::Value>().await {
                 if let Some(obj) = combined.as_object_mut() {
@@ -4098,6 +4424,7 @@ async fn probe_gemini_cloud_code_inner(
                 summary_error = Some(parsed);
             }
         }
+        break;
     }
 
     if let Some(err) = explicit_summary_denial {
@@ -4154,7 +4481,9 @@ async fn probe_gemini_cloud_code_inner(
         let client_mismatch = current.oauth_client_id.as_deref() != Some(p.client_id.as_str());
         if client_mismatch || unsupported_client_seen {
             let msg = "当前授权令牌来自旧版 OAuth 客户端或权限不足，请先点击「断开」再重新「OAuth 授权」以使用新版 Gemini 额度刷新。".to_string();
-            let adjusted_health = if health.status == "normal" {
+            let adjusted_health = if health.status == "normal"
+                || health.reason_code.as_deref() == Some("EMPTY_MODELS_RESPONSE")
+            {
                 AntigravityHealth {
                     status: if client_mismatch {
                         "token_revoked".to_string()
@@ -4212,7 +4541,9 @@ async fn probe_gemini_cloud_code_inner(
     }
 
     let mut preflight_status: Option<String> = None;
-    if run_preflight && health.status == "normal" {
+    let empty_models_needs_preflight =
+        !has_usable_models && health.reason_code.as_deref() == Some("EMPTY_MODELS_RESPONSE");
+    if run_preflight && (health.status == "normal" || empty_models_needs_preflight) {
         let available_models: Vec<String> = combined
             .get("models")
             .and_then(|v| v.as_object())
@@ -4259,7 +4590,16 @@ async fn probe_gemini_cloud_code_inner(
             health = refresh_health;
         } else {
             match pf.status.as_str() {
-                "passed" | "subscription_required" => {}
+                "passed" | "subscription_required" => {
+                    if empty_models_needs_preflight && pf.status == "passed" {
+                        health = AntigravityHealth {
+                            status: "normal".to_string(),
+                            reason_code: None,
+                            message: None,
+                            action_url: None,
+                        };
+                    }
+                }
                 "rate_limited" => {
                     if health.message.is_none() {
                         health.message = pf.message;

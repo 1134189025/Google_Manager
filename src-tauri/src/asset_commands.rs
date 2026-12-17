@@ -1506,12 +1506,15 @@ pub fn save_automation_settings(
 }
 
 #[tauri::command]
-pub fn start_automation_job(
+pub async fn start_automation_job(
     app: AppHandle,
-    mgr: State<BrowserAutomationManager>,
+    mgr: State<'_, BrowserAutomationManager>,
     request: StartAutomationJobRequest,
 ) -> Result<AutomationJobSnapshot, String> {
-    mgr.start_job(app, request)
+    let inner_mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || inner_mgr.start_job(app, request))
+        .await
+        .map_err(|e| format!("启动自动化任务线程异常：{}", e))?
 }
 
 #[tauri::command]

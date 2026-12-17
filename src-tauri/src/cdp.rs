@@ -8,15 +8,16 @@
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, Mutex as TokioMutex};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -28,7 +29,9 @@ type PendingMap = HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>
 
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(12);
 const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_millis(1200);
-const EVENT_CHANNEL_CAPACITY: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+const PORT_RESERVATION_COOLDOWN: Duration = Duration::from_secs(15);
+const PORT_ALLOC_MAX_ATTEMPTS: usize = 64;
 
 const ANTI_DETECTION_BLOCKED_URLS: &[&str] = &[
     "*://*.doubleclick.net/*",
@@ -51,6 +54,63 @@ const WEBDRIVER_STEALTH_SCRIPT: &str = r#"
 "#;
 
 static WINDOW_SLOT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static RESERVED_DEBUG_PORTS: OnceLock<Mutex<HashMap<u16, Instant>>> = OnceLock::new();
+static LAUNCHING_PROFILES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static PORT_INITIAL_URLS: OnceLock<Mutex<HashMap<u16, (String, String)>>> = OnceLock::new();
+static CDP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn reserved_debug_ports() -> &'static Mutex<HashMap<u16, Instant>> {
+    RESERVED_DEBUG_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn launching_profiles() -> &'static Mutex<HashSet<String>> {
+    LAUNCHING_PROFILES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn port_initial_urls() -> &'static Mutex<HashMap<u16, (String, String)>> {
+    PORT_INITIAL_URLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_cdp_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = CDP_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("构造本地 CDP HTTP 客户端失败: {}", e))?;
+    Ok(CDP_HTTP_CLIENT.get_or_init(|| client))
+}
+
+struct ProfileLaunchGuard {
+    profile_key: String,
+}
+
+impl ProfileLaunchGuard {
+    fn try_acquire(profile_key: &str) -> Result<Self, String> {
+        let mut guard = launching_profiles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(profile_key.to_string()) {
+            return Err(
+                "BROWSER_RUNNING:该账号独立浏览器正在启动中，请勿重复并发启动".to_string(),
+            );
+        }
+        Ok(Self {
+            profile_key: profile_key.to_string(),
+        })
+    }
+}
+
+impl Drop for ProfileLaunchGuard {
+    fn drop(&mut self) {
+        let mut guard = launching_profiles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.profile_key);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
@@ -65,6 +125,20 @@ pub struct CdpClient {
     next_id: AtomicU64,
     events_tx: broadcast::Sender<CdpEvent>,
     closed: Arc<AtomicBool>,
+    reader_handle: JoinHandle<()>,
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.reader_handle.abort();
+        // 清理未决请求（仅在可立即拿到锁时排空，避免阻塞 Drop）
+        if let Ok(mut map) = self.pending.try_lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("CDP WebSocket 连接已断开".to_string()));
+            }
+        }
+    }
 }
 
 impl CdpClient {
@@ -84,7 +158,7 @@ impl CdpClient {
         let events_reader = events_tx.clone();
         let closed_reader = closed.clone();
 
-        tokio::spawn(async move {
+        let reader_handle = tokio::spawn(async move {
             while let Some(frame_res) = ws_rx.next().await {
                 match frame_res {
                     Ok(Message::Text(txt)) => {
@@ -133,6 +207,7 @@ impl CdpClient {
             next_id: AtomicU64::new(1),
             events_tx,
             closed,
+            reader_handle,
         })
     }
 
@@ -188,13 +263,25 @@ impl CdpClient {
         match send_res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                // 写入失败后连接可能已处于半关闭/损坏态，立即置 closed 并排空 pending 防止继续复用
+                self.closed.store(true, Ordering::SeqCst);
+                self.reader_handle.abort();
                 let mut map = self.pending.lock().await;
                 map.remove(&id);
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err("CDP WebSocket 连接已断开".to_string()));
+                }
                 return Err(format!("发送 CDP 命令 {} 失败: {}", method, e));
             }
             Err(_) => {
+                // 写超时中途取消 sink.send 可能留下半帧状态，立即标记断连并排空 pending
+                self.closed.store(true, Ordering::SeqCst);
+                self.reader_handle.abort();
                 let mut map = self.pending.lock().await;
                 map.remove(&id);
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err("CDP WebSocket 连接已断开".to_string()));
+                }
                 return Err(format!("发送 CDP 命令 {} 超时", method));
             }
         }
@@ -333,39 +420,58 @@ impl CdpClient {
         Ok(())
     }
 
-    /// 清空当前聚焦输入框：Windows 发送 Ctrl+A (`modifiers: 2`)，macOS 发送 Meta+A (`modifiers: 4`)，随后 Backspace
+    /// 清空当前聚焦输入框：Windows 发送 Ctrl+A (`modifiers: 2`)，macOS 发送 Meta+A (`modifiers: 4`) + `commands: ["selectAll"]`，随后 Backspace
     pub async fn clear_focused_input(&self) -> Result<(), String> {
-        let select_all_mod: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
+        let is_macos = cfg!(target_os = "macos");
+        let select_all_mod: u32 = if is_macos { 4 } else { 2 };
 
-        let _ = self
-            .send(
-                "Input.dispatchKeyEvent",
-                serde_json::json!({
-                    "type": "keyDown",
-                    "modifiers": select_all_mod,
-                    "key": "a",
-                    "code": "KeyA",
-                    "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65
-                }),
-            )
-            .await;
-        let _ = self
-            .send(
-                "Input.dispatchKeyEvent",
-                serde_json::json!({
-                    "type": "keyUp",
-                    "modifiers": select_all_mod,
-                    "key": "a",
-                    "code": "KeyA",
-                    "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65
-                }),
-            )
-            .await;
+        let key_down_params = if is_macos {
+            serde_json::json!({
+                "type": "keyDown",
+                "modifiers": select_all_mod,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 0,
+                "commands": ["selectAll"]
+            })
+        } else {
+            serde_json::json!({
+                "type": "keyDown",
+                "modifiers": select_all_mod,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+                "commands": ["selectAll"]
+            })
+        };
+        let key_up_params = if is_macos {
+            serde_json::json!({
+                "type": "keyUp",
+                "modifiers": select_all_mod,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 0
+            })
+        } else {
+            serde_json::json!({
+                "type": "keyUp",
+                "modifiers": select_all_mod,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65
+            })
+        };
+
+        let _ = self.send("Input.dispatchKeyEvent", key_down_params).await;
+        let _ = self.send("Input.dispatchKeyEvent", key_up_params).await;
 
         tokio::time::sleep(Duration::from_millis(20)).await;
 
+        let bs_native_vk: u32 = if is_macos { 51 } else { 8 };
         self.send(
             "Input.dispatchKeyEvent",
             serde_json::json!({
@@ -373,7 +479,7 @@ impl CdpClient {
                 "key": "Backspace",
                 "code": "Backspace",
                 "windowsVirtualKeyCode": 8,
-                "nativeVirtualKeyCode": 8
+                "nativeVirtualKeyCode": bs_native_vk
             }),
         )
         .await?;
@@ -384,7 +490,7 @@ impl CdpClient {
                 "key": "Backspace",
                 "code": "Backspace",
                 "windowsVirtualKeyCode": 8,
-                "nativeVirtualKeyCode": 8
+                "nativeVirtualKeyCode": bs_native_vk
             }),
         )
         .await?;
@@ -518,7 +624,15 @@ impl CdpClient {
                 const el = ({selector_js});
                 if (!el) return false;
                 try {{ el.focus(); }} catch (_) {{}}
-                try {{ if (typeof el.select === 'function') el.select(); }} catch (_) {{}}
+                try {{
+                    if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {{
+                        el.setSelectionRange(0, el.value.length);
+                    }} else if (typeof el.select === 'function') {{
+                        el.select();
+                    }}
+                }} catch (_) {{
+                    try {{ if (typeof el.select === 'function') el.select(); }} catch (_) {{}}
+                }}
                 return true;
             }})()"#
         );
@@ -531,26 +645,48 @@ impl CdpClient {
                 const el = ({selector_js});
                 if (!el) return false;
                 try {{
-                    const proto = el instanceof HTMLTextAreaElement
-                        ? HTMLTextAreaElement.prototype
-                        : HTMLInputElement.prototype;
-                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                    if (desc && typeof desc.set === 'function') {{
-                        desc.set.call(el, '');
-                    }} else {{
-                        el.value = '';
+                    const prevVal = String(el.value || '');
+                    if (prevVal.length > 0) {{
+                        const proto = el instanceof HTMLTextAreaElement
+                            ? HTMLTextAreaElement.prototype
+                            : HTMLInputElement.prototype;
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && typeof desc.set === 'function') {{
+                            desc.set.call(el, '');
+                        }} else {{
+                            el.value = '';
+                        }}
+                        if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{
+                            try {{ el._valueTracker.setValue(prevVal); }} catch (_) {{}}
+                        }}
+                        try {{
+                            el.dispatchEvent(new InputEvent('input', {{
+                                bubbles: true,
+                                cancelable: true,
+                                inputType: 'deleteContentBackward'
+                            }}));
+                        }} catch (_) {{
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        }}
                     }}
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    el.focus();
+                    if (document.activeElement !== el) {{
+                        el.focus();
+                    }}
                 }} catch (_) {{}}
-                return true;
+                return document.activeElement === el;
             }})()"#
         );
         let _ = self.eval_json(&clear_proto_expr).await;
 
-        let _ = self
+        if let Err(err) = self
             .send("Input.insertText", serde_json::json!({ "text": value }))
-            .await;
+            .await
+        {
+            log::debug!("CDP Input.insertText 返回错误，准备走回退校验: {}", err);
+        }
+
+        // 给异步受控组件/Wiz 一帧时间同步 DOM 值
+        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let value_js = serde_json::to_string(value)
             .map_err(|e| format!("序列化输入值失败: {}", e))?;
@@ -564,6 +700,8 @@ impl CdpClient {
                     return true;
                 }}
                 try {{
+                    const prevVal = String(el.value || '');
+                    el.focus();
                     const proto = el instanceof HTMLTextAreaElement
                         ? HTMLTextAreaElement.prototype
                         : HTMLInputElement.prototype;
@@ -572,6 +710,9 @@ impl CdpClient {
                         desc.set.call(el, target);
                     }} else {{
                         el.value = target;
+                    }}
+                    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{
+                        try {{ el._valueTracker.setValue(prevVal); }} catch (_) {{}}
                     }}
                     try {{
                         el.dispatchEvent(new InputEvent('input', {{
@@ -738,55 +879,145 @@ impl CdpClient {
     }
 }
 
-/// 绑定 `127.0.0.1:0` 分配一个当前可用的本机临时端口
+/// 绑定 `127.0.0.1:0` 分配一个当前可用的本机临时端口，并记录进程内租约冷却期以防并发槽位 TOCTOU 撞端口
 pub fn allocate_ephemeral_port() -> Result<u16, String> {
+    let mut reserved = reserved_debug_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    reserved.retain(|_, expires_at| *expires_at > now);
+
+    // 保留已占用的 listener 直到拿到未在冷却表中的端口，防止 OS 立刻复给同一端口号
+    let mut held_listeners = Vec::new();
+    for _ in 0..PORT_ALLOC_MAX_ATTEMPTS {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("无法分配本机临时调试端口: {}", e))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("读取调试端口失败: {}", e))?
+            .port();
+        if !reserved.contains_key(&port) {
+            reserved.insert(port, now + PORT_RESERVATION_COOLDOWN);
+            drop(listener);
+            drop(held_listeners);
+            return Ok(port);
+        }
+        held_listeners.push(listener);
+    }
+
+    drop(held_listeners);
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("无法分配本机临时调试端口: {}", e))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("读取调试端口失败: {}", e))?
         .port();
+    reserved.insert(port, now + PORT_RESERVATION_COOLDOWN);
     drop(listener);
     Ok(port)
 }
 
-/// 轮询 `http://127.0.0.1:{port}/json/list`，查找可交互 `page` target 的 `webSocketDebuggerUrl`
+fn pick_best_page_ws(arr: &[serde_json::Value], preferred_initial_url: Option<&str>) -> Option<String> {
+    let mut fallback_ws: Option<String> = None;
+    let preferred_lower = preferred_initial_url
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    for item in arr {
+        let is_page = item.get("type").and_then(|v| v.as_str()) == Some("page");
+        if !is_page {
+            continue;
+        }
+        let page_url = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if page_url.starts_with("chrome://")
+            || page_url.starts_with("devtools://")
+            || page_url.starts_with("chrome-extension://")
+        {
+            continue;
+        }
+        let Some(ws) = item
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if let Some(ref pref) = preferred_lower {
+            if page_url == *pref || page_url.starts_with(pref) {
+                return Some(ws.to_string());
+            }
+        }
+        if fallback_ws.is_none() {
+            fallback_ws = Some(ws.to_string());
+        }
+    }
+
+    fallback_ws
+}
+
+/// 轮询 `http://127.0.0.1:{port}/json/list`，查找可交互 `page` target 的 `webSocketDebuggerUrl`；
+/// 若该端口绑定了启动元信息（预期 `initial_url` 与 `profile_key`），额外核对 `/json/version` 或目标页，杜绝并发撞端口串连另一账号实例
 pub async fn wait_for_cdp_page_ws(port: u16, timeout: Duration) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("构造本地 CDP HTTP 客户端失败: {}", e))?;
+    let client = shared_cdp_http_client()?;
+    let port_meta = {
+        let guard = port_initial_urls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&port).cloned()
+    };
+    let preferred_initial_url = port_meta.as_ref().map(|(u, _)| u.as_str());
+    let expected_profile_key = port_meta.as_ref().map(|(_, k)| k.as_str());
 
     let list_url = format!("http://127.0.0.1:{}/json/list", port);
+    let version_url = format!("http://127.0.0.1:{}/json/version", port);
     let deadline = Instant::now() + timeout;
+    let mut version_checked = false;
 
     while Instant::now() < deadline {
+        if !version_checked {
+            if let Ok(vresp) = client.get(&version_url).send().await {
+                if vresp.status().is_success() {
+                    if let Ok(vjson) = vresp.json::<serde_json::Value>().await {
+                        // 某些 Chromium/Edge 版本的 /json/version 会返回 userDataDir，若明确存在且不匹配则立刻拒绝串连
+                        if let (Some(exp_key), Some(dir_str)) = (
+                            expected_profile_key,
+                            vjson
+                                .get("userDataDir")
+                                .or_else(|| vjson.get("user-data-dir"))
+                                .and_then(|v| v.as_str()),
+                        ) {
+                            let dir_lower = dir_str.to_ascii_lowercase();
+                            if !dir_lower.contains(&exp_key.to_ascii_lowercase()) {
+                                let mut guard = port_initial_urls()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.remove(&port);
+                                return Err(format!(
+                                    "CDP 端口 {} 归属配置目录不匹配（期望 {}，实际 {}），已拒绝连接以防串号",
+                                    port, exp_key, dir_str
+                                ));
+                            }
+                        }
+                        version_checked = true;
+                    }
+                }
+            }
+        }
+
         if let Ok(resp) = client.get(&list_url).send().await {
             if resp.status().is_success() {
                 if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
-                    if let Some(ws) = arr.iter().find_map(|item| {
-                        let is_page = item.get("type").and_then(|v| v.as_str()) == Some("page");
-                        if !is_page {
-                            return None;
-                        }
-                        let page_url = item
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        if page_url.starts_with("chrome://")
-                            || page_url.starts_with("devtools://")
-                            || page_url.starts_with("chrome-extension://")
-                        {
-                            return None;
-                        }
-                        item.get("webSocketDebuggerUrl")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    }) {
+                    if let Some(ws) = pick_best_page_ws(&arr, preferred_initial_url) {
+                        let mut guard = port_initial_urls()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&port);
                         return Ok(ws);
                     }
                 }
@@ -794,6 +1025,11 @@ pub async fn wait_for_cdp_page_ws(port: u16, timeout: Duration) -> Result<String
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+
+    let mut guard = port_initial_urls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&port);
 
     Err(format!("等待浏览器 CDP 页面接口就绪超时（端口 {}）", port))
 }
@@ -804,11 +1040,7 @@ pub async fn wait_for_target_ws(
     target_id: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("构造本地 CDP HTTP 客户端失败: {}", e))?;
+    let client = shared_cdp_http_client()?;
 
     let list_url = format!("http://127.0.0.1:{}/json/list", port);
     let deadline = Instant::now() + timeout;
@@ -871,53 +1103,63 @@ pub fn sanitize_profile_preferences(profile_dir: &Path) {
     }
 }
 
-/// 阶梯式分配并发可见自动化浏览器窗口坐标（8 个槽位循环）
+/// 阶梯式分配并发可见自动化浏览器窗口坐标（8 个槽位循环，适配 1280×720+ 常见缩放分辨率）
 pub fn next_window_slot() -> (usize, i32, i32) {
     let slot = WINDOW_SLOT_COUNTER.fetch_add(1, Ordering::Relaxed) % 8;
-    let win_x = 36 + ((slot % 4) as i32) * 120;
-    let win_y = 32 + ((slot / 4) as i32) * 90 + ((slot % 4) as i32) * 38;
+    let win_x = 24 + ((slot % 4) as i32) * 72;
+    let win_y = 20 + ((slot / 4) as i32) * 56 + ((slot % 4) as i32) * 26;
     (slot, win_x, win_y)
 }
 
+/// 终止指定进程树；Windows 下优先 `taskkill /PID /T /F`，成功后绝不再按裸 PID 调 `OpenProcess/TerminateProcess`，
+/// 避免 Windows PID 快速复用误杀无关进程。调用方仍可通过 `Child::kill()`（持有原始进程句柄）安全兜底。
 #[cfg(windows)]
-fn terminate_pid_tree(pid: u32) {
+fn terminate_pid_tree(pid: u32) -> bool {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-    };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = Command::new("taskkill")
+    Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            let _ = TerminateProcess(handle, 1);
-            CloseHandle(handle);
-        }
-    }
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
-fn terminate_pid_tree(pid: u32) {
-    unsafe {
-        let pgid = pid as libc::pid_t;
-        if pgid > 0 {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-            let _ = libc::kill(pgid, libc::SIGKILL);
-        }
+fn terminate_pid_tree(pid: u32) -> bool {
+    let Ok(pgid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pgid <= 0 {
+        return false;
     }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+        let _ = libc::kill(pgid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        let alive = unsafe { libc::kill(pgid, 0) == 0 };
+        if !alive {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+        let _ = libc::kill(pgid, libc::SIGKILL);
+    }
+    true
 }
 
 #[cfg(not(any(windows, unix)))]
-fn terminate_pid_tree(_pid: u32) {}
+fn terminate_pid_tree(_pid: u32) -> bool {
+    false
+}
 
 /// 托管的真实有头自动化浏览器进程
 ///
@@ -925,9 +1167,9 @@ fn terminate_pid_tree(_pid: u32) {}
 /// 与 `BrowserProbeCoordinator::visible_automation_profiles` 精确控制生命周期：
 /// - `keep_open_on_drop == false`：Drop 时自动结束整棵子进程树并从 `visible_automation_profiles` 注销
 /// - `keep_open_on_drop == true`：同步标记协调器 `keep_open = true`（退出应用也不强杀），
-///   Drop 时仅从 `visible_automation_profiles` 注销，让窗口转为普通用户浏览器保留
+///   Drop 时仅从 `visible_automation_profiles` 注销，让窗口转为普通用户浏览器保留（Unix 下后台线程 `wait()` 回收防僵尸）
 pub struct ManagedBrowserProcess {
-    child: Child,
+    child: Option<Child>,
     pid: u32,
     cdp_port: u16,
     profile_key: String,
@@ -962,7 +1204,10 @@ impl ManagedBrowserProcess {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
     }
 
     /// 优先通过 CDP `Browser.close` 优雅退出（最多等 1500ms），超时或未传 CDP 时强杀进程树并注销登记
@@ -979,9 +1224,26 @@ impl ManagedBrowserProcess {
             }
         }
         if self.is_alive() {
-            terminate_pid_tree(self.pid);
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let pid = self.pid;
+            let mut child_opt = self.child.take();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(ref mut child) = child_opt {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = terminate_pid_tree(pid);
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                        }
+                        let _ = child.wait();
+                    }
+                }
+            })
+            .await;
+        }
+        {
+            let mut guard = port_initial_urls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.cdp_port);
         }
         let mut guard = self
             .visible_automation_profiles
@@ -996,12 +1258,40 @@ impl ManagedBrowserProcess {
 impl Drop for ManagedBrowserProcess {
     fn drop(&mut self) {
         let keep_open = self.keep_open_on_drop.load(Ordering::SeqCst);
-        if !keep_open {
-            if matches!(self.child.try_wait(), Ok(None)) {
-                terminate_pid_tree(self.pid);
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            if !keep_open {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let pid = self.pid;
+                    // 移交给独立后台线程结束进程树并 wait，避免在 tokio worker 线程中同步阻塞 taskkill/wait
+                    let _ = std::thread::Builder::new()
+                        .name("gm-browser-reap".to_string())
+                        .spawn(move || {
+                            if matches!(child.try_wait(), Ok(None)) {
+                                let _ = terminate_pid_tree(pid);
+                                if matches!(child.try_wait(), Ok(None)) {
+                                    let _ = child.kill();
+                                }
+                                let _ = child.wait();
+                            }
+                        });
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    // macOS / Unix 留窗模式：通过轻量后台线程回收退出状态，防止浏览器关闭后残留 SZOMB 僵尸进程
+                    let _ = std::thread::Builder::new()
+                        .name("gm-browser-wait".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                }
             }
+        }
+        {
+            let mut guard = port_initial_urls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.cdp_port);
         }
         let mut guard = self
             .visible_automation_profiles
@@ -1032,6 +1322,15 @@ pub fn launch_visible_automation_browser(
     })?;
 
     let profile_key = browser::profile_key(email);
+    // 同一 profile_key 启窗互斥占位，防止并发重复拉起同一 --user-data-dir
+    let _launch_guard = ProfileLaunchGuard::try_acquire(&profile_key)?;
+
+    if coord.is_profile_automated(&profile_key) {
+        return Err(
+            "BROWSER_RUNNING:该账号独立浏览器已有自动化任务在运行，请勿重复启动".to_string(),
+        );
+    }
+
     let profile_dir = profiles_root.join(&profile_key);
     std::fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("创建账号浏览器配置目录失败 {}: {}", profile_dir.display(), e))?;
@@ -1062,7 +1361,7 @@ pub fn launch_visible_automation_browser(
         OsString::from("--disable-backgrounding-occluded-windows"),
         OsString::from("--disable-background-timer-throttling"),
         OsString::from("--disable-renderer-backgrounding"),
-        OsString::from("--window-size=1180,820"),
+        OsString::from("--window-size=1080,740"),
         OsString::from(format!("--window-position={},{}", win_x, win_y)),
         OsString::from(format!("--window-name={}", email.trim())),
         OsString::from(initial_url),
@@ -1080,15 +1379,30 @@ pub fn launch_visible_automation_browser(
         cmd.process_group(0);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
     let child = cmd
         .spawn()
         .map_err(|e| format!("启动自动化浏览器失败 {}: {}", binary.display(), e))?;
     let pid = child.id();
 
+    {
+        let mut guard = port_initial_urls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(cdp_port, (initial_url.to_string(), profile_key.clone()));
+    }
+
     coord.register_visible_automation(&profile_key, pid);
 
     Ok(ManagedBrowserProcess {
-        child,
+        child: Some(child),
         pid,
         cdp_port,
         profile_key,

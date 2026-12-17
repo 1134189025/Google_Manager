@@ -173,6 +173,9 @@ const AccountListView = ({
     onConsumePendingAction,
     pendingRotateAccountRequest = null,
     onConsumePendingRotateAccount,
+    externalAutomation = null,
+    onAutomationModalOpenChange,
+    onFloatbarVisibleChange,
 }) => {
     const [sortConfig, setSortConfig] = useState({ key: null, direction: null });
     const [probeFilter, setProbeFilter] = useState('all');
@@ -445,30 +448,6 @@ const AccountListView = ({
         [accounts, countSourceAccounts, accountsById, probeDialogAccountId],
     );
 
-    // 弹窗打开期间即使该账号因筛选变化（如「未检测」探测完成）离开当前分页列表，仍保留在 2FA/短信跟踪集合中
-    const smsTrackedAccounts = useMemo(() => {
-        if (!probeDialogAccount || pagination.paginatedData.some(a => a.id === probeDialogAccount.id)) {
-            return pagination.paginatedData;
-        }
-        return [...pagination.paginatedData, probeDialogAccount];
-    }, [pagination.paginatedData, probeDialogAccount]);
-
-    // 2FA 验证码：只处理当前页可见账号（含正在打开详情弹窗的账号）
-    const { twoFACodes: visibleTwoFACodes } = useTwoFA(smsTrackedAccounts);
-    const twoFACodes = externalTwoFACodes ?? visibleTwoFACodes;
-
-    // 手机短信验证码：只轮询当前页、且已配置接码地址的账号（默认 5 秒一轮；含当前打开详情弹窗的账号）
-    const { smsCodes, refresh: refreshSmsCode } = useSmsCodes({
-        accounts: smsTrackedAccounts,
-        fetchSmsCode: api.fetchSmsCode,
-    });
-
-    // 账号独立浏览器：只查当前页账号的配置目录状态（默认 3 秒一轮）
-    const { browserStatuses, refresh: refreshBrowserStatus } = useBrowserStatus({
-        accounts: pagination.paginatedData,
-        getBrowserStatuses: api.getBrowserStatuses,
-    });
-
     const handleAutomationProbeUpdated = useCallback((probe) => {
         accountProbes.upsertProbe(probe);
         if (probe?.detectedStatus && probe?.accountId != null) {
@@ -480,39 +459,75 @@ const AccountListView = ({
         onProbeStateChanged?.();
     }, [accountProbes.upsertProbe, accountsById, scheduleSilentRefreshAccounts, onProbeStateChanged]);
 
+    // 账号独立浏览器：只查当前页账号的配置目录状态（默认 3 秒一轮）
+    const { browserStatuses, refresh: refreshBrowserStatus } = useBrowserStatus({
+        accounts: pagination.paginatedData,
+        getBrowserStatuses: api.getBrowserStatuses,
+    });
+
     const handleAutomationBrowserChanged = useCallback(() => {
         refreshBrowserStatus();
         onBrowserStateChanged?.();
     }, [refreshBrowserStatus, onBrowserStateChanged]);
 
-    const automation = useBrowserAutomation({
+    const localAutomation = useBrowserAutomation({
+        enabled: !externalAutomation,
         onProbeUpdated: handleAutomationProbeUpdated,
         onAccountSynced: handleProbeAccountSynced,
         onNotify,
         onBrowserStateChanged: handleAutomationBrowserChanged,
     });
+    const automation = externalAutomation || localAutomation;
+
+    // 弹窗打开期间即使该账号因筛选变化离开当前分页列表，以及处于自动化「待人工验证」的跨页账号，均保留在 2FA/短信跟踪集合中
+    const smsTrackedAccounts = useMemo(() => {
+        const list = [...pagination.paginatedData];
+        const seenIds = new Set(list.map(a => a.id));
+        if (probeDialogAccount && !seenIds.has(probeDialogAccount.id)) {
+            seenIds.add(probeDialogAccount.id);
+            list.push(probeDialogAccount);
+        }
+        if (Array.isArray(automation.waitingHumanItems) && automation.waitingHumanItems.length > 0) {
+            for (const item of automation.waitingHumanItems) {
+                const id = item?.accountId;
+                if (id == null || seenIds.has(id)) continue;
+                const acc = accountsById[id];
+                if (acc) {
+                    seenIds.add(id);
+                    list.push(acc);
+                }
+            }
+        }
+        return list;
+    }, [pagination.paginatedData, probeDialogAccount, automation.waitingHumanItems, accountsById]);
+
+    // 2FA 验证码：只处理当前页可见账号（含正在打开详情弹窗与待人工验证的账号）
+    const { twoFACodes: visibleTwoFACodes } = useTwoFA(smsTrackedAccounts);
+    const twoFACodes = externalTwoFACodes ?? visibleTwoFACodes;
+
+    // 手机短信验证码：只轮询当前页、且已配置接码地址的账号（默认 5 秒一轮；含详情弹窗与待人工验证账号）
+    const { smsCodes, refresh: refreshSmsCode } = useSmsCodes({
+        accounts: smsTrackedAccounts,
+        fetchSmsCode: api.fetchSmsCode,
+    });
 
     const automationRunning = Boolean(automation.isRunning || automation.waitingHumanItems.length > 0);
 
+    // 将当前活跃任务中所有非终态账号（含排队 pending）统一纳入锁定集合，防止排队期间打开编辑窗与后续改密冲突
     const automatingAccountIds = useMemo(() => {
         const set = new Set();
+        const jobStatus = automation.job?.status;
+        const jobActive = jobStatus === 'running' || jobStatus === 'paused' || jobStatus === 'stopping';
         const items = Array.isArray(automation.job?.items) ? automation.job.items : [];
         for (const item of items) {
             const st = item?.status;
-            if (
-                item?.accountId != null
-                && st
-                && st !== 'pending'
-                && st !== 'succeeded'
-                && st !== 'skipped'
-                && st !== 'failed'
-                && st !== 'cancelled'
-            ) {
-                set.add(item.accountId);
-            }
+            if (item?.accountId == null || !st) continue;
+            if (st === 'succeeded' || st === 'skipped' || st === 'failed' || st === 'cancelled') continue;
+            if (st === 'pending' && !jobActive) continue;
+            set.add(item.accountId);
         }
         return set;
-    }, [automation.job?.items]);
+    }, [automation.job?.items, automation.job?.status]);
     const automatingAccountIdsRef = useRef(automatingAccountIds);
     automatingAccountIdsRef.current = automatingAccountIds;
 
@@ -685,6 +700,11 @@ const AccountListView = ({
 
     const handleOpenBrowser = useCallback(async (acc) => {
         if (automatingAccountIdsRef.current.has(acc.id)) {
+            const autoItem = automation.itemsByAccountId?.[acc.id];
+            if (autoItem?.status === 'pending') {
+                onNotify?.('该账号正在浏览器自动化队列中排队等待执行，请稍候', 'info');
+                return;
+            }
             await automation.focusWindow?.(acc.id);
             return;
         }
@@ -736,7 +756,7 @@ const AccountListView = ({
         } finally {
             setBrowserOpening(acc.id, false);
         }
-    }, [automation.focusWindow, browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+    }, [automation.focusWindow, automation.itemsByAccountId, browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
 
     const handleResetBrowser = useCallback(async (acc) => {
         if (automatingAccountIdsRef.current.has(acc.id)) {
@@ -1495,6 +1515,22 @@ const AccountListView = ({
         }
     };
 
+    // 同步自动化弹窗开关状态与批量工具条可见性到 App 层，避免全局悬浮胶囊重叠
+    useEffect(() => {
+        onAutomationModalOpenChange?.(automationModal.isOpen);
+        return () => {
+            onAutomationModalOpenChange?.(false);
+        };
+    }, [automationModal.isOpen, onAutomationModalOpenChange]);
+
+    const isFloatbarVisible = selection.selectedIds.size > 0 || accountProbes.batchProgress.running;
+    useEffect(() => {
+        onFloatbarVisibleChange?.(isFloatbarVisible);
+        return () => {
+            onFloatbarVisibleChange?.(false);
+        };
+    }, [isFloatbarVisible, onFloatbarVisibleChange]);
+
     // 响应来自 App 的一次性跨视图指令，执行后立即通知父组件清除，避免切回时重放旧动作
     useEffect(() => {
         if (!pendingAction?.id || pendingAction.id === handledActionIdRef.current) return;
@@ -1506,19 +1542,28 @@ const AccountListView = ({
             searchInputRef.current?.select?.();
         } else if (pendingAction.type === 'export') {
             handleOpenExportDialog();
+        } else if (pendingAction.type === 'automation_monitor') {
+            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
         }
-    }, [pendingAction, onConsumePendingAction, handleOpenExportDialog]);
+    }, [pendingAction, onConsumePendingAction, handleOpenExportDialog, openAutomationCenter, automation.job?.mode]);
 
-    // 响应来自 App（EditModal）的单账号改密 / 换 2FA 触发请求
+    // 响应来自 App（EditModal）的单账号改密 / 换 2FA 触发请求（等待自动化快照与账号列表加载完成，避免挂载竞态）
     useEffect(() => {
         if (!pendingRotateAccountRequest?.seq || pendingRotateAccountRequest.seq === handledRotateSeqRef.current) return;
+        if (automation.loading || loading) return;
         handledRotateSeqRef.current = pendingRotateAccountRequest.seq;
         const targetAccount = pendingRotateAccountRequest.account;
         onConsumePendingRotateAccount?.();
         if (targetAccount?.id) {
             handleOpenSingleRotateSecurity(targetAccount);
         }
-    }, [pendingRotateAccountRequest, onConsumePendingRotateAccount, handleOpenSingleRotateSecurity]);
+    }, [
+        pendingRotateAccountRequest,
+        automation.loading,
+        loading,
+        onConsumePendingRotateAccount,
+        handleOpenSingleRotateSecurity,
+    ]);
 
     const handleBatchClearBrowserCache = async () => {
         if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
@@ -2262,16 +2307,18 @@ const AccountListView = ({
                 automation={automation}
             />
 
-            {/* 后台运行悬浮进度胶囊 */}
-            <AutomationFloatingPill
-                isModalOpen={automationModal.isOpen}
-                job={automation.job}
-                isRunning={automation.isRunning}
-                isPaused={automation.isPaused}
-                waitingHumanItems={automation.waitingHumanItems}
-                liftAboveFloatbar={selection.selectedIds.size > 0 || accountProbes.batchProgress.running}
-                onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' })}
-            />
+            {/* 后台运行悬浮进度胶囊（外部由 App 统一托管时不再重复渲染） */}
+            {!externalAutomation && (
+                <AutomationFloatingPill
+                    isModalOpen={automationModal.isOpen}
+                    job={automation.job}
+                    isRunning={automation.isRunning}
+                    isPaused={automation.isPaused}
+                    waitingHumanItems={automation.waitingHumanItems}
+                    liftAboveFloatbar={selection.selectedIds.size > 0 || accountProbes.batchProgress.running}
+                    onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' })}
+                />
+            )}
         </>
     );
 };

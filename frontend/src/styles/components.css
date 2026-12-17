@@ -1927,8 +1927,6 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 290px;
-  overflow-y: auto;
   padding-right: 2px;
 }
 
@@ -2019,7 +2017,7 @@
 }
 
 .gm-auto-pill.is-lifted {
-  bottom: 132px;
+  bottom: 196px;
 }
 
 .gm-auto-pill:hover {

@@ -70,6 +70,7 @@ function recomputeCounts(items = []) {
  * 浏览器自动化任务状态与 Tauri 实时事件订阅 Hook
  */
 export default function useBrowserAutomation({
+    enabled = true,
     onProbeUpdated,
     onAccountSynced,
     onNotify,
@@ -111,6 +112,10 @@ export default function useBrowserAutomation({
 
     // 初始化拉取自动化默认配置与运行中任务快照（支持页面刷新无损恢复）
     useEffect(() => {
+        if (!enabled) {
+            setLoading(false);
+            return undefined;
+        }
         let cancelled = false;
         setLoading(true);
         Promise.allSettled([refreshSettings(), refreshState()]).finally(() => {
@@ -119,11 +124,11 @@ export default function useBrowserAutomation({
         return () => {
             cancelled = true;
         };
-    }, [refreshSettings, refreshState]);
+    }, [enabled, refreshSettings, refreshState]);
 
     // 订阅 Tauri 后端 3 个自动化实时事件（AgentView 同款安全挂载/卸载模式）
     useEffect(() => {
-        if (!isTauriRuntime()) return undefined;
+        if (!enabled || !isTauriRuntime()) return undefined;
         let active = true;
         const unlisteners = [];
 
@@ -236,7 +241,7 @@ export default function useBrowserAutomation({
                 }
             }
         };
-    }, []);
+    }, [enabled]);
 
     const startJob = useCallback(async (request) => {
         if (typeof api?.startAutomationJob !== 'function') {

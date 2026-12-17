@@ -19,12 +19,14 @@ import BrowserSettingsDialog from './components/BrowserSettingsDialog';
 import SystemSettingsDialog from './components/SystemSettingsDialog';
 import CloseConfirmDialog from './components/CloseConfirmDialog';
 import UpdateDialog from './components/UpdateDialog';
+import { AutomationFloatingPill } from './components/AutomationCenterModal';
 import { FluentIcon, LiquidGlassProvider, useLiquidGlass } from './components/glass';
 import { isTauriRuntime } from './utils/tauriRuntime';
 
 const TerminalView = lazy(() => import('./components/TerminalView'));
 import useAppUpdater from './hooks/useAppUpdater';
 import useBrowserStatus from './hooks/useBrowserStatus';
+import useBrowserAutomation from './hooks/useBrowserAutomation';
 import { normalizePhoneNumber } from './utils/phoneUtils';
 import { normalizeSmsUrlInput } from './utils/smsUtils';
 import {
@@ -103,6 +105,8 @@ const AppShell = () => {
     const [pendingListAction, setPendingListAction] = useState(null);
     const listActionSeqRef = useRef(0);
     const [pendingRotateAccountRequest, setPendingRotateAccountRequest] = useState(null);
+    const [automationModalOpen, setAutomationModalOpen] = useState(false);
+    const [listFloatbarVisible, setListFloatbarVisible] = useState(false);
 
     // Modals state
     const [editingAccount, setEditingAccount] = useState(null);
@@ -350,6 +354,9 @@ const AppShell = () => {
                 ? { ...prev[targetId], ...updatedAccount }
                 : updatedAccount,
         }));
+        setEditingAccount((prev) => (
+            prev && prev.id === targetId ? { ...prev, ...updatedAccount } : prev
+        ));
     }, []);
 
     const refreshAccountsSilently = useCallback(async (searchValue = activeSearchRef.current) => {
@@ -360,6 +367,10 @@ const AppShell = () => {
             setAccounts(data);
             const list = Array.isArray(data) ? data : [];
             const hasSearch = Boolean(String(searchValue ?? '').trim());
+            const byId = new Map();
+            for (const acc of list) {
+                if (acc && acc.id != null) byId.set(acc.id, acc);
+            }
             setAllKnownAccountsById((prev) => {
                 if (!hasSearch) {
                     const next = {};
@@ -374,6 +385,9 @@ const AppShell = () => {
                 }
                 return next;
             });
+            setEditingAccount((prev) => (
+                prev && byId.has(prev.id) ? { ...prev, ...byId.get(prev.id) } : prev
+            ));
         } catch (error) {
             if (requestId !== latestLoadRequestIdRef.current) return;
             console.error('静默刷新账号失败:', error);
@@ -424,6 +438,74 @@ const AppShell = () => {
         setBrowserStatusVersion(v => v + 1);
         refreshHomeBrowserStatus();
     }, [refreshHomeBrowserStatus]);
+
+    const automationSilentRefreshTimerRef = useRef(null);
+    useEffect(() => () => {
+        if (automationSilentRefreshTimerRef.current) {
+            clearTimeout(automationSilentRefreshTimerRef.current);
+            automationSilentRefreshTimerRef.current = null;
+        }
+    }, []);
+
+    const scheduleAutomationSilentRefresh = useCallback(() => {
+        if (automationSilentRefreshTimerRef.current) {
+            clearTimeout(automationSilentRefreshTimerRef.current);
+        }
+        automationSilentRefreshTimerRef.current = setTimeout(() => {
+            automationSilentRefreshTimerRef.current = null;
+            refreshAccountsSilently();
+        }, 400);
+    }, [refreshAccountsSilently]);
+
+    const handleGlobalAutomationProbeUpdated = useCallback((probe) => {
+        if (probe && probe.accountId != null) {
+            setHomeAccountProbes(prev => ({
+                ...prev,
+                [probe.accountId]: prev[probe.accountId]
+                    ? { ...prev[probe.accountId], ...probe }
+                    : probe,
+            }));
+        }
+        bumpProbeVersion();
+    }, [bumpProbeVersion]);
+
+    const handleGlobalAutomationAccountSynced = useCallback((updatedAccount) => {
+        if (updatedAccount && typeof updatedAccount === 'object' && updatedAccount.id != null) {
+            upsertAccount(updatedAccount);
+        } else {
+            scheduleAutomationSilentRefresh();
+        }
+        bumpProbeVersion();
+    }, [upsertAccount, scheduleAutomationSilentRefresh, bumpProbeVersion]);
+
+    // 将浏览器自动化事件监听与悬浮胶囊提升至 App 层，切换左侧任意视图不中断实时同步与人工验证提醒
+    const globalAutomation = useBrowserAutomation({
+        onProbeUpdated: handleGlobalAutomationProbeUpdated,
+        onAccountSynced: handleGlobalAutomationAccountSynced,
+        onNotify: showNotification,
+        onBrowserStateChanged: handleBrowserStateChanged,
+    });
+
+    const globalAutomatingAccountIds = useMemo(() => {
+        const set = new Set();
+        const jobStatus = globalAutomation.job?.status;
+        const jobActive = jobStatus === 'running' || jobStatus === 'paused' || jobStatus === 'stopping';
+        const items = Array.isArray(globalAutomation.job?.items) ? globalAutomation.job.items : [];
+        for (const item of items) {
+            const st = item?.status;
+            if (item?.accountId == null || !st) continue;
+            if (st === 'succeeded' || st === 'skipped' || st === 'failed' || st === 'cancelled') continue;
+            if (st === 'pending' && !jobActive) continue;
+            set.add(item.accountId);
+        }
+        return set;
+    }, [globalAutomation.job?.items, globalAutomation.job?.status]);
+
+    const openAutomationCenterFromPill = useCallback(() => {
+        listActionSeqRef.current += 1;
+        setPendingListAction({ type: 'automation_monitor', id: listActionSeqRef.current });
+        setView('list');
+    }, []);
 
     const knownCategoryNames = useMemo(
         () => accountCategories.map(cat => cat.name).filter(Boolean),
@@ -741,31 +823,41 @@ const AppShell = () => {
         }
     };
 
-    const handleUpdate = async (e) => {
+    const handleUpdate = async (e, submitMeta = null) => {
         e.preventDefault();
+        if (!editingAccount) return;
+        if (globalAutomatingAccountIds.has(editingAccount.id)) {
+            showNotification('该账号正在执行浏览器自动化任务，已阻止覆盖保存', 'warning');
+            return;
+        }
         const formData = new FormData(e.target);
         const statusValue = formData.get('status');
+        const latestAccount = accounts.find(acc => acc.id === editingAccount.id)
+            || allKnownAccountsById[editingAccount.id]
+            || editingAccount;
+        const passwordDirty = submitMeta ? Boolean(submitMeta.passwordDirty) : true;
+        const secretDirty = submitMeta ? Boolean(submitMeta.secretDirty) : true;
         const updated = {
             email: formData.get('email'),
-            password: formData.get('password'),
+            ...(passwordDirty ? { password: formData.get('password') } : {}),
             recovery: formData.get('recovery'),
             phone: normalizePhoneNumber(formData.get('phone') || '') || '',
-            secret: (formData.get('secret') || '').replace(/\s/g, ''),
+            ...(secretDirty ? { secret: (formData.get('secret') || '').replace(/\s/g, '') } : {}),
             smsUrl: normalizeSmsUrlInput(formData.get('smsUrl') || ''),
             regYear: formData.get('regYear'),
             country: formData.get('country'),
-            groupName: joinMultiValueLines(splitDelimitedGroupNames(formData.get('groupName') ?? editingAccount.groupName ?? '')),
+            groupName: joinMultiValueLines(splitDelimitedGroupNames(formData.get('groupName') ?? latestAccount.groupName ?? '')),
             remark: normalizeMultiValueValue('remark', formData.get('remark') ?? ''),
             ...(statusValue ? { status: statusValue } : {}),
         };
 
         try {
-            const prevEmail = String(editingAccount.email || '').trim().toLowerCase();
+            const prevEmail = String(latestAccount.email || '').trim().toLowerCase();
             const nextEmail = String(updated.email || '').trim().toLowerCase();
-            const statusChanged = Boolean(updated.status && updated.status !== editingAccount.status);
+            const statusChanged = Boolean(updated.status && updated.status !== latestAccount.status);
             const result = await api.updateAccount(editingAccount.id, updated);
             if (result.success) {
-                setAccounts(accounts.map(acc =>
+                setAccounts(prev => prev.map(acc =>
                     acc.id === editingAccount.id ? result.data : acc
                 ));
                 if (result.data && result.data.id != null) {
@@ -1105,6 +1197,9 @@ const AppShell = () => {
                                 onConsumePendingAction={consumePendingListAction}
                                 pendingRotateAccountRequest={pendingRotateAccountRequest}
                                 onConsumePendingRotateAccount={() => setPendingRotateAccountRequest(null)}
+                                externalAutomation={globalAutomation}
+                                onAutomationModalOpenChange={setAutomationModalOpen}
+                                onFloatbarVisibleChange={setListFloatbarVisible}
                             />
                         ) : view === 'recycle' ? (
                             <RecycleView
@@ -1211,11 +1306,23 @@ const AppShell = () => {
                 onSubmit={handleUpdate}
                 onNotify={showNotification}
                 onBrowserStateChanged={handleBrowserStateChanged}
+                isAutomating={Boolean(editingAccount && globalAutomatingAccountIds.has(editingAccount.id))}
                 onOpenRotateSecurity={(acc) => {
                     setEditingAccount(null);
                     setView('list');
                     setPendingRotateAccountRequest(prev => ({ account: acc, seq: (prev?.seq || 0) + 1 }));
                 }}
+            />
+
+            {/* 全局后台自动化悬浮进度胶囊（切离账号库视图后仍常驻提醒） */}
+            <AutomationFloatingPill
+                isModalOpen={view === 'list' && automationModalOpen}
+                job={globalAutomation.job}
+                isRunning={globalAutomation.isRunning}
+                isPaused={globalAutomation.isPaused}
+                waitingHumanItems={globalAutomation.waitingHumanItems}
+                liftAboveFloatbar={view === 'list' && listFloatbarVisible}
+                onOpenModal={openAutomationCenterFromPill}
             />
 
             <UpdateDialog updater={updater} />

@@ -43,6 +43,76 @@ const isSessionWaiting = (session) => Boolean(
     session && (session.status === 'pending' || session.status === 'exchanging'),
 );
 
+const ProbeDialogTotpButton = ({ secret, twoFAInfo, copied, onCopyCode }) => {
+    const [localTotp, setLocalTotp] = useState(() => (
+        !twoFAInfo?.code && secret ? computeLocalTotp(secret) : null
+    ));
+
+    useEffect(() => {
+        if (!secret || twoFAInfo?.code) {
+            setLocalTotp(null);
+            return undefined;
+        }
+        const refresh = () => setLocalTotp(computeLocalTotp(secret));
+        const handleVisibility = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            refresh();
+        };
+        refresh();
+        const timer = setInterval(refresh, 1000);
+        document.addEventListener('visibilitychange', handleVisibility);
+        window.addEventListener('focus', refresh);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            window.removeEventListener('focus', refresh);
+        };
+    }, [secret, Boolean(twoFAInfo?.code)]);
+
+    const activeTwoFA = (twoFAInfo?.code && (!twoFAInfo.secret || twoFAInfo.secret === secret))
+        ? twoFAInfo
+        : (localTotp?.secret === secret ? localTotp : computeLocalTotp(secret));
+
+    return (
+        <button
+            type="button"
+            onClick={() => {
+                if (twoFAInfo?.code && (!twoFAInfo.secret || twoFAInfo.secret === secret)) {
+                    onCopyCode(twoFAInfo.code);
+                    return;
+                }
+                const fresh = computeLocalTotp(secret);
+                if (fresh) setLocalTotp(fresh);
+                const latestCode = fresh?.code || activeTwoFA?.code;
+                if (latestCode) onCopyCode(latestCode);
+            }}
+            disabled={!activeTwoFA?.code}
+            className="px-2.5 py-1.5 rounded-lg border border-[color:var(--primary)]/35 bg-[var(--bg-surface)] hover:border-[color:var(--primary)] transition-colors flex flex-col gap-1 min-w-[148px] text-left cursor-pointer disabled:opacity-60"
+            title={activeTwoFA?.code ? '点击复制 6 位 2FA 验证码' : '2FA 密钥格式无效或生成中'}
+        >
+            <span className="flex items-center justify-between gap-2 w-full">
+                <span className="text-[10.5px] gm-text-3 font-medium">2FA 验证码</span>
+                <span className="text-[10px] font-mono tabular-nums gm-text-3">
+                    {copied
+                        ? <span className="text-emerald-400">已复制</span>
+                        : activeTwoFA ? `${activeTwoFA.expiry}s` : '无效'}
+                </span>
+            </span>
+            <span className="flex items-center justify-between gap-2 w-full">
+                <span className="font-mono text-sm font-bold tracking-wider tabular-nums" style={{ color: 'var(--primary)' }}>
+                    {activeTwoFA?.code
+                        ? `${activeTwoFA.code.slice(0, 3)} ${activeTwoFA.code.slice(3)}`
+                        : '------'}
+                </span>
+                {copied
+                    ? <Check size={13} className="text-emerald-400 shrink-0" />
+                    : <Copy size={12} className="gm-text-3 shrink-0" />}
+            </span>
+            {activeTwoFA && <CountdownBar remaining={activeTwoFA.expiry} period={30} />}
+        </button>
+    );
+};
+
 /**
  * 单账号自动检测与授权详情弹窗
  * - 管理该账号的 Google/反重力 OAuth 与 Colab OAuth（支持在独立浏览器一键打开授权页与手动回调兜底）
@@ -76,7 +146,6 @@ const AccountProbeDialog = ({
     const [busyAction, setBusyAction] = useState('');
     const [startingAutomation, setStartingAutomation] = useState(false);
     const [inlineError, setInlineError] = useState('');
-    const [localTotp, setLocalTotp] = useState(null);
     const [copiedKey, setCopiedKey] = useState('');
     const [localSmsEntry, setLocalSmsEntry] = useState(null);
     const [localSmsLoading, setLocalSmsLoading] = useState(false);
@@ -168,28 +237,6 @@ const AccountProbeDialog = ({
     useEffect(() => {
         setLocalSmsEntry(null);
     }, [smsEntry?.code, smsEntry?.status, smsEntry?.error, smsEntry?.stale]);
-
-    // 外部未提供 twoFAInfo（例如账号不在当前页或独立调用）时，弹窗内自动本地计算实时 2FA
-    useEffect(() => {
-        if (!isOpen || !account?.secret || twoFAInfo?.code) {
-            setLocalTotp(null);
-            return undefined;
-        }
-        const refresh = () => setLocalTotp(computeLocalTotp(account.secret));
-        const handleVisibility = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            refresh();
-        };
-        refresh();
-        const timer = setInterval(refresh, 1000);
-        document.addEventListener('visibilitychange', handleVisibility);
-        window.addEventListener('focus', refresh);
-        return () => {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', handleVisibility);
-            window.removeEventListener('focus', refresh);
-        };
-    }, [isOpen, account?.secret, Boolean(twoFAInfo?.code)]);
 
     const isPollingEligible = Boolean(
         isOpen
@@ -283,9 +330,6 @@ const AccountProbeDialog = ({
     const mismatch = hasPendingStatusMismatch(account, probe);
     const cuText = formatColabUnits(probe?.colabComputeUnits);
     const colabTierText = formatColabTierLabel(probe?.colabTier);
-    const activeTwoFA = twoFAInfo?.code
-        ? twoFAInfo
-        : (localTotp?.secret === account.secret ? localTotp : computeLocalTotp(account.secret));
     const hasSecret = Boolean(String(account.secret || '').trim());
     const hasPassword = Boolean(String(account.password ?? '').length > 0);
     const recoveryPrimary = extractPrimaryRecoveryEmail(account.recovery);
@@ -801,42 +845,12 @@ const AccountProbeDialog = ({
                         aria-label="登录验证凭据速取"
                     >
                         {hasSecret ? (
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    if (twoFAInfo?.code) {
-                                        handleQuickCopy('totp', twoFAInfo.code, '2FA 验证码');
-                                        return;
-                                    }
-                                    const fresh = computeLocalTotp(account.secret);
-                                    if (fresh) setLocalTotp(fresh);
-                                    const latestCode = fresh?.code || activeTwoFA?.code;
-                                    if (latestCode) handleQuickCopy('totp', latestCode, '2FA 验证码');
-                                }}
-                                disabled={!activeTwoFA?.code}
-                                className="px-2.5 py-1.5 rounded-lg border border-[color:var(--primary)]/35 bg-[var(--bg-surface)] hover:border-[color:var(--primary)] transition-colors flex flex-col gap-1 min-w-[148px] text-left cursor-pointer disabled:opacity-60"
-                                title={activeTwoFA?.code ? '点击复制 6 位 2FA 验证码' : '2FA 密钥格式无效或生成中'}
-                            >
-                                <span className="flex items-center justify-between gap-2 w-full">
-                                    <span className="text-[10.5px] gm-text-3 font-medium">2FA 验证码</span>
-                                    <span className="text-[10.5px] font-mono tabular-nums gm-text-3">
-                                        {copiedKey === 'totp'
-                                            ? <span className="text-emerald-400">已复制</span>
-                                            : activeTwoFA ? `${activeTwoFA.expiry}s` : '无效'}
-                                    </span>
-                                </span>
-                                <span className="flex items-center justify-between gap-2 w-full">
-                                    <span className="font-mono text-sm font-bold tracking-wider tabular-nums" style={{ color: 'var(--primary)' }}>
-                                        {activeTwoFA?.code
-                                            ? `${activeTwoFA.code.slice(0, 3)} ${activeTwoFA.code.slice(3)}`
-                                            : '------'}
-                                    </span>
-                                    {copiedKey === 'totp'
-                                        ? <Check size={13} className="text-emerald-400 shrink-0" />
-                                        : <Copy size={12} className="gm-text-3 shrink-0" />}
-                                </span>
-                                {activeTwoFA && <CountdownBar remaining={activeTwoFA.expiry} period={30} />}
-                            </button>
+                            <ProbeDialogTotpButton
+                                secret={account.secret}
+                                twoFAInfo={twoFAInfo}
+                                copied={copiedKey === 'totp'}
+                                onCopyCode={(code) => handleQuickCopy('totp', code, '2FA 验证码')}
+                            />
                         ) : (
                             <span className="text-[11px] gm-text-3 px-1">未配置 2FA 密钥</span>
                         )}
@@ -1007,19 +1021,20 @@ const AccountProbeDialog = ({
                                 <div className="flex items-center gap-1.5">
                                     <button
                                         type="button"
-                                        disabled={Boolean(busyAction) || probing || isOauthBusy}
+                                        disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
                                         onClick={() => handleStartOauth('gemini')}
                                         className="gm-btn gm-btn-primary text-xs py-1 px-2.5 flex-1 justify-center"
+                                        title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                                     >
                                         {busyAction === 'oauth-gemini' ? '打开中…' : (probe?.hasGeminiOauth && !probe.geminiOauthInherited ? '重新授权' : '一键授权')}
                                     </button>
                                     {probe?.hasGeminiOauth && !probe.geminiOauthInherited && (
                                         <button
                                             type="button"
-                                            disabled={Boolean(busyAction) || probing || isOauthBusy}
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
                                             onClick={() => handleDisconnectOauth('gemini')}
                                             className="gm-btn gm-btn-secondary text-xs py-1 px-2"
-                                            title="断开该账号的 Google/反重力 OAuth"
+                                            title={accountAutomating ? '该账号正在自动化任务中' : '断开该账号的 Google/反重力 OAuth'}
                                         >
                                             <Unlink size={12} />
                                         </button>
@@ -1043,19 +1058,20 @@ const AccountProbeDialog = ({
                                 <div className="flex items-center gap-1.5">
                                     <button
                                         type="button"
-                                        disabled={Boolean(busyAction) || probing || isOauthBusy}
+                                        disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
                                         onClick={() => handleStartOauth('colab')}
                                         className="gm-btn gm-btn-secondary text-xs py-1 px-2.5 flex-1 justify-center"
+                                        title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                                     >
                                         {busyAction === 'oauth-colab' ? '打开中…' : (probe?.hasColabOauth ? '重新授权' : 'Colab 授权')}
                                     </button>
                                     {probe?.hasColabOauth && (
                                         <button
                                             type="button"
-                                            disabled={Boolean(busyAction) || probing || isOauthBusy}
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
                                             onClick={() => handleDisconnectOauth('colab')}
                                             className="gm-btn gm-btn-secondary text-xs py-1 px-2"
-                                            title="断开该账号的 Colab OAuth"
+                                            title={accountAutomating ? '该账号正在自动化任务中' : '断开该账号的 Colab OAuth'}
                                         >
                                             <Unlink size={12} />
                                         </button>
@@ -1188,10 +1204,12 @@ const AccountProbeDialog = ({
                         <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
                             <button
                                 type="button"
-                                disabled={busyAction === 'lock'}
+                                disabled={busyAction === 'lock' || accountAutomating}
                                 onClick={handleToggleLock}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
-                                title="锁定后，若开启了「不覆盖手动状态」，自动检测将不会覆写该账号状态列"
+                                title={accountAutomating
+                                    ? '该账号正在自动化任务中'
+                                    : '锁定后，若开启了「不覆盖手动状态」，自动检测将不会覆写该账号状态列'}
                             >
                                 {probe?.manualStatusLocked ? <Lock size={12} /> : <Unlock size={12} />}
                                 <span>{probe?.manualStatusLocked ? '已锁定手动状态' : '允许自动覆写状态'}</span>
@@ -1201,9 +1219,10 @@ const AccountProbeDialog = ({
                                 {mismatch && detectedMeta && (
                                     <button
                                         type="button"
-                                        disabled={busyAction === 'apply-status'}
+                                        disabled={busyAction === 'apply-status' || accountAutomating}
                                         onClick={handleApplyDetected}
                                         className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
+                                        title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                                     >
                                         应用为「{detectedMeta.label}」
                                     </button>
@@ -1273,11 +1292,11 @@ const AccountProbeDialog = ({
                     </div>
                 </div>
 
-                <div className="gm-modal-footer justify-between">
+                <div className="gm-modal-footer justify-between flex-wrap gap-2">
                     <button
                         type="button"
                         onClick={handleRequestOpenSettings}
-                        className="gm-btn gm-btn-secondary text-xs"
+                        className="gm-btn gm-btn-secondary text-xs shrink-0"
                     >
                         <Settings size={13} />
                         <span>全局检测设置</span>
@@ -1304,10 +1323,12 @@ const AccountProbeDialog = ({
                         ) : typeof onRunSingleAutomation === 'function' ? (
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy || startingAutomation}
+                                disabled={probing || isOauthBusy || startingAutomation || accountAutomating}
                                 onClick={handleRunSingleAutomationClick}
                                 className="gm-btn gm-btn-secondary text-xs"
-                                title="启动该账号的全自动浏览器登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                                title={accountAutomating
+                                    ? '该账号正在自动化任务中'
+                                    : '启动该账号的全自动浏览器登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测'}
                             >
                                 {startingAutomation ? <Loader2 size={13} className="animate-spin" /> : <Bot size={13} />}
                                 <span>{startingAutomation ? '正在启动…' : '全自动登录并检测'}</span>
@@ -1316,10 +1337,12 @@ const AccountProbeDialog = ({
                         {!automationRunning && typeof onOpenSingleRotateSecurity === 'function' && (
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy || startingAutomation}
+                                disabled={probing || isOauthBusy || startingAutomation || accountAutomating}
                                 onClick={() => onOpenSingleRotateSecurity(account)}
                                 className="gm-btn gm-btn-secondary text-xs"
-                                title="自动修改该账号的 Google 登录密码或更换 Authenticator 2FA 密钥并写回管理器"
+                                title={accountAutomating
+                                    ? '该账号正在自动化任务中'
+                                    : '自动修改该账号的 Google 登录密码或更换 Authenticator 2FA 密钥并写回管理器'}
                             >
                                 <KeyRound size={13} />
                                 <span>改密 / 换 2FA</span>

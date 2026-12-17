@@ -228,12 +228,17 @@ pub async fn probe_single_account(
         browser_settings,
         effective_run_preflight,
         prev_agy_status,
+        prev_colab_has_error,
     ) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let acc = database::get_account_by_id(&conn, account_id)?;
-        let prev_status = assets_db::get_account_probe_by_id(&conn, account_id)
-            .ok()
-            .map(|p| p.antigravity_status);
+        let prev_probe = assets_db::get_account_probe_by_id(&conn, account_id).ok();
+        let prev_status = prev_probe.as_ref().map(|p| p.antigravity_status.clone());
+        let prev_col_err = prev_probe
+            .as_ref()
+            .and_then(|p| p.colab_error.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let gem_tok = if run_antigravity {
             assets_db::resolve_account_gemini_tokens(&conn, account_id)?
         } else {
@@ -273,14 +278,17 @@ pub async fn probe_single_account(
             b_settings,
             run_pf,
             prev_status,
+            prev_col_err,
         )
     };
 
-    let effective_force_refresh = options.force_refresh
+    // 解耦 Antigravity 与 Colab 的强刷策略：各自仅按自身历史异常态触发强刷，避免互相牵连导致无谓刷新或漏刷
+    let agy_force_refresh = options.force_refresh
         || matches!(
             prev_agy_status.as_deref(),
             Some("verify_required" | "banned" | "error" | "token_revoked" | "ineligible")
         );
+    let colab_force_refresh = options.force_refresh || prev_colab_has_error;
 
     let mut warnings: Vec<String> = Vec::new();
     let old_status = account_before.status.clone();
@@ -294,7 +302,7 @@ pub async fn probe_single_account(
             let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
                 tokens,
                 gemini_override.as_ref(),
-                effective_force_refresh,
+                agy_force_refresh,
                 effective_run_preflight,
             )
             .await;
@@ -325,7 +333,7 @@ pub async fn probe_single_account(
             let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
                 tokens,
                 colab_override.as_ref(),
-                effective_force_refresh,
+                colab_force_refresh,
             )
             .await;
             let patch = match res {

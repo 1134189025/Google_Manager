@@ -234,6 +234,12 @@ export function formatAutomationHumanReason(reason) {
             return '新密码未通过 Google 强度/历史校验';
         case 'watchdog_timeout':
             return '单账号执行超时（看门狗已自动退出）';
+        case 'worker_aborted':
+            return '执行工作线程异常退出，任务项已自动终止';
+        case 'partial_rotated_totp_failed':
+            return '新密码已修改并保存，仅 2FA 换绑未完成；请单独勾选「仅换 2FA」补齐，无需重复改密';
+        case 'partial_rotated_totp_cancelled':
+            return '新密码已修改并保存，后续 2FA 换绑已跳过或取消；请按需单独补换 2FA';
         case 'unexpected_page':
             return '页面跳转异常（已自动退出）';
         case 'unknown_challenge':
@@ -272,7 +278,7 @@ function randomIndex(max) {
 export function generateClientPreviewStrongPassword(length = 16) {
     const parsed = Number(length);
     const targetLen = Number.isFinite(parsed)
-        ? Math.max(8, Math.min(64, Math.floor(parsed)))
+        ? Math.max(12, Math.min(32, Math.floor(parsed)))
         : 16;
 
     const chars = [

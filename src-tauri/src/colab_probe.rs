@@ -648,14 +648,16 @@ pub async fn fetch_colab_usage_oauth_with_options(
             .map(|dt| dt.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(60))
             .unwrap_or(true);
 
+    let mut did_refresh = false;
     if needs_refresh && has_refresh_token {
+        did_refresh = true;
         match refresh_oauth_tokens(&client, "colab", &p, &current).await {
             Ok(updated) => current = updated,
             Err(e) => return (current, Err(e)),
         }
     }
 
-    // 1. 优先官方新接口 v1/user-info，遇 401 刷新一次令牌后重试
+    // 1. 优先官方新接口 v1/user-info，遇 401 且本次尚未刷新过令牌时刷新一次后重试
     let mut last_err = String::new();
     for attempt in 0..2 {
         match request_colab_endpoint(&client, COLAB_USER_INFO_URL, &current.access_token, false).await
@@ -666,7 +668,8 @@ pub async fn fetch_colab_usage_oauth_with_options(
                     parse_colab_response_text(&body, "colab_oauth", &checked_at),
                 );
             }
-            Ok((401, _)) if attempt == 0 && has_refresh_token => {
+            Ok((401, _)) if attempt == 0 && !did_refresh && has_refresh_token => {
+                did_refresh = true;
                 match refresh_oauth_tokens(&client, "colab", &p, &current).await {
                     Ok(updated) => {
                         current = updated;
@@ -695,26 +698,50 @@ pub async fn fetch_colab_usage_oauth_with_options(
         }
     }
 
-    // 2. 兼容回退 `/tun/m/ccu-info`
-    match request_colab_endpoint(&client, COLAB_CCU_INFO_URL, &current.access_token, true).await {
-        Ok((200..=299, body)) => (
-            current,
-            parse_colab_response_text(&body, "colab_oauth", &checked_at),
-        ),
-        Ok((401, _)) => (
-            current,
-            Err("Colab OAuth 凭据已失效（HTTP 401），请重新授权".to_string()),
-        ),
-        Ok((code, _)) => (
-            current,
-            Err(if last_err.is_empty() {
-                format!("Colab ccu-info 返回 HTTP {}", code)
-            } else {
-                format!("{}；回退 ccu-info 返回 HTTP {}", last_err, code)
-            }),
-        ),
-        Err(e) => (current, Err(e)),
+    // 2. 兼容回退 `/tun/m/ccu-info`（遇 401 且此前尚未刷新过令牌时刷新一次后重试）
+    for attempt in 0..2 {
+        match request_colab_endpoint(&client, COLAB_CCU_INFO_URL, &current.access_token, true).await
+        {
+            Ok((200..=299, body)) => {
+                return (
+                    current,
+                    parse_colab_response_text(&body, "colab_oauth", &checked_at),
+                );
+            }
+            Ok((401, _)) if attempt == 0 && !did_refresh && has_refresh_token => {
+                did_refresh = true;
+                match refresh_oauth_tokens(&client, "colab", &p, &current).await {
+                    Ok(updated) => {
+                        current = updated;
+                        continue;
+                    }
+                    Err(e) => return (current, Err(e)),
+                }
+            }
+            Ok((401, _)) => {
+                return (
+                    current,
+                    Err("Colab OAuth 凭据已失效（HTTP 401），请重新授权".to_string()),
+                );
+            }
+            Ok((code, _)) => {
+                return (
+                    current,
+                    Err(if last_err.is_empty() {
+                        format!("Colab ccu-info 返回 HTTP {}", code)
+                    } else {
+                        format!("{}；回退 ccu-info 返回 HTTP {}", last_err, code)
+                    }),
+                );
+            }
+            Err(e) => return (current, Err(e)),
+        }
     }
+
+    (
+        current,
+        Err("Colab OAuth 凭据已失效（HTTP 401），请重新授权".to_string()),
+    )
 }
 
 /// 通过 Colab OAuth 令牌纯后台静默查询剩余计算单元

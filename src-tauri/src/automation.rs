@@ -133,7 +133,7 @@ struct AutomationHumanRequiredEvent {
     current_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct EffectiveJobConfig {
     mode: String,
     concurrency: u32,
@@ -154,6 +154,33 @@ struct EffectiveJobConfig {
     circuit_breaker_threshold: usize,
 }
 
+impl std::fmt::Debug for EffectiveJobConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveJobConfig")
+            .field("mode", &self.mode)
+            .field("concurrency", &self.concurrency)
+            .field("stagger_ms", &self.stagger_ms)
+            .field("item_delay_ms", &self.item_delay_ms)
+            .field("human_timeout_sec", &self.human_timeout_sec)
+            .field("max_waiting_human", &self.max_waiting_human)
+            .field("close_browser_after_login", &self.close_browser_after_login)
+            .field("enable_preflight", &self.enable_preflight)
+            .field("enable_membership_scan", &self.enable_membership_scan)
+            .field("skip_already_logged_in", &self.skip_already_logged_in)
+            .field("force_recheck", &self.force_recheck)
+            .field("rotate_password", &self.rotate_password)
+            .field("rotate_totp", &self.rotate_totp)
+            .field("password_mode", &self.password_mode)
+            .field(
+                "custom_password",
+                &self.custom_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("password_length", &self.password_length)
+            .field("circuit_breaker_threshold", &self.circuit_breaker_threshold)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct ActiveItemRuntime {
     pid: Option<u32>,
@@ -162,16 +189,21 @@ struct ActiveItemRuntime {
     skip_requested: Arc<AtomicBool>,
 }
 
+struct BreakerState {
+    epoch: usize,
+    consecutive_risk_failures: usize,
+}
+
 struct AutomationInner {
     job: Mutex<Option<AutomationJobSnapshot>>,
     job_running: AtomicBool,
     paused: AtomicBool,
     stopping: AtomicBool,
-    breaker_epoch: AtomicUsize,
-    consecutive_risk_failures: AtomicUsize,
+    breaker: Mutex<BreakerState>,
     active_items: Mutex<HashMap<i64, ActiveItemRuntime>>,
 }
 
+#[derive(Clone)]
 pub struct BrowserAutomationManager {
     inner: Arc<AutomationInner>,
 }
@@ -184,8 +216,10 @@ impl BrowserAutomationManager {
                 job_running: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
-                breaker_epoch: AtomicUsize::new(0),
-                consecutive_risk_failures: AtomicUsize::new(0),
+                breaker: Mutex::new(BreakerState {
+                    epoch: 0,
+                    consecutive_risk_failures: 0,
+                }),
                 active_items: Mutex::new(HashMap::new()),
             }),
         }
@@ -309,21 +343,6 @@ impl BrowserAutomationManager {
             }
         };
 
-        self.inner.paused.store(false, Ordering::SeqCst);
-        self.inner.stopping.store(false, Ordering::SeqCst);
-        self.inner.breaker_epoch.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .consecutive_risk_failures
-            .store(0, Ordering::SeqCst);
-        {
-            let mut active = self
-                .inner
-                .active_items
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            active.clear();
-        }
-
         let job_id = uuid::Uuid::new_v4().to_string();
         let started_at = Utc::now().to_rfc3339();
         let items: Vec<AutomationItemSnapshot> = target_accounts
@@ -364,7 +383,18 @@ impl BrowserAutomationManager {
         recompute_job_counts(&mut initial_snapshot);
 
         {
+            let mut active = self
+                .inner
+                .active_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.clear();
+        }
+        {
             let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.paused.store(false, Ordering::SeqCst);
+            self.inner.stopping.store(false, Ordering::SeqCst);
+            advance_breaker_epoch(&self.inner);
             *guard = Some(initial_snapshot.clone());
         }
         emit_job_updated(&app, &initial_snapshot);
@@ -379,11 +409,11 @@ impl BrowserAutomationManager {
     }
 
     pub fn pause_job(&self, app: &AppHandle) -> Option<AutomationJobSnapshot> {
-        self.inner.paused.store(true, Ordering::SeqCst);
         let updated = {
             let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut job) = *guard {
                 if job.status == "running" {
+                    self.inner.paused.store(true, Ordering::SeqCst);
                     job.status = "paused".to_string();
                 }
                 Some(job.clone())
@@ -398,19 +428,16 @@ impl BrowserAutomationManager {
     }
 
     pub fn resume_job(&self, app: &AppHandle) -> Option<AutomationJobSnapshot> {
-        self.inner.breaker_epoch.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .consecutive_risk_failures
-            .store(0, Ordering::SeqCst);
-        self.inner.paused.store(false, Ordering::SeqCst);
         let updated = {
             let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut job) = *guard {
                 if job.status == "paused" && !self.inner.stopping.load(Ordering::SeqCst) {
+                    advance_breaker_epoch(&self.inner);
+                    self.inner.paused.store(false, Ordering::SeqCst);
                     job.status = "running".to_string();
+                    job.pause_reason = None;
+                    job.pause_message = None;
                 }
-                job.pause_reason = None;
-                job.pause_message = None;
                 Some(job.clone())
             } else {
                 None
@@ -423,23 +450,25 @@ impl BrowserAutomationManager {
     }
 
     pub fn stop_job(&self, app: &AppHandle) -> Option<AutomationJobSnapshot> {
-        self.inner.stopping.store(true, Ordering::SeqCst);
-        self.inner.paused.store(false, Ordering::SeqCst);
-        cancel_all_active_controls(&self.inner);
-
-        let updated = {
+        let (should_cancel, updated) = {
             let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut job) = *guard {
-                if matches!(job.status.as_str(), "running" | "paused") {
+                let active_job = matches!(job.status.as_str(), "running" | "paused");
+                if active_job {
+                    self.inner.stopping.store(true, Ordering::SeqCst);
+                    self.inner.paused.store(false, Ordering::SeqCst);
                     job.status = "stopping".to_string();
+                    job.pause_reason = None;
+                    job.pause_message = None;
                 }
-                job.pause_reason = None;
-                job.pause_message = None;
-                Some(job.clone())
+                (active_job || job.status == "stopping", Some(job.clone()))
             } else {
-                None
+                (false, None)
             }
         };
+        if should_cancel {
+            cancel_all_active_controls(&self.inner);
+        }
         if let Some(ref snap) = updated {
             emit_job_updated(app, snap);
         }
@@ -447,8 +476,18 @@ impl BrowserAutomationManager {
     }
 
     pub fn stop_all_sync(&self) {
-        self.inner.stopping.store(true, Ordering::SeqCst);
-        self.inner.paused.store(false, Ordering::SeqCst);
+        {
+            let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.stopping.store(true, Ordering::SeqCst);
+            self.inner.paused.store(false, Ordering::SeqCst);
+            if let Some(ref mut job) = *guard {
+                if matches!(job.status.as_str(), "running" | "paused") {
+                    job.status = "stopping".to_string();
+                    job.pause_reason = None;
+                    job.pause_message = None;
+                }
+            }
+        }
         cancel_all_active_controls(&self.inner);
     }
 
@@ -608,11 +647,21 @@ fn is_running_item_status(status: &str) -> bool {
     )
 }
 
+fn current_breaker_epoch(inner: &AutomationInner) -> usize {
+    let breaker = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+    breaker.epoch
+}
+
+fn advance_breaker_epoch(inner: &AutomationInner) {
+    let mut breaker = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+    breaker.epoch = breaker.epoch.wrapping_add(1);
+    breaker.consecutive_risk_failures = 0;
+}
+
 fn reset_risk_streak(inner: &AutomationInner, item_breaker_epoch: usize) {
-    if inner.breaker_epoch.load(Ordering::SeqCst) == item_breaker_epoch {
-        inner
-            .consecutive_risk_failures
-            .store(0, Ordering::SeqCst);
+    let mut breaker = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+    if breaker.epoch == item_breaker_epoch {
+        breaker.consecutive_risk_failures = 0;
     }
 }
 
@@ -624,16 +673,14 @@ fn record_risk_signal_and_maybe_trip_breaker(
     item_breaker_epoch: usize,
     reason_label: &str,
 ) {
-    if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
-        return;
-    }
-    let count = inner
-        .consecutive_risk_failures
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
-    if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
-        return;
-    }
+    let count = {
+        let mut breaker = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        if breaker.epoch != item_breaker_epoch {
+            return;
+        }
+        breaker.consecutive_risk_failures = breaker.consecutive_risk_failures.saturating_add(1);
+        breaker.consecutive_risk_failures
+    };
     let threshold = config.circuit_breaker_threshold;
     if threshold == 0 || count < threshold {
         return;
@@ -644,11 +691,16 @@ fn record_risk_signal_and_maybe_trip_breaker(
 
     let snapshot_to_emit = {
         let mut guard = inner.job.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
+        let epoch_matches = {
+            let breaker = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            breaker.epoch == item_breaker_epoch
+        };
+        if !epoch_matches {
             None
         } else if let Some(ref mut job) = *guard {
             if job.job_id == job_id
                 && job.total >= threshold
+                && job.pending > 0
                 && job.status == "running"
                 && !inner.stopping.load(Ordering::SeqCst)
                 && inner
@@ -817,19 +869,25 @@ fn current_waiting_human_count(inner: &AutomationInner, job_id: &str) -> usize {
     }
 }
 
-async fn sleep_interruptible(total: Duration, stopping: &AtomicBool) -> bool {
+async fn sleep_interruptible(
+    total: Duration,
+    stopping: &AtomicBool,
+    cursor: &AtomicUsize,
+    total_accounts: usize,
+) -> bool {
     if total.is_zero() {
-        return !stopping.load(Ordering::SeqCst);
+        return !stopping.load(Ordering::SeqCst)
+            && cursor.load(Ordering::SeqCst) < total_accounts;
     }
     let deadline = Instant::now() + total;
     while Instant::now() < deadline {
-        if stopping.load(Ordering::SeqCst) {
+        if stopping.load(Ordering::SeqCst) || cursor.load(Ordering::SeqCst) >= total_accounts {
             return false;
         }
         let remain = deadline.saturating_duration_since(Instant::now());
         sleep(remain.min(Duration::from_millis(120))).await;
     }
-    !stopping.load(Ordering::SeqCst)
+    !stopping.load(Ordering::SeqCst) && cursor.load(Ordering::SeqCst) < total_accounts
 }
 
 fn compute_jittered_delay(base_ms: u64) -> Duration {
@@ -867,58 +925,91 @@ async fn run_scheduler_loop(
         let accounts_w = accounts_arc.clone();
 
         handles.push(tauri::async_runtime::spawn(async move {
+            let total_accounts = accounts_w.len();
             // 错峰启动
             if worker_idx > 0 && config_w.stagger_ms > 0 {
                 let stagger = Duration::from_millis(
                     config_w.stagger_ms.saturating_mul(worker_idx as u64),
                 );
-                if !sleep_interruptible(stagger, &inner_w.stopping).await {
+                if !sleep_interruptible(stagger, &inner_w.stopping, &cursor_w, total_accounts).await
+                {
                     return;
                 }
             }
 
             let mut handled_any = false;
             loop {
-                if inner_w.stopping.load(Ordering::SeqCst) {
+                if inner_w.stopping.load(Ordering::SeqCst)
+                    || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                {
                     break;
                 }
 
                 // 暂停门控
                 while inner_w.paused.load(Ordering::SeqCst) {
-                    if inner_w.stopping.load(Ordering::SeqCst) {
+                    if inner_w.stopping.load(Ordering::SeqCst)
+                        || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                    {
                         return;
                     }
                     sleep(Duration::from_millis(250)).await;
                 }
 
+                if inner_w.stopping.load(Ordering::SeqCst)
+                    || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                {
+                    break;
+                }
+
                 // 人工待处理上限门控（仅浏览器模式生效）
                 if config_w.mode != "probe_fast_oauth" {
+                    let mut paused_during_wait = false;
                     while current_waiting_human_count(&inner_w, &job_id_w)
                         >= config_w.max_waiting_human as usize
                     {
-                        if inner_w.stopping.load(Ordering::SeqCst) {
+                        if inner_w.stopping.load(Ordering::SeqCst)
+                            || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                        {
                             return;
                         }
+                        if inner_w.paused.load(Ordering::SeqCst) {
+                            paused_during_wait = true;
+                            break;
+                        }
                         sleep(Duration::from_millis(300)).await;
+                    }
+                    if paused_during_wait {
+                        continue;
                     }
                 }
 
                 // 同 worker 项间随机抖动节流（±25%）
                 if handled_any && config_w.item_delay_ms > 0 {
+                    if cursor_w.load(Ordering::SeqCst) >= total_accounts {
+                        break;
+                    }
                     let delay = compute_jittered_delay(config_w.item_delay_ms);
-                    if !sleep_interruptible(delay, &inner_w.stopping).await {
+                    if !sleep_interruptible(delay, &inner_w.stopping, &cursor_w, total_accounts)
+                        .await
+                    {
                         break;
                     }
-                    // 节流睡醒后再复查一次暂停与停止
-                    while inner_w.paused.load(Ordering::SeqCst) {
-                        if inner_w.stopping.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        sleep(Duration::from_millis(250)).await;
-                    }
-                    if inner_w.stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
+                }
+
+                // 派发前统一复查停止 / 耗尽 / 暂停 / 待人工上限，避免刚离开门控就被暂停或熔断时多拉起一个窗口
+                if inner_w.stopping.load(Ordering::SeqCst)
+                    || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                {
+                    break;
+                }
+                if inner_w.paused.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if config_w.mode != "probe_fast_oauth"
+                    && current_waiting_human_count(&inner_w, &job_id_w)
+                        >= config_w.max_waiting_human as usize
+                {
+                    continue;
                 }
 
                 let idx = cursor_w.fetch_add(1, Ordering::SeqCst);
@@ -936,24 +1027,35 @@ async fn run_scheduler_loop(
         let _ = h.await;
     }
 
-    // 全部 worker 结束，收尾剩余 pending -> cancelled 并发布最终快照
+    // 全部 worker 结束，收尾剩余 pending / 异常遗留运行态并在持有 job 锁期间同步复位控制标志
     {
         let mut active = inner.active_items.lock().unwrap_or_else(|e| e.into_inner());
         active.clear();
     }
-    let was_stopping = inner.stopping.load(Ordering::SeqCst);
     let finished_at = Utc::now().to_rfc3339();
     let final_snapshot = {
         let mut guard = inner.job.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut job) = *guard {
+        let was_stopping = inner.stopping.load(Ordering::SeqCst);
+        let snap = if let Some(ref mut job) = *guard {
             if job.job_id == job_id {
                 for item in &mut job.items {
                     if item.status == "pending" {
                         item.status = "cancelled".to_string();
                         item.step = "cancelled".to_string();
                         item.message = Some("任务已停止，未执行".to_string());
+                        item.human_reason = None;
                         item.finished_at = Some(finished_at.clone());
                         item.window_open = false;
+                    } else if is_running_item_status(&item.status)
+                        || item.status == "waiting_human"
+                    {
+                        item.status = "failed".to_string();
+                        item.step = "worker_aborted".to_string();
+                        item.human_reason = None;
+                        item.message = Some("执行工作线程异常退出，任务项已终止".to_string());
+                        item.finished_at = Some(finished_at.clone());
+                        item.window_open = false;
+                        push_item_log(item, "执行工作线程异常退出，任务项已自动标记为失败");
                     }
                 }
                 recompute_job_counts(job);
@@ -971,11 +1073,12 @@ async fn run_scheduler_loop(
             }
         } else {
             None
-        }
+        };
+        inner.paused.store(false, Ordering::SeqCst);
+        inner.stopping.store(false, Ordering::SeqCst);
+        snap
     };
 
-    inner.paused.store(false, Ordering::SeqCst);
-    inner.stopping.store(false, Ordering::SeqCst);
     inner.job_running.store(false, Ordering::SeqCst);
 
     if let Some(snap) = final_snapshot {
@@ -1265,6 +1368,8 @@ async fn execute_automation_item(
                 gemini_override.as_ref(),
                 colab_tokens_opt,
                 colab_override.as_ref(),
+                &control,
+                &skip_requested,
             )
             .await;
         }
@@ -1512,6 +1617,8 @@ async fn execute_probe_fast_oauth(
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
     colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
+    control: &LoginControl,
+    skip_requested: &AtomicBool,
 ) {
     if gemini_tokens_opt.is_none() && colab_tokens_opt.is_none() {
         let now = Utc::now().to_rfc3339();
@@ -1539,55 +1646,14 @@ async fn execute_probe_fast_oauth(
     let mut errors: Vec<String> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
 
-    if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
-        if tokens.email.is_none() {
-            tokens.email = Some(email.to_string());
-        }
-        update_item_state(
-            app,
-            inner,
-            job_id,
-            account_id,
-            None,
-            None,
-            false,
-            false,
-            |it| {
-                it.status = "probing_antigravity".to_string();
-                it.step = "probing_antigravity".to_string();
-                it.message = Some("正在通过 Gemini OAuth 探测权益与反重力健康度...".to_string());
-                push_item_log(it, "开始纯 OAuth 探测反重力与四档权益");
-            },
-        );
-
-        let force_refresh = should_force_refresh_antigravity_token(
-            config.force_recheck,
-            prev_antigravity_status,
-        );
-        let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
-            tokens,
-            gemini_override,
-            force_refresh,
-            config.enable_preflight,
-        )
-        .await;
-
-        let persist_res = {
-            let conn = db.0.lock().map_err(|e| e.to_string());
-            match conn {
-                Ok(conn) => persist_antigravity_probe_if_consistent(
-                    &conn,
-                    account_id,
-                    email,
-                    inherited_sub_id,
-                    &updated_tokens,
-                    &outcome,
-                ),
-                Err(e) => Err(e),
+    if !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
+        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+            if tokens.email.is_none() {
+                tokens.email = Some(email.to_string());
             }
-        };
-
-        if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
             update_item_state(
                 app,
                 inner,
@@ -1598,25 +1664,74 @@ async fn execute_probe_fast_oauth(
                 false,
                 false,
                 |it| {
-                    push_item_log(it, &detail_log);
+                    it.status = "probing_antigravity".to_string();
+                    it.step = "probing_antigravity".to_string();
+                    it.message = Some("正在通过 Gemini OAuth 探测权益与反重力健康度...".to_string());
+                    push_item_log(it, "开始纯 OAuth 探测反重力与四档权益");
                 },
             );
-        }
 
-        match persist_res {
-            Ok(Some(warn)) => summary_parts.push(warn),
-            Ok(None) => {
-                if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
-                    errors.push(fail_msg);
-                } else {
-                    summary_parts.push(format_antigravity_probe_note(&outcome));
+            let force_refresh = should_force_refresh_antigravity_token(
+                config.force_recheck,
+                prev_antigravity_status,
+            );
+            let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
+                tokens,
+                gemini_override,
+                force_refresh,
+                config.enable_preflight,
+            )
+            .await;
+
+            let persist_res = {
+                let conn = db.0.lock().map_err(|e| e.to_string());
+                match conn {
+                    Ok(conn) => persist_antigravity_probe_if_consistent(
+                        &conn,
+                        account_id,
+                        email,
+                        inherited_sub_id,
+                        &updated_tokens,
+                        &outcome,
+                    ),
+                    Err(e) => Err(e),
                 }
+            };
+
+            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        push_item_log(it, &detail_log);
+                    },
+                );
             }
-            Err(err) => errors.push(err),
+
+            match persist_res {
+                Ok(Some(warn)) => summary_parts.push(warn),
+                Ok(None) => {
+                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                        errors.push(fail_msg);
+                    } else {
+                        summary_parts.push(format_antigravity_probe_note(&outcome));
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
         }
     }
 
-    if !inner.stopping.load(Ordering::SeqCst) {
+    if !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
         if let Some(tokens) = colab_tokens_opt {
             update_item_state(
                 app,
@@ -1693,14 +1808,20 @@ async fn execute_probe_fast_oauth(
 
     let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
     let finished_at = Utc::now().to_rfc3339();
-    let final_status = if inner.stopping.load(Ordering::SeqCst) {
+    let skip_now = skip_requested.load(Ordering::SeqCst);
+    let stopping_now = inner.stopping.load(Ordering::SeqCst);
+    let final_status = if skip_now {
+        "skipped"
+    } else if stopping_now || control.is_cancelled() {
         "cancelled"
     } else if errors.is_empty() {
         "succeeded"
     } else {
         "failed"
     };
-    let final_msg = if final_status == "cancelled" {
+    let final_msg = if final_status == "skipped" {
+        "用户已跳过该账号".to_string()
+    } else if final_status == "cancelled" {
         "任务已停止".to_string()
     } else if !errors.is_empty() {
         errors.join("；")
@@ -1766,6 +1887,29 @@ async fn execute_login_only(
     control: &LoginControl,
     skip_requested: &AtomicBool,
 ) {
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            None,
+            None,
+            false,
+            false,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
     update_item_state(
         app,
         inner,
@@ -1817,6 +1961,31 @@ async fn execute_login_only(
     };
 
     register_active_item_pid(inner, account_id, managed_proc.pid());
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(None).await;
+        clear_active_item_pid(inner, account_id);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            None,
+            None,
+            false,
+            true,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
     update_item_state(
         app,
         inner,
@@ -1832,12 +2001,25 @@ async fn execute_login_only(
         },
     );
 
-    let cdp_client = match connect_and_prepare_cdp(managed_proc.cdp_port()).await {
+    let cdp_client = match connect_and_prepare_cdp(
+        managed_proc.cdp_port(),
+        inner,
+        skip_requested,
+        control,
+    )
+    .await
+    {
         Ok(c) => c,
         Err(err) => {
             managed_proc.close_gracefully(None).await;
             clear_active_item_pid(inner, account_id);
             let now = Utc::now().to_rfc3339();
+            let (st, step, msg) =
+                if let Some((abort_st, abort_msg)) = check_abort_reason(inner, skip_requested, control) {
+                    (abort_st.to_string(), abort_st.to_string(), abort_msg.to_string())
+                } else {
+                    ("failed".to_string(), "cdp_failed".to_string(), err)
+                };
             update_item_state(
                 app,
                 inner,
@@ -1848,17 +2030,42 @@ async fn execute_login_only(
                 false,
                 true,
                 |it| {
-                    it.status = "failed".to_string();
-                    it.step = "cdp_failed".to_string();
-                    it.message = Some(err.clone());
+                    it.status = st;
+                    it.step = step;
+                    it.message = Some(msg.clone());
                     it.finished_at = Some(now);
                     it.window_open = false;
-                    push_item_log(it, &err);
+                    push_item_log(it, &msg);
                 },
             );
             return;
         }
     };
+
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(Some(&cdp_client)).await;
+        clear_active_item_pid(inner, account_id);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            None,
+            None,
+            false,
+            true,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
 
     update_item_state(
         app,
@@ -2007,8 +2214,13 @@ async fn execute_login_only(
                 }
                 "manual_action_needed" => {
                     save_login_status_short_lock(db, account_id, email, "needs_human");
-                    managed_proc.set_keep_open(true);
-                    final_window_open = true;
+                    if outcome.step == "browser_not_secure" {
+                        managed_proc.close_gracefully(Some(&cdp_client)).await;
+                        clear_active_item_pid(inner, account_id);
+                    } else {
+                        managed_proc.set_keep_open(true);
+                        final_window_open = true;
+                    }
                     ("failed".to_string(), outcome.step, outcome.message)
                 }
                 "terminal_failed" => {
@@ -2314,15 +2526,10 @@ async fn execute_full_probe(
         return;
     }
 
-    if inner.stopping.load(Ordering::SeqCst) || skip_requested.load(Ordering::SeqCst) {
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
         let (probe, account, status_synced) =
             read_final_account_and_probe(db, account_id, old_status);
         let finished_at = Utc::now().to_rfc3339();
-        let st = if skip_requested.load(Ordering::SeqCst) {
-            "skipped"
-        } else {
-            "cancelled"
-        };
         update_item_state(
             app,
             inner,
@@ -2335,13 +2542,10 @@ async fn execute_full_probe(
             |it| {
                 it.status = st.to_string();
                 it.step = st.to_string();
-                it.message = Some(if st == "skipped" {
-                    "用户已跳过该账号".to_string()
-                } else {
-                    "任务已停止".to_string()
-                });
+                it.message = Some(msg.to_string());
                 it.finished_at = Some(finished_at);
                 it.window_open = false;
+                push_item_log(it, msg);
             },
         );
         return;
@@ -2402,6 +2606,33 @@ async fn execute_full_probe(
 
     let cdp_port = managed_proc.cdp_port();
     register_active_item_pid(inner, account_id, managed_proc.pid());
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(None).await;
+        clear_active_item_pid(inner, account_id);
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            true,
+            |it| {
+                it.status = st.to_string();
+                it.step = st.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
     update_item_state(
         app,
         inner,
@@ -2417,7 +2648,7 @@ async fn execute_full_probe(
         },
     );
 
-    let cdp_client = match connect_and_prepare_cdp(cdp_port).await {
+    let cdp_client = match connect_and_prepare_cdp(cdp_port, inner, skip_requested, control).await {
         Ok(c) => c,
         Err(err) => {
             managed_proc.close_gracefully(None).await;
@@ -2425,6 +2656,12 @@ async fn execute_full_probe(
             let (probe, account, status_synced) =
                 read_final_account_and_probe(db, account_id, old_status);
             let now = Utc::now().to_rfc3339();
+            let (st, step, msg) =
+                if let Some((abort_st, abort_msg)) = check_abort_reason(inner, skip_requested, control) {
+                    (abort_st.to_string(), abort_st.to_string(), abort_msg.to_string())
+                } else {
+                    ("failed".to_string(), "cdp_failed".to_string(), err)
+                };
             update_item_state(
                 app,
                 inner,
@@ -2435,17 +2672,44 @@ async fn execute_full_probe(
                 status_synced,
                 true,
                 |it| {
-                    it.status = "failed".to_string();
-                    it.step = "cdp_failed".to_string();
-                    it.message = Some(err.clone());
+                    it.status = st;
+                    it.step = step;
+                    it.message = Some(msg.clone());
                     it.finished_at = Some(now);
                     it.window_open = false;
-                    push_item_log(it, &err);
+                    push_item_log(it, &msg);
                 },
             );
             return;
         }
     };
+
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(Some(&cdp_client)).await;
+        clear_active_item_pid(inner, account_id);
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            true,
+            |it| {
+                it.status = st.to_string();
+                it.step = st.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
 
     let human_timeout = Duration::from_secs(config.human_timeout_sec);
     let mut keep_window_open_for_human = false;
@@ -2588,7 +2852,7 @@ async fn execute_full_probe(
                 }
                 "manual_action_needed" => {
                     save_login_status_short_lock(db, account_id, email, "needs_human");
-                    keep_window_open_for_human = true;
+                    keep_window_open_for_human = outcome.step != "browser_not_secure";
                     aborted_status = Some(("failed", outcome.step, outcome.message));
                     None
                 }
@@ -2740,7 +3004,7 @@ async fn execute_full_probe(
                             .await
                         }
                         Ok(outcome) if outcome.status == "manual_action_needed" => {
-                            keep_window_open_for_human = true;
+                            keep_window_open_for_human = outcome.step != "browser_not_secure";
                             aborted_status = Some(("failed", outcome.step, outcome.message));
                             Err(String::new())
                         }
@@ -3186,7 +3450,32 @@ async fn execute_rotate_security(
     control: &LoginControl,
     skip_requested: &AtomicBool,
 ) {
-    let item_breaker_epoch = inner.breaker_epoch.load(Ordering::SeqCst);
+    let item_breaker_epoch = current_breaker_epoch(inner);
+
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = st.to_string();
+                it.step = st.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
 
     // ─── 阶段 1：启动独立浏览器 + 登录与防串号核验 ──────────────────
     update_item_state(
@@ -3242,6 +3531,33 @@ async fn execute_rotate_security(
     };
 
     register_active_item_pid(inner, account_id, managed_proc.pid());
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(None).await;
+        clear_active_item_pid(inner, account_id);
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            true,
+            |it| {
+                it.status = st.to_string();
+                it.step = st.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
     update_item_state(
         app,
         inner,
@@ -3257,7 +3573,14 @@ async fn execute_rotate_security(
         },
     );
 
-    let cdp_client = match connect_and_prepare_cdp(managed_proc.cdp_port()).await {
+    let cdp_client = match connect_and_prepare_cdp(
+        managed_proc.cdp_port(),
+        inner,
+        skip_requested,
+        control,
+    )
+    .await
+    {
         Ok(c) => c,
         Err(err) => {
             managed_proc.close_gracefully(None).await;
@@ -3265,6 +3588,12 @@ async fn execute_rotate_security(
             let (probe, account, status_synced) =
                 read_final_account_and_probe(db, account_id, old_status);
             let now = Utc::now().to_rfc3339();
+            let (st, step, msg) =
+                if let Some((abort_st, abort_msg)) = check_abort_reason(inner, skip_requested, control) {
+                    (abort_st.to_string(), abort_st.to_string(), abort_msg.to_string())
+                } else {
+                    ("failed".to_string(), "cdp_failed".to_string(), err)
+                };
             update_item_state(
                 app,
                 inner,
@@ -3275,17 +3604,44 @@ async fn execute_rotate_security(
                 status_synced,
                 true,
                 |it| {
-                    it.status = "failed".to_string();
-                    it.step = "cdp_failed".to_string();
-                    it.message = Some(err.clone());
+                    it.status = st;
+                    it.step = step;
+                    it.message = Some(msg.clone());
                     it.finished_at = Some(now);
                     it.window_open = false;
-                    push_item_log(it, &err);
+                    push_item_log(it, &msg);
                 },
             );
             return;
         }
     };
+
+    if let Some((st, msg)) = check_abort_reason(inner, skip_requested, control) {
+        managed_proc.close_gracefully(Some(&cdp_client)).await;
+        clear_active_item_pid(inner, account_id);
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            true,
+            |it| {
+                it.status = st.to_string();
+                it.step = st.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
 
     let human_timeout = Duration::from_secs(config.human_timeout_sec);
     let mut keep_window_open_for_human = false;
@@ -3953,7 +4309,7 @@ async fn execute_rotate_security(
                     } else {
                         format!("2FA 更换被风控中断：{}", message)
                     };
-                    errors.push(msg);
+                    aborted_status = Some(("failed", reason_code, msg));
                 }
                 Ok(SecurityRotateStepOutcome::Ambiguous {
                     candidate_value,
@@ -4011,18 +4367,19 @@ async fn execute_rotate_security(
                             push_item_log(it, &format!("2FA 更换已取消：{}", msg));
                         },
                     );
-                    if password_rotated {
-                        errors.push(format!("密码已修改并保存；2FA 更换已取消：{}", msg));
+                    let cancel_status = if skip_requested.load(Ordering::SeqCst) {
+                        "skipped"
                     } else {
+                        "cancelled"
+                    };
+                    if password_rotated {
                         aborted_status = Some((
-                            if skip_requested.load(Ordering::SeqCst) {
-                                "skipped"
-                            } else {
-                                "cancelled"
-                            },
-                            "cancelled".to_string(),
-                            msg,
+                            cancel_status,
+                            "partial_rotated_totp_cancelled".to_string(),
+                            format!("密码已修改并保存；2FA 更换已取消：{}", msg),
                         ));
+                    } else {
+                        aborted_status = Some((cancel_status, cancel_status.to_string(), msg));
                     }
                 }
                 Ok(SecurityRotateStepOutcome::Failed {
@@ -4051,9 +4408,52 @@ async fn execute_rotate_security(
         }
     }
 
-    // ─── 阶段 4：风控熔断结算 + 关窗/留窗 + 终态广播 ─────────────────
+    // ─── 阶段 4：终态计算 + 风控熔断结算 + 关窗/留窗 + 终态广播 ──────
     let skip_now = skip_requested.load(Ordering::SeqCst);
     let stopping_now = inner.stopping.load(Ordering::SeqCst);
+
+    let (final_status, final_step, final_msg) = if let Some((st, step, msg)) = aborted_status {
+        (st.to_string(), step, msg)
+    } else if skip_now {
+        let (step, msg) = if password_rotated {
+            let detail = if !errors.is_empty() {
+                format!("密码已修改并保存；用户已跳过后续步骤（{}）", errors.join("；"))
+            } else {
+                "密码已修改并保存；用户已跳过后续步骤".to_string()
+            };
+            ("partial_rotated_totp_cancelled".to_string(), detail)
+        } else {
+            ("skipped".to_string(), "用户已跳过该账号".to_string())
+        };
+        ("skipped".to_string(), step, msg)
+    } else if stopping_now {
+        let (step, msg) = if password_rotated {
+            let detail = if !errors.is_empty() {
+                format!("密码已修改并保存；任务已停止（{}）", errors.join("；"))
+            } else {
+                "密码已修改并保存；任务已停止".to_string()
+            };
+            ("partial_rotated_totp_cancelled".to_string(), detail)
+        } else {
+            ("cancelled".to_string(), "任务已停止".to_string())
+        };
+        ("cancelled".to_string(), step, msg)
+    } else if errors.is_empty() {
+        let msg = if notes.is_empty() {
+            "安全凭据轮换完成".to_string()
+        } else {
+            format!("安全轮换完成（{}）", notes.join(" · "))
+        };
+        ("succeeded".to_string(), "succeeded".to_string(), msg)
+    } else {
+        let step = if password_rotated {
+            "partial_rotated_totp_failed".to_string()
+        } else {
+            "rotate_error".to_string()
+        };
+        let msg = errors.join("；");
+        ("failed".to_string(), step, msg)
+    };
 
     if let Some(reason_label) = risk_signal_label {
         record_risk_signal_and_maybe_trip_breaker(
@@ -4064,16 +4464,13 @@ async fn execute_rotate_security(
             item_breaker_epoch,
             reason_label,
         );
-    } else {
+    } else if final_status == "succeeded" {
         reset_risk_streak(inner, item_breaker_epoch);
     }
 
     let should_keep_by_config = !keep_window_open_for_human
         && !config.close_browser_after_login
-        && aborted_status.is_none()
-        && errors.is_empty()
-        && !skip_now
-        && !stopping_now
+        && final_status == "succeeded"
         && verified_email_opt.is_some();
     let final_window_open = if keep_window_open_for_human || should_keep_by_config {
         if should_keep_by_config && !keep_window_open_for_human {
@@ -4089,34 +4486,6 @@ async fn execute_rotate_security(
 
     let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
     let finished_at = Utc::now().to_rfc3339();
-
-    let (final_status, final_step, final_msg) = if let Some((st, step, msg)) = aborted_status {
-        (st.to_string(), step, msg)
-    } else if skip_now {
-        let msg = if password_rotated {
-            "密码已修改并保存；用户已跳过后续步骤".to_string()
-        } else {
-            "用户已跳过该账号".to_string()
-        };
-        ("skipped".to_string(), "skipped".to_string(), msg)
-    } else if stopping_now {
-        let msg = if password_rotated {
-            "密码已修改并保存；任务已停止".to_string()
-        } else {
-            "任务已停止".to_string()
-        };
-        ("cancelled".to_string(), "cancelled".to_string(), msg)
-    } else if errors.is_empty() {
-        let msg = if notes.is_empty() {
-            "安全凭据轮换完成".to_string()
-        } else {
-            format!("安全轮换完成（{}）", notes.join(" · "))
-        };
-        ("succeeded".to_string(), "succeeded".to_string(), msg)
-    } else {
-        let msg = errors.join("；");
-        ("failed".to_string(), "rotate_error".to_string(), msg)
-    };
 
     update_item_state(
         app,
@@ -4142,9 +4511,53 @@ async fn execute_rotate_security(
     );
 }
 
-async fn connect_and_prepare_cdp(cdp_port: u16) -> Result<CdpClient, String> {
-    let ws_url = cdp::wait_for_cdp_page_ws(cdp_port, CDP_WS_CONNECT_TIMEOUT).await?;
+fn check_abort_reason(
+    inner: &AutomationInner,
+    skip_requested: &AtomicBool,
+    control: &LoginControl,
+) -> Option<(&'static str, &'static str)> {
+    if skip_requested.load(Ordering::SeqCst) {
+        Some(("skipped", "用户已跳过该账号"))
+    } else if inner.stopping.load(Ordering::SeqCst) || control.is_cancelled() {
+        Some(("cancelled", "任务已停止"))
+    } else {
+        None
+    }
+}
+
+async fn connect_and_prepare_cdp(
+    cdp_port: u16,
+    inner: &AutomationInner,
+    skip_requested: &AtomicBool,
+    control: &LoginControl,
+) -> Result<CdpClient, String> {
+    let deadline = Instant::now() + CDP_WS_CONNECT_TIMEOUT;
+    let ws_url = loop {
+        if let Some((_, msg)) = check_abort_reason(inner, skip_requested, control) {
+            return Err(msg.to_string());
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(format!("等待浏览器 CDP 页面接口就绪超时（端口 {}）", cdp_port));
+        }
+        let slice = remain.min(Duration::from_millis(300));
+        match cdp::wait_for_cdp_page_ws(cdp_port, slice).await {
+            Ok(url) => break url,
+            Err(_) => {
+                if let Some((_, msg)) = check_abort_reason(inner, skip_requested, control) {
+                    return Err(msg.to_string());
+                }
+            }
+        }
+    };
+
+    if let Some((_, msg)) = check_abort_reason(inner, skip_requested, control) {
+        return Err(msg.to_string());
+    }
     let cdp_client = CdpClient::connect(&ws_url).await?;
+    if let Some((_, msg)) = check_abort_reason(inner, skip_requested, control) {
+        return Err(msg.to_string());
+    }
     cdp_client.apply_anti_detection().await?;
     Ok(cdp_client)
 }

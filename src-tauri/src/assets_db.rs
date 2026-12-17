@@ -318,18 +318,43 @@ pub fn restore_asset_tables_in_tx(
             continue;
         }
         let cols_sql = common.join(", ");
+        let select_exprs_sql = common
+            .iter()
+            .map(|col| {
+                let col_lower = col.to_ascii_lowercase();
+                let parent_table = match (*table, col_lower.as_str()) {
+                    ("ai_subscriptions", "google_account_id") => Some("accounts"),
+                    ("ai_subscriptions", "payment_card_id") => Some("payment_cards"),
+                    ("domains", "cf_connection_id") => Some("cloudflare_connections"),
+                    ("domains", "server_id") => Some("servers"),
+                    _ => None,
+                };
+                if let Some(parent) = parent_table {
+                    format!(
+                        "CASE WHEN {col} IS NOT NULL AND {col} IN (SELECT id FROM main.{parent}) THEN {col} ELSE NULL END",
+                        col = col,
+                        parent = parent
+                    )
+                } else {
+                    col.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = if *table == "account_probes" {
             // 过滤旧备份中可能残留的孤儿探针记录，避免触发外键约束导致整体恢复失败
             format!(
-                "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM backup_db.{table} WHERE account_id IN (SELECT id FROM main.accounts)",
+                "INSERT INTO main.{table} ({cols}) SELECT {select_exprs} FROM backup_db.{table} WHERE account_id IN (SELECT id FROM main.accounts)",
                 table = table,
-                cols = cols_sql
+                cols = cols_sql,
+                select_exprs = select_exprs_sql
             )
         } else {
             format!(
-                "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM backup_db.{table}",
+                "INSERT INTO main.{table} ({cols}) SELECT {select_exprs} FROM backup_db.{table}",
                 table = table,
-                cols = cols_sql
+                cols = cols_sql,
+                select_exprs = select_exprs_sql
             )
         };
         tx.execute_batch(&sql)

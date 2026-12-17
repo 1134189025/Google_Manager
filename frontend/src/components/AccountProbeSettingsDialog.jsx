@@ -65,6 +65,8 @@ const AccountProbeSettingsDialog = ({
 
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
+    const editingProviderRef = useRef(editingProvider);
+    editingProviderRef.current = editingProvider;
 
     useEffect(() => {
         if (!isOpen) return undefined;
@@ -112,6 +114,10 @@ const AccountProbeSettingsDialog = ({
         const onKeyDown = (e) => {
             if (e.key === 'Escape') {
                 e.preventDefault();
+                if (editingProviderRef.current) {
+                    setEditingProvider(null);
+                    return;
+                }
                 onCloseRef.current?.();
             }
         };
@@ -153,7 +159,9 @@ const AccountProbeSettingsDialog = ({
                     ? api.saveAutomationSettings(autoPayload)
                     : Promise.resolve({ success: true }),
             ]);
-            if (res?.success && res.data && autoRes?.success !== false) {
+            const probeSaved = Boolean(res?.success && res.data);
+            const autoSaved = autoRes?.success !== false;
+            if (probeSaved && autoSaved) {
                 onSaved?.({
                     probeSettings: res.data,
                     automationSettings: autoRes?.data || null,
@@ -161,7 +169,19 @@ const AccountProbeSettingsDialog = ({
                 onNotify?.('已保存账号检测与自动化设置');
                 onClose?.();
             } else {
-                setError(res?.message || autoRes?.message || '保存设置失败');
+                if (probeSaved || (autoSaved && autoRes?.data)) {
+                    onSaved?.({
+                        probeSettings: probeSaved ? res.data : null,
+                        automationSettings: autoSaved ? (autoRes?.data || null) : null,
+                    });
+                }
+                setError(
+                    !probeSaved && !autoSaved
+                        ? (res?.message || autoRes?.message || '保存设置失败')
+                        : !probeSaved
+                            ? `检测设置保存失败（自动化设置已保存）：${res?.message || '未知错误'}`
+                            : `自动化设置保存失败（检测设置已保存）：${autoRes?.message || '未知错误'}`,
+                );
             }
         } finally {
             setSaving(false);

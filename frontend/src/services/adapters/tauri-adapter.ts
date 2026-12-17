@@ -641,7 +641,7 @@ export class TauriAdapter implements ApiAdapter {
   // ─── 服务器台账、SSH 终端与 SFTP ───────────────────────────────
 
   async getServers(search?: string): Promise<ServerItem[]> {
-    const list = await this.invokeCommand<any[]>('get_servers', { search: search ?? '' });
+    const list = await this.invokeCommand<any[]>('get_servers', { search: search || null });
     return (Array.isArray(list) ? list : []).map(item => snakeToCamel<ServerItem>(item));
   }
 
