@@ -25,7 +25,9 @@ use crate::google_auto_login::{
 };
 use crate::security_rotate_password::SecurityRotateStepOutcome;
 use crate::sms::SmsService;
-use crate::totp::{generate_totp, generate_totp_at, normalize_secret};
+use crate::totp::{
+    self, generate_totp, generate_totp_at, generate_totp_for_current_step, normalize_secret,
+};
 
 const AUTHENTICATOR_URL: &str = "https://myaccount.google.com/two-step-verification/authenticator";
 const AUTO_DEADLINE: Duration = Duration::from_secs(180);
@@ -36,6 +38,7 @@ const CLICK_SETTLE_DELAY: Duration = Duration::from_millis(450);
 const CONFIRM_CLOSE_STABLE_DELAY: Duration = Duration::from_millis(1200);
 const RETRY_ERROR_GRACE_WINDOW: Duration = Duration::from_millis(1200);
 const STALE_ERROR_IGNORE_WINDOW: Duration = Duration::from_millis(2200);
+const STALE_UNMUTATED_ERROR_GRACE: Duration = Duration::from_secs(6);
 const OVERVIEW_AUTO_NAV_WAIT: Duration = Duration::from_secs(3);
 const MAX_MIDFLOW_REAUTHS: usize = 2;
 const MAX_UNKNOWN_RELOADS: usize = 1;
@@ -917,7 +920,11 @@ fn build_scan_authenticator_page_js() -> String {
 
   // 拆分弹窗内与页面级生效提示（支持多语言）
   const successPhrases = [
+    'authenticator app has been changed',
+    'authenticator has been changed',
     'authenticator app changed',
+    'authenticator app has been added',
+    'authenticator has been added',
     'authenticator added',
     'authenticator app added',
     'authenticator app set up',
@@ -928,6 +935,7 @@ fn build_scan_authenticator_page_js() -> String {
     '身份验证器应用已更改',
     '已更改身份验证器应用',
     '已更换身份验证器',
+    '已更改身份验证器',
     '已添加身份验证器',
     '已设置身份验证器',
     '验证器已更改',
@@ -953,6 +961,10 @@ fn build_scan_authenticator_page_js() -> String {
   ];
   const dialogSuccessToast = Boolean(activeDialog) && successPhrases.some((p) => dialogLower.includes(p));
   const pageSuccessToast = successPhrases.some((p) => bodyLower.includes(p));
+
+  const verifyAlertMutated = (window.__gmTotpVerifyProbe && typeof window.__gmTotpVerifyProbe.alertMutated === 'boolean')
+    ? Boolean(window.__gmTotpVerifyProbe.alertMutated)
+    : true;
 
   const hasSecurityDelayHint = bodyLower.includes("there's a security delay")
     || bodyLower.includes('security delay before you can use a new authenticator')
@@ -988,6 +1000,7 @@ fn build_scan_authenticator_page_js() -> String {
     doneBtn,
     dialogError,
     dialogAlerts: dialogAlerts.slice(0, 12),
+    verifyAlertMutated,
     dialogSuccessToast,
     pageSuccessToast,
     pageFailureToast,
@@ -997,6 +1010,164 @@ fn build_scan_authenticator_page_js() -> String {
     hasIdentityUnverifiable,
     hasSecurityChangeBlocked
   }};
+}})()"##,
+        helpers = SHARED_DOM_HELPERS_JS
+    )
+}
+
+fn build_install_totp_verify_probe_js() -> String {
+    format!(
+        r##"(() => {{
+{helpers}
+  try {{
+    if (window.__gmTotpVerifyProbe && typeof window.__gmTotpVerifyProbe.disconnect === 'function') {{
+      window.__gmTotpVerifyProbe.disconnect();
+    }}
+  }} catch (_) {{}}
+  const activeDialog = pickActiveDialog();
+  if (!activeDialog) {{
+    window.__gmTotpVerifyProbe = {{ alertMutated: false, disconnect() {{}} }};
+    return false;
+  }}
+  const probe = {{
+    alertMutated: false,
+    observer: null,
+    disconnect() {{
+      try {{ if (this.observer) this.observer.disconnect(); }} catch (_) {{}}
+      this.observer = null;
+    }}
+  }};
+  const errSel = '[role="alert"], [aria-live="assertive"], .o6cuMc, .OyEIQ, .Ekjuhf, [jsname="B34EJ"]';
+  const describedErrorNodes = new Set();
+  const rootNode = (activeDialog.getRootNode && activeDialog.getRootNode()) || document;
+  try {{
+    const describedInputs = Array.from(activeDialog.querySelectorAll('input[aria-describedby]'));
+    for (const inp of describedInputs) {{
+      const rawIds = String(inp.getAttribute('aria-describedby') || '').trim();
+      if (!rawIds) continue;
+      for (const id of rawIds.split(/\s+/)) {{
+        if (!id) continue;
+        let target = null;
+        try {{
+          if (rootNode && typeof rootNode.getElementById === 'function') {{
+            target = rootNode.getElementById(id);
+          }}
+          if (!target && typeof document.getElementById === 'function') {{
+            target = document.getElementById(id);
+          }}
+        }} catch (_) {{}}
+        if (target && activeDialog.contains(target)) {{
+          describedErrorNodes.add(target);
+        }}
+      }}
+    }}
+  }} catch (_) {{}}
+
+  const isDescribedByError = (el) => {{
+    if (!el || describedErrorNodes.size === 0) return false;
+    for (const dn of describedErrorNodes) {{
+      if (dn === el || (dn.contains && dn.contains(el))) return true;
+    }}
+    return false;
+  }};
+  const containsDescribedByError = (el) => {{
+    if (!el || describedErrorNodes.size === 0) return false;
+    for (const dn of describedErrorNodes) {{
+      if (dn === el || (el.contains && el.contains(dn))) return true;
+    }}
+    return false;
+  }};
+  // 仅判断节点自身或其祖先属于错误区域（绝不向下 querySelector，避免向 activeDialog 挂载无关子节点误触发）
+  const isInsideError = (node) => {{
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || !el.matches) return false;
+    return el.matches(errSel) || Boolean(el.closest && el.closest(errSel)) || isDescribedByError(el);
+  }};
+  // 仅用于 childList 的 addedNodes / removedNodes，检测被整棵插入或移除的子树是否包含错误容器
+  const containsError = (node) => {{
+    if (!node) return false;
+    if (isInsideError(node)) return true;
+    if (node.nodeType !== 1) return false;
+    return Boolean(node.querySelector && node.querySelector(errSel)) || containsDescribedByError(node);
+  }};
+
+  const observedErrorTargets = new Set();
+  try {{
+    const obs = new MutationObserver((mutations) => {{
+      for (const m of mutations) {{
+        if (m.type === 'characterData') {{
+          if (isInsideError(m.target)) {{
+            probe.alertMutated = true;
+            break;
+          }}
+        }} else if (m.type === 'attributes') {{
+          if (m.attributeName === 'aria-invalid') {{
+            if (m.target && m.target.getAttribute && m.target.getAttribute('aria-invalid') === 'true') {{
+              probe.alertMutated = true;
+              break;
+            }}
+          }} else if (
+            (m.attributeName === 'aria-hidden'
+              || m.attributeName === 'class'
+              || m.attributeName === 'style'
+              || m.attributeName === 'hidden')
+            && isInsideError(m.target)
+          ) {{
+            probe.alertMutated = true;
+            break;
+          }}
+        }} else if (m.type === 'childList') {{
+          if (isInsideError(m.target)) {{
+            probe.alertMutated = true;
+            break;
+          }}
+          for (const n of m.addedNodes || []) {{
+            if (containsError(n)) {{
+              probe.alertMutated = true;
+              break;
+            }}
+          }}
+          if (probe.alertMutated) break;
+          for (const n of m.removedNodes || []) {{
+            if (containsError(n)) {{
+              probe.alertMutated = true;
+              break;
+            }}
+          }}
+          if (probe.alertMutated) break;
+        }}
+      }}
+    }});
+    obs.observe(activeDialog, {{
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['aria-invalid', 'aria-hidden']
+    }});
+    try {{
+      for (const el of Array.from(activeDialog.querySelectorAll(errSel))) {{
+        observedErrorTargets.add(el);
+      }}
+    }} catch (_) {{}}
+    for (const dn of describedErrorNodes) {{
+      observedErrorTargets.add(dn);
+    }}
+    for (const errNode of observedErrorTargets) {{
+      try {{
+        obs.observe(errNode, {{
+          attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'aria-hidden']
+        }});
+      }} catch (_) {{}}
+    }}
+    probe.observer = obs;
+  }} catch (_) {{
+    probe.alertMutated = true;
+  }}
+  window.__gmTotpVerifyProbe = probe;
+  return true;
 }})()"##,
         helpers = SHARED_DOM_HELPERS_JS
     )
@@ -1043,6 +1214,7 @@ struct AuthenticatorPageState {
     done_btn: Option<PointBtn>,
     dialog_error: String,
     dialog_alerts: Vec<String>,
+    verify_alert_mutated: bool,
     dialog_success_toast: bool,
     page_success_toast: bool,
     page_failure_toast: String,
@@ -1689,6 +1861,10 @@ async fn scan_authenticator_page(cdp: &CdpClient) -> Result<AuthenticatorPageSta
             .unwrap_or_default()
             .to_string(),
         dialog_alerts: parse_string_array(&val, "dialogAlerts"),
+        verify_alert_mutated: val
+            .get("verifyAlertMutated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
         dialog_success_toast: val
             .get("dialogSuccessToast")
             .and_then(|v| v.as_bool())
@@ -2060,13 +2236,15 @@ fn watchdog_timeout_outcome() -> SecurityRotateStepOutcome {
     }
 }
 
-/// 提交 6 位验证码进入 `ConfirmDone` 后，任何取消 / 断连 / 突发 Reauth / 错误页 / 超时均转为 `Ambiguous` 保全候选密钥
+/// 提交 6 位验证码进入 `ConfirmDone` 或历史上已执行过 Verify 提交后，
+/// 任何取消 / 断连 / 突发 Reauth / 错误页 / 超时均转为 `Ambiguous` 保全候选密钥
 fn maybe_ambiguous_after_verify(
     stage: TotpRotateStage,
+    ever_submitted_verify: bool,
     captured_secret: &Option<String>,
     reason: String,
 ) -> Option<SecurityRotateStepOutcome> {
-    if !matches!(stage, TotpRotateStage::ConfirmDone) {
+    if !matches!(stage, TotpRotateStage::ConfirmDone) && !ever_submitted_verify {
         return None;
     }
     captured_secret
@@ -2119,13 +2297,14 @@ async fn cancellable_sleep(
     Ok(())
 }
 
-/// 将 `cancellable_sleep` 的提前退出在 `ConfirmDone` 阶段统一映射为 `Ambiguous` 以保全候选密钥
+/// 将 `cancellable_sleep` 的提前退出在 `ConfirmDone` 或已提交过 Verify 阶段统一映射为 `Ambiguous` 以保全候选密钥
 fn map_sleep_exit_for_stage(
     stage: TotpRotateStage,
+    ever_submitted_verify: bool,
     captured_secret: &Option<String>,
     exit: SecurityRotateStepOutcome,
 ) -> SecurityRotateStepOutcome {
-    if !matches!(stage, TotpRotateStage::ConfirmDone) {
+    if !matches!(stage, TotpRotateStage::ConfirmDone) && !ever_submitted_verify {
         return exit;
     }
     let reason = match &exit {
@@ -2133,63 +2312,90 @@ fn map_sleep_exit_for_stage(
         SecurityRotateStepOutcome::TerminalFailed { reason_code, .. } if reason_code == "watchdog_timeout" => "已提交新 2FA 验证码后达到 180 秒看门狗上限，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
         _ => "已提交新 2FA 验证码后浏览器断开或状态异常，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
     };
-    maybe_ambiguous_after_verify(stage, captured_secret, reason).unwrap_or(exit)
+    maybe_ambiguous_after_verify(stage, ever_submitted_verify, captured_secret, reason)
+        .unwrap_or(exit)
 }
 
-/// 跨周期防抖生成 6 位 TOTP 验证码（支持时钟偏移步长 `step_offset`：0=当前窗口，+1=未来30s，-1=过去30s）
+/// 跨周期防抖生成 6 位 TOTP 验证码（接入进程级账号/密钥双索引防重放守卫；支持时钟偏移步长 `step_offset`：0=当前窗口，+1=未来30s，-1=过去30s）
+/// 返回 `(code, remaining, used_step, waited)`；若 `waited == true`，调用方应回到主循环重扫页面后再填写提交。
+#[allow(clippy::too_many_arguments)]
 async fn generate_fresh_totp_code<FStep>(
     cdp: &CdpClient,
     control: &LoginControl,
+    email: &str,
     normalized_secret: &str,
     step_offset: i64,
     auto_elapsed: Duration,
     segment_started: Instant,
     on_step: &mut FStep,
-) -> Result<(String, u32), SecurityRotateStepOutcome>
+) -> Result<(String, u32, u64, bool), SecurityRotateStepOutcome>
 where
     FStep: FnMut(&str, &str),
 {
-    let compute_at_offset = |offset: i64| -> Result<(String, u32), SecurityRotateStepOutcome> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    if step_offset == 0 {
+        let mut waited = false;
+        for _ in 0..3 {
+            let wait_opt = totp::totp_wait_secs_for_account(
+                email,
+                Some(normalized_secret),
+                TOTP_FLIP_GUARD_REMAINING_SECS,
+            )
             .map_err(|_| SecurityRotateStepOutcome::Failed {
                 reason_code: "totp_generate_failed".to_string(),
                 message: "系统时钟异常，无法生成 6 位验证码".to_string(),
-            })?
-            .as_secs();
-        let shifted = if offset >= 0 {
-            now.saturating_add((offset as u64).saturating_mul(30))
-        } else {
-            now.saturating_sub((offset.unsigned_abs()).saturating_mul(30))
-        };
-        let res = generate_totp_at(normalized_secret, shifted).map_err(|_| {
+            })?;
+
+            if let Some((wait_secs, reason)) = wait_opt {
+                waited = true;
+                let msg = if reason.contains("同周期已使用") {
+                    format!(
+                        "该账号在本 30 秒周期已使用过 2FA（登录/重验证），正在等待进入下一 30 秒周期再提交新 2FA 校验（约 {} 秒）...",
+                        wait_secs
+                    )
+                } else {
+                    format!("等待当前 2FA 周期翻窗以防提交临界过期（约 {} 秒）...", wait_secs)
+                };
+                on_step("totp_wait_window", &msg);
+                cancellable_sleep(
+                    cdp,
+                    control,
+                    Duration::from_secs(wait_secs),
+                    compute_remaining_budget(auto_elapsed, segment_started),
+                )
+                .await?;
+                continue;
+            }
+            break;
+        }
+
+        let (res, used_step) = generate_totp_for_current_step(normalized_secret).map_err(|_| {
             SecurityRotateStepOutcome::Failed {
                 reason_code: "totp_generate_failed".to_string(),
                 message: "根据抓取的 2FA 密钥生成 6 位验证码失败".to_string(),
             }
         })?;
-        Ok((res.code, res.remaining))
-    };
-
-    let (code, remaining) = compute_at_offset(step_offset)?;
-
-    if step_offset == 0 && remaining <= TOTP_FLIP_GUARD_REMAINING_SECS {
-        on_step(
-            "totp_wait_window",
-            "等待当前 2FA 周期翻窗以防提交临界过期...",
-        );
-        let wait_secs = (remaining as u64).saturating_add(1).min(8);
-        cancellable_sleep(
-            cdp,
-            control,
-            Duration::from_secs(wait_secs),
-            compute_remaining_budget(auto_elapsed, segment_started),
-        )
-        .await?;
-        return compute_at_offset(0);
+        return Ok((res.code, res.remaining, used_step, waited));
     }
 
-    Ok((code, remaining))
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| SecurityRotateStepOutcome::Failed {
+            reason_code: "totp_generate_failed".to_string(),
+            message: "系统时钟异常，无法生成 6 位验证码".to_string(),
+        })?
+        .as_secs();
+    let shifted = if step_offset >= 0 {
+        now.saturating_add((step_offset as u64).saturating_mul(30))
+    } else {
+        now.saturating_sub((step_offset.unsigned_abs()).saturating_mul(30))
+    };
+    let res = generate_totp_at(normalized_secret, shifted).map_err(|_| {
+        SecurityRotateStepOutcome::Failed {
+            reason_code: "totp_generate_failed".to_string(),
+            message: "根据抓取的 2FA 密钥生成 6 位验证码失败".to_string(),
+        }
+    })?;
+    Ok((res.code, res.remaining, shifted / 30, false))
 }
 
 /// 校验弹窗内 6 位验证码输入框已成功填入目标数字（兼容带自动格式化空格的 OTP 输入框）
@@ -2201,7 +2407,7 @@ async fn verify_dialog_code_input_digits(cdp: &CdpClient, code: &str) -> Result<
             const el = ({selector_js});
             if (!el) return false;
             const digits = String(el.value || '').replace(/\s+/g, '');
-            return digits === {code_json};
+            return digits === {code_json} && /^\d{{6}}$/.test(digits);
         }})()"#
     );
     let val = cdp.eval_json(&expr).await?;
@@ -2235,7 +2441,8 @@ enum SubmitTotpOutcome {
 
 /// 在弹窗内回填 6 位验证码并点击 Verify：
 /// - 严禁无弹窗回退 `document`；
-/// - 兼容带自动格式化空格的 OTP 输入框；
+/// - 兼容带自动格式化空格的 OTP 输入框，并强制核验最终 DOM 值为 6 位纯数字且等于目标验证码；
+/// - 点击 Verify 前注入轻量一次性 `MutationObserver` 探针 `window.__gmTotpVerifyProbe`，避免慢网误读残留旧错；
 /// - 未命中 Verify 按钮时，仅在重新聚焦弹窗验证码输入框成功后才发 Enter，且失败返回 `NotSubmitted`；
 /// - 一旦开始点击 Verify，后续任何 CDP 异常均返回 `SubmittedButUncertain` 以防新密钥丢失。
 async fn fill_and_submit_totp_code(
@@ -2244,21 +2451,25 @@ async fn fill_and_submit_totp_code(
     input_box: (f64, f64),
     verify_btn: Option<&PointBtn>,
 ) -> Result<SubmitTotpOutcome, String> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(SubmitTotpOutcome::NotSubmitted);
+    }
+
     let selector_js = build_dialog_code_input_selector_js();
-    let filled = cdp
+    let _filled = cdp
         .fill_input_without_submit(&selector_js, code, input_box.0, input_box.1)
         .await?;
-    let effective_filled = if filled {
-        true
-    } else {
-        // 兼容前端自动把 "123456" 格式化为 "123 456" 导致的严格相等假失败
-        verify_dialog_code_input_digits(cdp, code)
-            .await
-            .unwrap_or(false)
-    };
+    // 严格核验弹窗输入框的最终值（去空白后必须是精确匹配的 6 位纯数字）
+    let effective_filled = verify_dialog_code_input_digits(cdp, code)
+        .await
+        .unwrap_or(false);
     if !effective_filled {
         return Ok(SubmitTotpOutcome::NotSubmitted);
     }
+
+    // 在点击 Verify 前挂载轻量一次性 MutationObserver，检测弹窗错误区域是否真正发生新变更
+    let probe_js = build_install_totp_verify_probe_js();
+    let _ = cdp.eval_json(&probe_js).await;
 
     sleep(Duration::from_millis(120)).await;
 
@@ -2298,7 +2509,7 @@ async fn fill_and_submit_totp_code(
 /// 在已登录目标账号的可见浏览器 CDP 会话上自动换绑或新增 Google Authenticator 2FA 密钥，
 /// 全程包含入口与步骤间突发 Reauth 拦截、32 位 Base32 密钥抓取、跨周期防抖与时钟偏差补偿 6 位验证码回填与提交歧义自校验。
 #[allow(clippy::too_many_arguments)]
-pub async fn rotate_google_totp_on_cdp<FStep, FHuman, FResumed>(
+pub async fn rotate_google_totp_on_cdp<FStep, FHuman, FResumed, FPreSubmit>(
     cdp: &CdpClient,
     creds: &GoogleLoginCredentials,
     sms_service: Option<&SmsService>,
@@ -2307,11 +2518,13 @@ pub async fn rotate_google_totp_on_cdp<FStep, FHuman, FResumed>(
     on_step: &mut FStep,
     on_human_required: &mut FHuman,
     on_human_resumed: &mut FResumed,
+    on_candidate_before_submit: &mut FPreSubmit,
 ) -> Result<SecurityRotateStepOutcome, String>
 where
     FStep: FnMut(&str, &str),
     FHuman: FnMut(HumanTakeoverInfo),
     FResumed: FnMut(&str),
+    FPreSubmit: FnMut(&str),
 {
     if control.is_cancelled() {
         return Ok(SecurityRotateStepOutcome::Cancelled(
@@ -2409,6 +2622,8 @@ where
     let mut verify_submitted_at: Option<Instant> = None;
     let mut last_verify_remaining: u32 = 30;
     let mut pre_submit_error_text: Option<String> = None;
+    let mut pre_submit_logged_secret: Option<String> = None;
+    let mut ever_submitted_verify = false;
     let mut baseline_dialog_alerts: Option<Vec<String>> = None;
     let mut confirm_scan_transient_errors: usize = 0;
     let mut saw_dialog_success_before_close = false;
@@ -2426,6 +2641,7 @@ where
         if control.is_cancelled() {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 "已提交新 2FA 验证码后收到取消/跳过指令，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
             ) {
@@ -2438,6 +2654,7 @@ where
         if cdp.is_closed() {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 "已提交新 2FA 验证码后浏览器窗口关闭或 CDP 断开，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
             ) {
@@ -2452,6 +2669,7 @@ where
         if compute_remaining_budget(auto_elapsed, segment_started).is_zero() {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 "2FA 换绑自动执行超过 180 秒且未能确认最终生效状态，为防账号失联暂未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
             ) {
@@ -2468,6 +2686,7 @@ where
             Err(_) if cdp.is_closed() => {
                 if let Some(ambiguous) = maybe_ambiguous_after_verify(
                     stage,
+                    ever_submitted_verify,
                     &captured_secret,
                     "已提交新 2FA 验证码后浏览器断开，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
                 ) {
@@ -2479,8 +2698,8 @@ where
                 });
             }
             Err(_) => {
-                // ConfirmDone 阶段容忍短时导航/上下文销毁导致的瞬时扫描报错（最多重试 4 次且受 12s 超时兜底）
-                if matches!(stage, TotpRotateStage::ConfirmDone) {
+                // ConfirmDone 或已提交过 Verify 后容忍短时导航/上下文销毁导致的瞬时扫描报错（最多重试 4 次且受 12s 超时兜底）
+                if matches!(stage, TotpRotateStage::ConfirmDone) || ever_submitted_verify {
                     confirm_scan_transient_errors += 1;
                     let timed_out = verify_submitted_at
                         .map(|t| t.elapsed() >= VERIFY_CONFIRM_TIMEOUT)
@@ -2490,6 +2709,7 @@ where
                     {
                         if let Some(ambiguous) = maybe_ambiguous_after_verify(
                             stage,
+                            ever_submitted_verify,
                             &captured_secret,
                             "已提交新 2FA 验证码后多次页面扫描失败，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
                         ) {
@@ -2505,7 +2725,12 @@ where
                 )
                 .await
                 {
-                    return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                    return Ok(map_sleep_exit_for_stage(
+                        stage,
+                        ever_submitted_verify,
+                        &captured_secret,
+                        exit,
+                    ));
                 }
                 continue;
             }
@@ -2515,6 +2740,7 @@ where
         if let Some(terminal) = terminal_dead_end_from_state(&state) {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 "已提交新 2FA 验证码后页面出现风控/异常状态，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
             ) {
@@ -2527,6 +2753,7 @@ where
         if is_accounts_reauth_url(&state.url) {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 "提交新 2FA 验证码后页面跳转触发重新验证，无法确认是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
             ) {
@@ -2624,6 +2851,7 @@ where
         if is_error_or_unknown {
             if let Some(ambiguous) = maybe_ambiguous_after_verify(
                 stage,
+                ever_submitted_verify,
                 &captured_secret,
                 format!(
                     "已提交新 2FA 验证码后页面跳转至错误页或非目标页（{}），无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志",
@@ -2661,7 +2889,12 @@ where
                     )
                     .await
                     {
-                        return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                        return Ok(map_sleep_exit_for_stage(
+                            stage,
+                            ever_submitted_verify,
+                            &captured_secret,
+                            exit,
+                        ));
                     }
                     continue;
                 }
@@ -2685,7 +2918,12 @@ where
             )
             .await
             {
-                return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                return Ok(map_sleep_exit_for_stage(
+                    stage,
+                    ever_submitted_verify,
+                    &captured_secret,
+                    exit,
+                ));
             }
             continue;
         } else {
@@ -3489,6 +3727,12 @@ where
                 };
 
                 if !state.has_dialog {
+                    if ever_submitted_verify {
+                        return Ok(SecurityRotateStepOutcome::Ambiguous {
+                            candidate_value: secret,
+                            reason: "此前已提交过新 2FA 验证码，重试前设置弹窗已关闭，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
+                        });
+                    }
                     if returned_from_reauth_in_fill {
                         returned_from_reauth_in_fill = false;
                         captured_secret = None;
@@ -3523,6 +3767,12 @@ where
                     if Instant::now() >= progress_deadline
                         || stage_entered_at.elapsed() >= STAGE_LOCAL_TIMEOUT
                     {
+                        if ever_submitted_verify {
+                            return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                candidate_value: secret,
+                                reason: "此前已提交过新 2FA 验证码，重试时超过 20 秒未在设置弹窗中出现 6 位验证码输入框，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
+                            });
+                        }
                         return Ok(SecurityRotateStepOutcome::Failed {
                             reason_code: "totp_code_input_timeout".to_string(),
                             message: "超过 20 秒未在设置弹窗中出现 6 位验证码输入框".to_string(),
@@ -3548,7 +3798,12 @@ where
                     )
                     .await
                     {
-                        return Ok(exit);
+                        return Ok(map_sleep_exit_for_stage(
+                            stage,
+                            ever_submitted_verify,
+                            &captured_secret,
+                            exit,
+                        ));
                     }
                     continue;
                 };
@@ -3566,7 +3821,7 @@ where
                     had_preexisting_security_delay = true;
                 }
 
-                // 记录本次提交前弹窗内残留的旧错误文本，避免提交后 450ms 误读上次旧报错
+                // 记录本次提交前弹窗内残留的旧错误文本，避免提交后误读上次旧报错
                 let current_err_before_submit = compute_effective_dialog_error(
                     &state,
                     baseline_dialog_alerts.as_deref().unwrap_or(&[]),
@@ -3577,9 +3832,11 @@ where
                     Some(current_err_before_submit)
                 };
 
-                let (code, remaining) = match generate_fresh_totp_code(
+                let gen_started = Instant::now();
+                let (code, remaining, used_step, waited_for_window) = match generate_fresh_totp_code(
                     cdp,
                     control,
+                    &creds.email,
                     &secret,
                     next_totp_step_offset,
                     auto_elapsed,
@@ -3588,10 +3845,30 @@ where
                 )
                 .await
                 {
-                    Ok(pair) => pair,
-                    Err(exit) => return Ok(exit),
+                    Ok(quad) => quad,
+                    Err(exit) => {
+                        return Ok(map_sleep_exit_for_stage(
+                            stage,
+                            ever_submitted_verify,
+                            &captured_secret,
+                            exit,
+                        ));
+                    }
                 };
+                // 只要经历过翻窗等待（可能长达 30 秒），同步重置阶段超时并立即回到主循环重新扫描最新页面/坐标，
+                // 绝不拿着等待前的旧坐标盲填，也绝不在未确认弹窗仍在时提前写 WAL
+                if waited_for_window || gen_started.elapsed() >= Duration::from_secs(1) {
+                    stage_entered_at = Instant::now();
+                    progress_deadline = Instant::now() + STAGE_LOCAL_TIMEOUT;
+                    continue;
+                }
                 last_verify_remaining = remaining;
+
+                // Write-Ahead 预落盘：首次向 Google 提交当前候选新 2FA Verify 前先写入恢复黑匣子，100% 永不丢密钥
+                if pre_submit_logged_secret.as_deref() != Some(secret.as_str()) {
+                    on_candidate_before_submit(&secret);
+                    pre_submit_logged_secret = Some(secret.clone());
+                }
 
                 on_step(
                     "totp_submit_code",
@@ -3614,7 +3891,7 @@ where
                     Ok(outcome) => outcome,
                     Err(_) => {
                         // 若输入框已开始交互但 CDP 报错，若已到提交风险边界直接保护候选密钥
-                        if fill_attempts > 0 || verify_attempt_stage > 0 {
+                        if fill_attempts > 0 || verify_attempt_stage > 0 || ever_submitted_verify {
                             return Ok(SecurityRotateStepOutcome::Ambiguous {
                                 candidate_value: secret,
                                 reason: "提交新 2FA 验证码期间发生 CDP 通信异常，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
@@ -3630,6 +3907,12 @@ where
                         if fill_attempts >= MAX_FILL_RETRIES
                             || Instant::now() >= progress_deadline
                         {
+                            if ever_submitted_verify {
+                                return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                    candidate_value: secret,
+                                    reason: "重试提交新 2FA 验证码失败，但此前已向 Google 发送过 Verify 请求，无法确认是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
+                                });
+                            }
                             return Ok(SecurityRotateStepOutcome::Failed {
                                 reason_code: "totp_fill_submit_failed".to_string(),
                                 message: "多次尝试填写 6 位验证码或点击「Verify」按钮均未成功"
@@ -3644,17 +3927,27 @@ where
                         )
                         .await
                         {
+                            if ever_submitted_verify {
+                                return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                    candidate_value: secret,
+                                    reason: "此前已向 Google 提交过新 2FA 验证码，重试等待期间中断，无法确认是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
+                                });
+                            }
                             return Ok(exit);
                         }
                         continue;
                     }
                     SubmitTotpOutcome::SubmittedButUncertain => {
+                        totp::mark_totp_step_used(&creds.email, Some(&secret), used_step);
                         return Ok(SecurityRotateStepOutcome::Ambiguous {
                             candidate_value: secret,
                             reason: "点击「Verify」提交新 2FA 验证码时发生 CDP 断连或异常，无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
                         });
                     }
-                    SubmitTotpOutcome::Submitted => {}
+                    SubmitTotpOutcome::Submitted => {
+                        totp::mark_totp_step_used(&creds.email, Some(&secret), used_step);
+                        ever_submitted_verify = true;
+                    }
                 }
 
                 fill_attempts = 0;
@@ -3679,7 +3972,12 @@ where
                 )
                 .await
                 {
-                    return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                    return Ok(map_sleep_exit_for_stage(
+                        stage,
+                        ever_submitted_verify,
+                        &captured_secret,
+                        exit,
+                    ));
                 }
             }
 
@@ -3699,15 +3997,18 @@ where
                     .map(|t| t.elapsed())
                     .unwrap_or(Duration::ZERO);
 
-                // 1) 优先检查弹窗内明确错误（带重试残留旧报错防抖）
+                // 1) 优先检查弹窗内明确错误（结合 MutationObserver 探针，彻底防止慢网误读残留旧错）
                 if state.has_dialog && !effective_dialog_error.is_empty() {
                     let is_same_stale_error = pre_submit_error_text
                         .as_deref()
                         .is_some_and(|prev| prev == effective_dialog_error);
-                    if is_same_stale_error
-                        && (state.page_busy || since_submit < STALE_ERROR_IGNORE_WINDOW)
-                    {
-                        // 仍是重试前残留的旧报错且刚提交不足 ~2.2s 或页面仍在请求中，继续轮询等服务端新响应
+                    let stale_grace = if is_same_stale_error && !state.verify_alert_mutated {
+                        STALE_UNMUTATED_ERROR_GRACE
+                    } else {
+                        STALE_ERROR_IGNORE_WINDOW
+                    };
+                    if is_same_stale_error && (state.page_busy || since_submit < stale_grace) {
+                        // 仍是重试前残留的旧报错且 DOM 错误区尚未更新（或仍在请求中），继续轮询等服务端新响应
                         if let Err(exit) = cancellable_sleep(
                             cdp,
                             control,
@@ -3716,9 +4017,25 @@ where
                         )
                         .await
                         {
-                            return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                            return Ok(map_sleep_exit_for_stage(
+                                stage,
+                                ever_submitted_verify,
+                                &captured_secret,
+                                exit,
+                            ));
                         }
                         continue;
+                    }
+
+                    // 重试阶段若达到 6s 宽限仍只有未发生任何 DOM 变更的残留旧错，绝不误判 Failed 扔掉新密钥，升级 Ambiguous 保全
+                    if verify_attempt_stage >= 1
+                        && is_same_stale_error
+                        && !state.verify_alert_mutated
+                    {
+                        return Ok(SecurityRotateStepOutcome::Ambiguous {
+                            candidate_value: secret,
+                            reason: "重试提交新 2FA 验证码后超过 6 秒弹窗错误区未产生新变更，无法确认 Google 是否已接受本次 Verify；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志".to_string(),
+                        });
                     }
 
                     // 检测到全新错误或宽限窗口已过且页面稳定：允许进入重试逻辑（翻窗 -> +30s -> -30s）
@@ -3748,8 +4065,16 @@ where
                             )
                             .await
                             {
-                                return Ok(exit);
+                                return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                    candidate_value: secret,
+                                    reason: format!(
+                                        "此前已提交过新 2FA 验证码，等待下一周期重试期间中断（{:?}），无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志",
+                                        std::mem::discriminant(&exit)
+                                    ),
+                                });
                             }
+                            stage_entered_at = Instant::now();
+                            progress_deadline = Instant::now() + STAGE_LOCAL_TIMEOUT;
                         } else if verify_attempt_stage == 2 {
                             next_totp_step_offset = 1;
                             on_step(
@@ -3764,7 +4089,13 @@ where
                             )
                             .await
                             {
-                                return Ok(exit);
+                                return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                    candidate_value: secret,
+                                    reason: format!(
+                                        "此前已提交过新 2FA 验证码，准备 +30s 偏移重试期间中断（{:?}），无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志",
+                                        std::mem::discriminant(&exit)
+                                    ),
+                                });
                             }
                         } else {
                             next_totp_step_offset = -1;
@@ -3780,7 +4111,13 @@ where
                             )
                             .await
                             {
-                                return Ok(exit);
+                                return Ok(SecurityRotateStepOutcome::Ambiguous {
+                                    candidate_value: secret,
+                                    reason: format!(
+                                        "此前已提交过新 2FA 验证码，准备 -30s 偏移重试期间中断（{:?}），无法确认 Google 是否已生效；为防账号失联未覆盖旧密钥，候选新密钥已备份至恢复日志",
+                                        std::mem::discriminant(&exit)
+                                    ),
+                                });
                             }
                         }
                         continue;
@@ -3887,7 +4224,12 @@ where
                     )
                     .await
                     {
-                        return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                        return Ok(map_sleep_exit_for_stage(
+                            stage,
+                            ever_submitted_verify,
+                            &captured_secret,
+                            exit,
+                        ));
                     }
 
                     let stable_confirmed = match scan_authenticator_page(cdp).await {
@@ -3940,7 +4282,12 @@ where
                 )
                 .await
                 {
-                    return Ok(map_sleep_exit_for_stage(stage, &captured_secret, exit));
+                    return Ok(map_sleep_exit_for_stage(
+                        stage,
+                        ever_submitted_verify,
+                        &captured_secret,
+                        exit,
+                    ));
                 }
             }
         }

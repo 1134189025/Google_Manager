@@ -3947,6 +3947,22 @@ async fn execute_rotate_security(
                         );
                     };
 
+                    let mut on_pwd_before_submit = |candidate: &str| {
+                        if let Err(rec_err) = database::append_security_rotate_recovery_record(
+                            account_id,
+                            email,
+                            "password",
+                            candidate,
+                            "pre_submit_wal: 即将向 Google 提交新密码前的安全预留（若随后已确认写库可忽略此条）",
+                        ) {
+                            log::warn!(
+                                "改密提交前 WAL 预落盘失败 (account_id={}): {}",
+                                account_id,
+                                rec_err
+                            );
+                        }
+                    };
+
                     let pwd_res = security_rotate_password::rotate_google_password_on_cdp(
                         &cdp_client,
                         &active_creds,
@@ -3957,6 +3973,7 @@ async fn execute_rotate_security(
                         &mut on_step,
                         &mut on_human_required,
                         &mut on_human_resumed,
+                        &mut on_pwd_before_submit,
                     )
                     .await;
 
@@ -4052,7 +4069,8 @@ async fn execute_rotate_security(
                             candidate_value,
                             reason,
                         }) => {
-                            // 状态不明：绝不覆写主库旧密码，落盘恢复记录并中止 2FA 步骤
+                            // 状态不明：保留浏览器窗口方便人工核对，绝不覆写主库旧密码，落盘恢复记录并中止 2FA 步骤
+                            keep_window_open_for_human = true;
                             let rec_hint = match database::append_security_rotate_recovery_record(
                                 account_id,
                                 email,
@@ -4061,11 +4079,11 @@ async fn execute_rotate_security(
                                 &reason,
                             ) {
                                 Ok(path) => format!(
-                                    "候选新密码已安全写入恢复文件：{}（未覆盖本地旧密码，请核实后再更新）",
+                                    "已在提交前将候选凭据写入恢复文件：{}（未覆盖本地旧密码，已保留浏览器窗口，请核对当前浏览器窗口后再更新）",
                                     path
                                 ),
                                 Err(rec_err) => format!(
-                                    "未覆盖本地旧密码，且写入恢复文件失败：{}",
+                                    "未覆盖本地旧密码，已保留浏览器窗口，请核对当前浏览器窗口（写入恢复文件失败：{}）",
                                     rec_err
                                 ),
                             };
@@ -4212,6 +4230,22 @@ async fn execute_rotate_security(
                 );
             };
 
+            let mut on_totp_before_submit = |candidate: &str| {
+                if let Err(rec_err) = database::append_security_rotate_recovery_record(
+                    account_id,
+                    email,
+                    "totp_secret",
+                    candidate,
+                    "pre_submit_wal: 即将向 Google 提交新 2FA Verify 校验前的安全预留（若随后已确认写库可忽略此条）",
+                ) {
+                    log::warn!(
+                        "2FA 提交前 WAL 预落盘失败 (account_id={}): {}",
+                        account_id,
+                        rec_err
+                    );
+                }
+            };
+
             let totp_res = security_rotate_totp::rotate_google_totp_on_cdp(
                 &cdp_client,
                 &active_creds,
@@ -4221,6 +4255,7 @@ async fn execute_rotate_security(
                 &mut on_step,
                 &mut on_human_required,
                 &mut on_human_resumed,
+                &mut on_totp_before_submit,
             )
             .await;
 
@@ -4315,6 +4350,7 @@ async fn execute_rotate_security(
                     candidate_value,
                     reason,
                 }) => {
+                    keep_window_open_for_human = true;
                     let rec_hint = match database::append_security_rotate_recovery_record(
                         account_id,
                         email,
@@ -4323,11 +4359,14 @@ async fn execute_rotate_security(
                         &reason,
                     ) {
                         Ok(path) => format!(
-                            "候选 2FA 密钥已安全写入恢复文件：{}（未覆盖本地旧 2FA 密钥，请核实后再更新）",
+                            "已在提交前将候选凭据写入恢复文件：{}（未覆盖本地旧 2FA 密钥，已保留浏览器窗口，请核对当前浏览器窗口后再更新）",
                             path
                         ),
                         Err(rec_err) => {
-                            format!("未覆盖本地旧 2FA 密钥，且写入恢复文件失败：{}", rec_err)
+                            format!(
+                                "未覆盖本地旧 2FA 密钥，已保留浏览器窗口，请核对当前浏览器窗口（写入恢复文件失败：{}）",
+                                rec_err
+                            )
                         }
                     };
                     let msg = if password_rotated {

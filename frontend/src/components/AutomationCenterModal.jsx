@@ -2056,6 +2056,16 @@ const AutomationCenterModal = ({
                                                                     <span>{probe.antigravityStatus === 'banned' ? '打开申诉页' : '打开验证页'}</span>
                                                                 </button>
                                                             )}
+                                                            {item.windowOpen && item.status !== 'waiting_human' && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => focusWindow?.(item.accountId)}
+                                                                    className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
+                                                                    title="聚焦当前保留的账号独立浏览器窗口以核对状态"
+                                                                >
+                                                                    聚焦窗口
+                                                                </button>
+                                                            )}
                                                             {item.status === 'waiting_human' && (
                                                                 <>
                                                                     <button

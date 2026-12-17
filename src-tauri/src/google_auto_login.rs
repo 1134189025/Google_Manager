@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use crate::browser_probe::{canonicalize_google_email, verify_google_session_on_cdp};
 use crate::cdp::{CdpClient, CdpEvent};
 use crate::sms::SmsService;
-use crate::totp::generate_totp;
+use crate::totp;
 
 const MAX_PASS_ROUNDS: usize = 110;
 const MAX_HUMAN_TAKEOVER_CYCLES: usize = 5;
@@ -1458,44 +1458,70 @@ where
                 });
             }
 
-            let mut totp = match generate_totp(secret) {
-                Ok(t) => t,
-                Err(err) => {
-                    return Ok(AutoLoginOutcome {
-                        status: "manual_action_needed".to_string(),
-                        step: "totp_error".to_string(),
-                        url: snap.url,
-                        message: format!("生成 2FA 验证码失败（{}），请人工输入", err),
-                        oauth_callback_url: None,
-                        steps_completed: steps_completed.clone(),
-                    });
-                }
-            };
-
-            // 5s 边界等待新窗口，或跨窗重试时避免重复提交同一窗口的旧码
-            if totp.remaining <= 5 || last_totp_code.as_deref() == Some(totp.code.as_str()) {
-                let wait_secs = (totp.remaining as u64).saturating_add(1).min(31);
-                on_step(
-                    "totp_wait_window",
-                    "当前 2FA 验证码临近过期或已尝试过，等待下一个 30 秒窗口...",
-                );
-                if !sleep_cancellable(cdp, control, Duration::from_secs(wait_secs)).await {
-                    continue;
-                }
-                totp = match generate_totp(secret) {
-                    Ok(t) => t,
+            // 账号级 + 密钥级防重放守卫：若同 30s 周期已提交过 2FA 或临近翻窗，先可取消等待进入下一周期；
+            // 只要经历过等待，强制返回外层主循环重新扫描最新快照与控件坐标，绝不复用旧 snap，也绝不绕过守卫强行发码
+            let mut need_outer_continue = false;
+            let mut totp_and_step: Option<(totp::TotpResult, u64)> = None;
+            for _ in 0..3 {
+                match totp::totp_wait_secs_for_account(&creds.email, Some(secret), 5) {
+                    Ok(Some((wait_secs, reason))) => {
+                        on_step(
+                            "totp_wait_window",
+                            &format!("{}（约 {} 秒）...", reason, wait_secs),
+                        );
+                        let _ = sleep_cancellable(cdp, control, Duration::from_secs(wait_secs)).await;
+                        need_outer_continue = true;
+                        break;
+                    }
+                    Ok(None) => {}
                     Err(err) => {
                         return Ok(AutoLoginOutcome {
                             status: "manual_action_needed".to_string(),
                             step: "totp_error".to_string(),
                             url: snap.url,
-                            message: format!("重新生成 2FA 验证码失败（{}），请人工输入", err),
+                            message: format!("生成 2FA 验证码失败（{}），请人工输入", err),
                             oauth_callback_url: None,
                             steps_completed: steps_completed.clone(),
                         });
                     }
-                };
+                }
+
+                let (candidate_totp, candidate_step) =
+                    match totp::generate_totp_for_current_step(secret) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Ok(AutoLoginOutcome {
+                                status: "manual_action_needed".to_string(),
+                                step: "totp_error".to_string(),
+                                url: snap.url,
+                                message: format!("生成 2FA 验证码失败（{}），请人工输入", err),
+                                oauth_callback_url: None,
+                                steps_completed: steps_completed.clone(),
+                            });
+                        }
+                    };
+
+                // 双重兜底：跨窗重试时避免重复提交与上次完全相同的验证码
+                if last_totp_code.as_deref() == Some(candidate_totp.code.as_str()) {
+                    let wait_secs = (candidate_totp.remaining as u64).saturating_add(1).min(31);
+                    on_step(
+                        "totp_wait_window",
+                        &format!("当前 2FA 验证码已尝试过，等待下一 30 秒周期（约 {} 秒）...", wait_secs),
+                    );
+                    let _ = sleep_cancellable(cdp, control, Duration::from_secs(wait_secs)).await;
+                    need_outer_continue = true;
+                    break;
+                }
+
+                totp_and_step = Some((candidate_totp, candidate_step));
+                break;
             }
+            if need_outer_continue {
+                continue;
+            }
+            let Some((totp, used_step)) = totp_and_step else {
+                continue;
+            };
 
             let (fx, fy) = snap.totp_box.unwrap_or((400.0, 320.0));
             on_step("totp_input", "正在填写 2FA 动态验证码...");
@@ -1509,6 +1535,7 @@ where
             )
             .await?;
             if typed {
+                totp::mark_totp_step_used(&creds.email, Some(secret), used_step);
                 last_totp_code = Some(totp.code);
                 totp_attempts += 1;
                 stalled_rounds = 0;

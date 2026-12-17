@@ -1954,7 +1954,8 @@ async fn fill_password_role_field(
 }
 
 /// 在已登录目标账号的可见浏览器 CDP 会话上执行 Google 自动改密码（含 Reauth、突发验证拦截、看门狗与提交歧义自校验）
-pub async fn rotate_google_password_on_cdp<FStep, FHuman, FResumed>(
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_google_password_on_cdp<FStep, FHuman, FResumed, FPreSubmit>(
     cdp: &CdpClient,
     creds: &GoogleLoginCredentials,
     new_password: &str,
@@ -1964,11 +1965,13 @@ pub async fn rotate_google_password_on_cdp<FStep, FHuman, FResumed>(
     on_step: &mut FStep,
     on_human_required: &mut FHuman,
     on_human_resumed: &mut FResumed,
+    on_candidate_before_submit: &mut FPreSubmit,
 ) -> Result<SecurityRotateStepOutcome, String>
 where
     FStep: FnMut(&str, &str),
     FHuman: FnMut(HumanTakeoverInfo),
     FResumed: FnMut(&str),
+    FPreSubmit: FnMut(&str),
 {
     if control.is_cancelled() {
         return Ok(SecurityRotateStepOutcome::Cancelled(
@@ -2225,7 +2228,7 @@ where
         return Ok(watchdog_timeout_outcome("提交新密码前"));
     }
 
-    // 阶段 4：滚动提交按钮入视口并重新测量坐标 -> 视口内坐标点击，否则或无反应时 JS 兜底点击
+    // 阶段 4：滚动提交按钮入视口并重新测量坐标 -> 确认找到提交按钮后再写 WAL -> 视口内坐标点击，否则或无反应时 JS 兜底点击
     on_step("submit_new_password", "正在提交更改密码请求...");
     let latest_before_click = scan_password_page(cdp).await.unwrap_or(form_scan);
     let url_before_click = latest_before_click.url.clone();
@@ -2233,29 +2236,45 @@ where
         latest_before_click.is_password_change_path || is_myaccount_password_change_url(&url_before_click);
     let mut submitted = false;
     let mut used_coord_click = false;
+    let mut pre_submit_wal_written = false;
 
     let initial_measure = scroll_and_measure_submit_btn(cdp).await;
     if initial_measure.found {
         sleep(Duration::from_millis(180)).await;
         let remeasured = scroll_and_measure_submit_btn(cdp).await;
-        if remeasured.found
-            && remeasured.in_viewport
-            && cdp.click_point(remeasured.x, remeasured.y).await.is_ok()
-        {
-            submitted = true;
-            used_coord_click = true;
+        if remeasured.found && remeasured.in_viewport {
+            // Write-Ahead 预落盘：确认提交按钮在视口内即将点击前写入恢复黑匣子，避免 submit_button_not_found 产生无效 WAL
+            on_candidate_before_submit(new_password);
+            pre_submit_wal_written = true;
+            if cdp.click_point(remeasured.x, remeasured.y).await.is_ok() {
+                submitted = true;
+                used_coord_click = true;
+            }
         }
     }
     if !submitted {
-        let click_script = build_click_submit_btn_js();
-        let clicked = cdp
-            .eval_string(&click_script, false)
-            .await
-            .unwrap_or_default();
-        if clicked == "clicked" {
-            submitted = true;
+        // 兜底 JS 点击前先探测提交按钮是否存在，存在才写 WAL 再点击
+        let fallback_measure = if initial_measure.found {
+            initial_measure
+        } else {
+            scroll_and_measure_submit_btn(cdp).await
+        };
+        if fallback_measure.found {
+            if !pre_submit_wal_written {
+                on_candidate_before_submit(new_password);
+                pre_submit_wal_written = true;
+            }
+            let click_script = build_click_submit_btn_js();
+            let clicked = cdp
+                .eval_string(&click_script, false)
+                .await
+                .unwrap_or_default();
+            if clicked == "clicked" {
+                submitted = true;
+            }
         }
     }
+    let _ = pre_submit_wal_written;
     if !submitted {
         return Ok(SecurityRotateStepOutcome::Failed {
             reason_code: "submit_button_not_found".to_string(),
