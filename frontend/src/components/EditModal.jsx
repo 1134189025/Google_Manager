@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { X, Plus, FolderOpen, Eraser, RotateCcw, Loader2 } from 'lucide-react';
+import { X, Plus, FolderOpen, Eraser, RotateCcw, Loader2, KeyRound } from 'lucide-react';
 import api from '../services/api';
 import { extractPhoneAndSmsUrl, normalizeSmsUrlInput } from '../utils/smsUtils';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
@@ -38,6 +38,7 @@ const EditModal = ({
     onSubmit,
     onNotify,
     onBrowserStateChanged,
+    onOpenRotateSecurity,
 }) => {
     const phoneRef = useRef(null);
     const smsUrlRef = useRef(null);
@@ -599,6 +600,35 @@ const EditModal = ({
                                 <p className="mt-1 text-[11px] gm-text-3">每行一条，便于逐项管理和后续查看。</p>
                             </div>
                         </div>
+
+                        {account?.id && typeof onOpenRotateSecurity === 'function' && (
+                            <div className="gm-browser-panel flex items-center justify-between gap-2.5 flex-wrap">
+                                <div className="min-w-0">
+                                    <div className="text-xs font-medium gm-text-1">自动安全换密 / 换 2FA</div>
+                                    <p className="text-[11px] gm-text-3 leading-5">
+                                        {hasUnsavedEmailChange
+                                            ? '邮箱已修改但尚未保存，请先保存后再执行自动改密 / 换 2FA'
+                                            : '通过该账号的独立浏览器自动修改 Google 登录密码或更换 Authenticator 2FA 密钥，并同步写回本地数据库。'}
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction)}
+                                    onClick={() => {
+                                        if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction) return;
+                                        onClose?.();
+                                        onOpenRotateSecurity(account);
+                                    }}
+                                    className="gm-btn gm-btn-secondary gm-btn-sm shrink-0"
+                                    title={hasUnsavedEmailChange
+                                        ? '请先保存修改后的邮箱'
+                                        : '打开自动化任务中心为该账号自动修改密码或更换 2FA'}
+                                >
+                                    <KeyRound size={13} />
+                                    <span>自动改密 / 换 2FA</span>
+                                </button>
+                            </div>
+                        )}
 
                         <div className="gm-browser-panel space-y-2.5">
                             <div className="flex items-center justify-between gap-2 flex-wrap">

@@ -65,6 +65,7 @@ const AccountProbeDialog = ({
     accountAutomating = false,
     onOpenAutomationCenter,
     onRunSingleAutomation,
+    onOpenSingleRotateSecurity,
     onNotify,
     onClose,
 }) => {
@@ -1312,6 +1313,18 @@ const AccountProbeDialog = ({
                                 <span>{startingAutomation ? '正在启动…' : '全自动登录并检测'}</span>
                             </button>
                         ) : null}
+                        {!automationRunning && typeof onOpenSingleRotateSecurity === 'function' && (
+                            <button
+                                type="button"
+                                disabled={probing || isOauthBusy || startingAutomation}
+                                onClick={() => onOpenSingleRotateSecurity(account)}
+                                className="gm-btn gm-btn-secondary text-xs"
+                                title="自动修改该账号的 Google 登录密码或更换 Authenticator 2FA 密钥并写回管理器"
+                            >
+                                <KeyRound size={13} />
+                                <span>改密 / 换 2FA</span>
+                            </button>
+                        )}
                         <button
                             type="button"
                             disabled={probing || isOauthBusy || accountAutomating}

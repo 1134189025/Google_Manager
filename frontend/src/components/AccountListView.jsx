@@ -171,6 +171,8 @@ const AccountListView = ({
     onProbeStateChanged,
     pendingAction = null,
     onConsumePendingAction,
+    pendingRotateAccountRequest = null,
+    onConsumePendingRotateAccount,
 }) => {
     const [sortConfig, setSortConfig] = useState({ key: null, direction: null });
     const [probeFilter, setProbeFilter] = useState('all');
@@ -181,12 +183,14 @@ const AccountListView = ({
         mode: 'full_probe',
         scope: 'filtered',
         initialViewMode: 'auto',
+        singleTargetAccountId: null,
         openSeq: 0,
     });
     const [inlineRecentValuesByField, setInlineRecentValuesByField] = useState(() => buildEmptyRecentValues());
     const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
     const searchInputRef = useRef(null);
     const handledActionIdRef = useRef(0);
+    const handledRotateSeqRef = useRef(0);
     const silentRefreshTimerRef = useRef(null);
 
     const knownCategoryNames = useMemo(
@@ -534,9 +538,23 @@ const AccountListView = ({
             mode,
             scope,
             initialViewMode: resolvedViewMode,
+            singleTargetAccountId: options?.singleTargetAccountId ?? null,
             openSeq: (prev?.openSeq || 0) + 1,
         }));
     }, [automation.isRunning, automation.waitingHumanItems.length, countSourceAccounts.length, onNotify]);
+
+    const handleOpenSingleRotateSecurity = useCallback((acc) => {
+        if (!acc?.id) return;
+        setProbeDialogAccountId(null);
+        if (automationRunning) {
+            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
+            return;
+        }
+        openAutomationCenter('rotate_security', 'selected', {
+            startNew: true,
+            singleTargetAccountId: acc.id,
+        });
+    }, [automation.job?.mode, automationRunning, openAutomationCenter]);
 
     const handleRunSingleAutomation = useCallback(async (acc) => {
         if (!acc?.id) return;
@@ -554,6 +572,7 @@ const AccountListView = ({
             mode: 'full_probe',
             scope: 'selected',
             initialViewMode: 'monitor',
+            singleTargetAccountId: null,
             openSeq: (prev?.openSeq || 0) + 1,
         }));
         await automation.startJob({
@@ -1158,6 +1177,14 @@ const AccountListView = ({
         openAutomationCenter('full_probe', 'selected', { startNew: true });
     }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
+    const handleBatchRotateSecurity = useCallback(() => {
+        if (selectedAccountIds.length === 0) {
+            onNotify?.('请先勾选至少一个账号后再执行批量改密 / 换 2FA', 'warning');
+            return;
+        }
+        openAutomationCenter('rotate_security', 'selected', { startNew: true });
+    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
+
     const handleBatchProbeOAuth = useCallback(async () => {
         if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
@@ -1482,6 +1509,17 @@ const AccountListView = ({
         }
     }, [pendingAction, onConsumePendingAction, handleOpenExportDialog]);
 
+    // 响应来自 App（EditModal）的单账号改密 / 换 2FA 触发请求
+    useEffect(() => {
+        if (!pendingRotateAccountRequest?.seq || pendingRotateAccountRequest.seq === handledRotateSeqRef.current) return;
+        handledRotateSeqRef.current = pendingRotateAccountRequest.seq;
+        const targetAccount = pendingRotateAccountRequest.account;
+        onConsumePendingRotateAccount?.();
+        if (targetAccount?.id) {
+            handleOpenSingleRotateSecurity(targetAccount);
+        }
+    }, [pendingRotateAccountRequest, onConsumePendingRotateAccount, handleOpenSingleRotateSecurity]);
+
     const handleBatchClearBrowserCache = async () => {
         if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const targetIds = Array.from(selection.selectedIds);
@@ -1652,6 +1690,19 @@ const AccountListView = ({
                                 >
                                     <FluentIcon name="sparkle" size={16} />
                                     <span>一键全检</span>
+                                </GlassButton>
+                                <GlassButton
+                                    glass
+                                    pill
+                                    onClick={() => openAutomationCenter(
+                                        'rotate_security',
+                                        selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                        { startNew: true },
+                                    )}
+                                    title="批量自动修改 Google 登录密码与更换 Authenticator 2FA 密钥并写回管理器"
+                                >
+                                    <FluentIcon name="key" size={16} />
+                                    <span>改密/换2FA</span>
                                 </GlassButton>
                             </>
                         )}
@@ -1912,6 +1963,7 @@ const AccountListView = ({
                 onBatchResetBrowser={handleBatchResetBrowser}
                 onBatchAutoLogin={handleBatchAutoLogin}
                 onBatchAutoProbe={handleBatchAutoProbe}
+                onBatchRotateSecurity={handleBatchRotateSecurity}
                 onBatchProbe={handleBatchProbeOAuth}
                 onBatchProbeWithBrowser={handleBatchProbeWithBrowser}
                 batchProbeProgress={accountProbes.batchProgress}
@@ -2162,6 +2214,7 @@ const AccountListView = ({
                     openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
                 }}
                 onRunSingleAutomation={handleRunSingleAutomation}
+                onOpenSingleRotateSecurity={handleOpenSingleRotateSecurity}
                 onNotify={onNotify}
                 onClose={() => setProbeDialogAccountId(null)}
             />
@@ -2193,6 +2246,7 @@ const AccountListView = ({
                 initialMode={automationModal.mode}
                 initialScope={automationModal.scope}
                 initialViewMode={automationModal.initialViewMode}
+                singleTargetAccountId={automationModal.singleTargetAccountId ?? null}
                 openSeq={automationModal.openSeq}
                 selectedIds={selectedAccountIds}
                 filteredIds={currentResultAccountIds}

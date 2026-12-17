@@ -17,6 +17,7 @@ const BatchToolbar = ({
     onBatchResetBrowser,
     onBatchAutoLogin,
     onBatchAutoProbe,
+    onBatchRotateSecurity,
     onBatchProbe,
     onBatchProbeWithBrowser,
     batchProbeProgress,
@@ -179,6 +180,20 @@ const BatchToolbar = ({
                     >
                         <FluentIcon name="shield" size={15} />
                         <span>批量全自动检测</span>
+                    </button>
+                )}
+
+                {onBatchRotateSecurity && (
+                    <button
+                        type="button"
+                        onClick={onBatchRotateSecurity}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="批量自动修改选中账号的 Google 登录密码与更换 Authenticator 2FA 密钥并写回管理器"
+                    >
+                        <FluentIcon name="key" size={15} />
+                        <span>批量改密/换2FA</span>
                     </button>
                 )}
 

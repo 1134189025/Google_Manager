@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, Result, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -292,6 +292,100 @@ pub fn update_account(conn: &Connection, id: i64, input: &AccountInput) -> Resul
     tx.commit().map_err(|e| e.to_string())?;
 
     get_account_by_id(conn, id)
+}
+
+/// 仅原子更新单个账号的密码字段（绝不触碰其他字段、不写 account_history、不锁 manual_status_locked）。
+/// 写库前必须在同一连接上通过 `verify_account_email_unchanged` 防串号校验。
+#[allow(dead_code)]
+pub fn update_account_password_only(
+    conn: &Connection,
+    id: i64,
+    expected_email: &str,
+    new_password: &str,
+) -> Result<Account, String> {
+    if new_password.is_empty() || new_password.trim().is_empty() {
+        return Err("新密码不能为空或纯空白".to_string());
+    }
+    if new_password.chars().any(|c| c.is_control()) {
+        return Err("新密码不能包含控制字符".to_string());
+    }
+
+    if !crate::assets_db::verify_account_email_unchanged(conn, id, expected_email)? {
+        return Err("安全轮换写库中止：账号邮箱已变更或账号已被删除".to_string());
+    }
+
+    let changed = conn
+        .execute(
+            "UPDATE accounts SET password = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
+            params![new_password, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("安全轮换写库中止：账号不存在或已被删除".to_string());
+    }
+
+    get_account_by_id(conn, id)
+}
+
+/// 仅原子更新单个账号的 2FA secret 字段（自动经 `totp::normalize_secret` 校验并规范化为连续大写 Base32）。
+/// 绝不触碰其他字段、不写 account_history、不锁 manual_status_locked。
+#[allow(dead_code)]
+pub fn update_account_secret_only(
+    conn: &Connection,
+    id: i64,
+    expected_email: &str,
+    new_secret: &str,
+) -> Result<Account, String> {
+    let normalized = crate::totp::normalize_secret(new_secret)?;
+
+    if !crate::assets_db::verify_account_email_unchanged(conn, id, expected_email)? {
+        return Err("安全轮换写库中止：账号邮箱已变更或账号已被删除".to_string());
+    }
+
+    let changed = conn
+        .execute(
+            "UPDATE accounts SET secret = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
+            params![normalized, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("安全轮换写库中止：账号不存在或已被删除".to_string());
+    }
+
+    get_account_by_id(conn, id)
+}
+
+/// 提交歧义（Ambiguous Commit）防丢凭证兜底：
+/// 当页面提交改密或换 2FA 后因断网/DOM 异常无法 100% 确认是否已在 Google 生效时，
+/// 绝不覆盖数据库原字段，而是把候选新凭证追加写入 `<数据目录>/security_rotate_recovery.jsonl`
+/// 返回写入的文件完整路径，方便人工核对恢复，彻底防丢号。
+#[allow(dead_code)]
+pub fn append_security_rotate_recovery_record(
+    account_id: i64,
+    email: &str,
+    kind: &str, // "password" | "totp_secret"
+    candidate_value: &str,
+    reason: &str,
+) -> Result<String, String> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {}", e))?;
+    let path = dir.join("security_rotate_recovery.jsonl");
+    let record = serde_json::json!({
+        "recorded_at": chrono::Utc::now().to_rfc3339(),
+        "account_id": account_id,
+        "email": email.trim(),
+        "kind": kind,
+        "candidate_value": candidate_value,
+        "reason": reason,
+    });
+    let line = serde_json::to_string(&record).map_err(|e| format!("序列化恢复记录失败: {}", e))?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("打开安全轮换恢复记录文件失败: {}", e))?;
+    writeln!(file, "{}", line).map_err(|e| format!("写入安全轮换恢复记录失败: {}", e))?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 /// 删除账号

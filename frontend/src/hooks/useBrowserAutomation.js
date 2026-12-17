@@ -25,6 +25,8 @@ const RUNNING_ITEM_STATUSES = new Set([
     'probing_antigravity',
     'probing_membership',
     'probing_colab',
+    'rotating_password',
+    'rotating_totp',
 ]);
 const LOGIN_STATE_TOUCHING_STATUSES = new Set([
     'launching',

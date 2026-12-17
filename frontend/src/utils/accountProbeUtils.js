@@ -224,11 +224,76 @@ export function formatAutomationHumanReason(reason) {
             return '请在浏览器窗口中手动点击允许完成 OAuth 授权';
         case 'account_disabled':
             return '账号已被 Google 停用或风控限制';
+        case 'identity_unverifiable':
+            return '无法验证身份（已自动结束）';
+        case 'security_change_blocked':
+            return 'Google 风控限制修改（已自动结束）';
+        case 'totp_setup_required':
+            return '未开启两步验证，请先完成前置开启';
+        case 'password_rejected':
+            return '新密码未通过 Google 强度/历史校验';
+        case 'watchdog_timeout':
+            return '单账号执行超时（看门狗已自动退出）';
+        case 'unexpected_page':
+            return '页面跳转异常（已自动退出）';
         case 'unknown_challenge':
             return '触发未知安全验证，请查看浏览器窗口完成操作';
         default:
             return reason ? String(reason) : '需要人工在浏览器中完成验证';
     }
+}
+
+const STRONG_PASSWORD_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const STRONG_PASSWORD_LOWER = 'abcdefghjkmnpqrstuvwxyz';
+const STRONG_PASSWORD_DIGITS = '23456789';
+const STRONG_PASSWORD_SYMBOLS = '!@#$%^&*+=?';
+const STRONG_PASSWORD_ALL = `${STRONG_PASSWORD_UPPER}${STRONG_PASSWORD_LOWER}${STRONG_PASSWORD_DIGITS}${STRONG_PASSWORD_SYMBOLS}`;
+
+function randomIndex(max) {
+    if (max <= 1) return 0;
+    const cryptoApi = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+    if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+        const limit = Math.floor(0x100000000 / max) * max;
+        const buf = new Uint32Array(1);
+        let value = 0;
+        do {
+            cryptoApi.getRandomValues(buf);
+            value = buf[0];
+        } while (value >= limit);
+        return value % max;
+    }
+    return Math.floor(Math.random() * max);
+}
+
+/**
+ * 前端自定义密码输入框旁「随机填充」使用的强密码生成器：
+ * 含大写 / 小写 / 数字 / 安全符号（!@#$%^&*+=?），排除易混淆字符（I/O/l/o/0/1）以及导入分隔符（| / -）。
+ */
+export function generateClientPreviewStrongPassword(length = 16) {
+    const parsed = Number(length);
+    const targetLen = Number.isFinite(parsed)
+        ? Math.max(8, Math.min(64, Math.floor(parsed)))
+        : 16;
+
+    const chars = [
+        STRONG_PASSWORD_UPPER[randomIndex(STRONG_PASSWORD_UPPER.length)],
+        STRONG_PASSWORD_LOWER[randomIndex(STRONG_PASSWORD_LOWER.length)],
+        STRONG_PASSWORD_DIGITS[randomIndex(STRONG_PASSWORD_DIGITS.length)],
+        STRONG_PASSWORD_SYMBOLS[randomIndex(STRONG_PASSWORD_SYMBOLS.length)],
+    ];
+
+    while (chars.length < targetLen) {
+        chars.push(STRONG_PASSWORD_ALL[randomIndex(STRONG_PASSWORD_ALL.length)]);
+    }
+
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+        const j = randomIndex(i + 1);
+        const tmp = chars[i];
+        chars[i] = chars[j];
+        chars[j] = tmp;
+    }
+
+    return chars.join('');
 }
 
 export const AUTOMATION_ITEM_STATUS_META = {
@@ -241,6 +306,8 @@ export const AUTOMATION_ITEM_STATUS_META = {
     probing_antigravity: { label: '反重力验封中', tone: 'running', spinning: true },
     probing_membership: { label: '扫描会员/家庭组', tone: 'running', spinning: true },
     probing_colab: { label: '采集 Colab CU', tone: 'running', spinning: true },
+    rotating_password: { label: '正在改密码', tone: 'running', spinning: true },
+    rotating_totp: { label: '正在换 2FA', tone: 'running', spinning: true },
     succeeded: { label: '已完成', tone: 'success', spinning: false },
     skipped: { label: '已跳过', tone: 'muted', spinning: false },
     failed: { label: '失败', tone: 'error', spinning: false },

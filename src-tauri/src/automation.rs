@@ -1,8 +1,8 @@
 //! 浏览器自动化并发调度中心
 //!
-//! - 统一调度三种任务模式：`login_only` / `full_probe` / `probe_fast_oauth`
+//! - 统一调度四种任务模式：`login_only` / `full_probe` / `probe_fast_oauth` / `rotate_security`
 //! - 严格遵循锁纪律：所有 `Database` Mutex 读写均在独立短块内完成，绝不跨 `.await` 持锁
-//! - 支持多账号并发 worker、错峰启动、项间随机抖动节流、暂停/恢复/停止、单账号跳过、窗口聚焦与人工卡点自动扫描续跑
+//! - 支持多账号并发 worker、错峰启动、项间随机抖动节流、暂停/恢复/停止、单账号跳过、窗口聚焦、人工卡点自动扫描续跑与连续风控熔断器
 //! - 实时向前端发射 `automation-job-updated` / `automation-item-updated` / `automation-human-required` 三类事件
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ use crate::google_auto_login::{
     self, GoogleLoginCredentials, HumanTakeoverInfo, LoginControl, LoginGoal,
 };
 use crate::membership_probe;
+use crate::security_rotate_password::{self, SecurityRotateStepOutcome};
+use crate::security_rotate_totp;
 use crate::sms::SmsService;
 
 const MAX_ITEM_LOGS: usize = 30;
@@ -47,7 +49,7 @@ pub const EVENT_AUTOMATION_HUMAN_REQUIRED: &str = "automation-human-required";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartAutomationJobRequest {
-    pub mode: String, // "login_only" | "full_probe" | "probe_fast_oauth"
+    pub mode: String, // "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security"
     #[serde(default)]
     pub account_ids: Option<Vec<i64>>,
     #[serde(default)]
@@ -62,13 +64,25 @@ pub struct StartAutomationJobRequest {
     pub skip_already_logged_in: Option<bool>,
     #[serde(default)]
     pub force_recheck: Option<bool>,
+    #[serde(default)]
+    pub rotate_password: Option<bool>,
+    #[serde(default)]
+    pub rotate_totp: Option<bool>,
+    #[serde(default)]
+    pub password_mode: Option<String>, // "random" | "custom"
+    #[serde(default)]
+    pub custom_password: Option<String>,
+    #[serde(default)]
+    pub password_length: Option<u32>, // 12..=32，默认 16
+    #[serde(default)]
+    pub circuit_breaker_threshold: Option<u32>, // 连续风控熔断阈值，默认 4；0 表示关闭
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutomationItemSnapshot {
     pub account_id: i64,
     pub email: String,
-    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "oauth" | "probing_antigravity" | "probing_membership" | "probing_colab" | "succeeded" | "skipped" | "failed" | "cancelled"
+    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "oauth" | "probing_antigravity" | "probing_membership" | "probing_colab" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
     pub step: String,
     pub message: Option<String>,
     pub human_reason: Option<String>,
@@ -94,6 +108,8 @@ pub struct AutomationJobSnapshot {
     pub succeeded: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub pause_reason: Option<String>,
+    pub pause_message: Option<String>,
     pub items: Vec<AutomationItemSnapshot>,
 }
 
@@ -130,6 +146,12 @@ struct EffectiveJobConfig {
     enable_membership_scan: bool,
     skip_already_logged_in: bool,
     force_recheck: bool,
+    rotate_password: bool,
+    rotate_totp: bool,
+    password_mode: String,
+    custom_password: Option<String>,
+    password_length: usize,
+    circuit_breaker_threshold: usize,
 }
 
 #[derive(Clone)]
@@ -145,6 +167,8 @@ struct AutomationInner {
     job_running: AtomicBool,
     paused: AtomicBool,
     stopping: AtomicBool,
+    breaker_epoch: AtomicUsize,
+    consecutive_risk_failures: AtomicUsize,
     active_items: Mutex<HashMap<i64, ActiveItemRuntime>>,
 }
 
@@ -160,6 +184,8 @@ impl BrowserAutomationManager {
                 job_running: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
+                breaker_epoch: AtomicUsize::new(0),
+                consecutive_risk_failures: AtomicUsize::new(0),
                 active_items: Mutex::new(HashMap::new()),
             }),
         }
@@ -178,10 +204,10 @@ impl BrowserAutomationManager {
         let mode = request.mode.trim().to_ascii_lowercase();
         if !matches!(
             mode.as_str(),
-            "login_only" | "full_probe" | "probe_fast_oauth"
+            "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security"
         ) {
             return Err(format!(
-                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth）",
+                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth / rotate_security）",
                 request.mode
             ));
         }
@@ -208,6 +234,40 @@ impl BrowserAutomationManager {
                 return Err("未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试".to_string());
             }
 
+            let rotate_password = request.rotate_password.unwrap_or(true);
+            let rotate_totp = request.rotate_totp.unwrap_or(true);
+            let password_mode = request
+                .password_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("random")
+                .to_ascii_lowercase();
+            let mut validated_custom_password: Option<String> = None;
+
+            if mode == "rotate_security" {
+                if !rotate_password && !rotate_totp {
+                    return Err("请至少勾选「修改密码」或「更换 2FA」其中一项".to_string());
+                }
+                if !matches!(password_mode.as_str(), "random" | "custom") {
+                    return Err(format!(
+                        "不支持的密码生成模式：{}（仅允许 random / custom）",
+                        password_mode
+                    ));
+                }
+                if rotate_password && password_mode == "custom" {
+                    let valid = security_rotate_password::validate_custom_password(
+                        request.custom_password.as_deref().unwrap_or(""),
+                    )?;
+                    validated_custom_password = Some(valid);
+                }
+                // 任务级自动备份：每批次只执行一次 VACUUM INTO（此时不在活跃事务内）
+                database::create_backup(&conn, Some("before_security_rotate"))?;
+            }
+
+            let password_length = request.password_length.unwrap_or(16).clamp(12, 32) as usize;
+            let circuit_breaker_threshold = request.circuit_breaker_threshold.unwrap_or(4) as usize;
+
             let effective = EffectiveJobConfig {
                 mode: mode.clone(),
                 concurrency: request
@@ -231,6 +291,12 @@ impl BrowserAutomationManager {
                     .skip_already_logged_in
                     .unwrap_or(saved.skip_already_logged_in),
                 force_recheck: request.force_recheck.unwrap_or(false),
+                rotate_password,
+                rotate_totp,
+                password_mode,
+                custom_password: validated_custom_password,
+                password_length,
+                circuit_breaker_threshold,
             };
             Ok((effective, target_accounts))
         })();
@@ -245,6 +311,10 @@ impl BrowserAutomationManager {
 
         self.inner.paused.store(false, Ordering::SeqCst);
         self.inner.stopping.store(false, Ordering::SeqCst);
+        self.inner.breaker_epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .consecutive_risk_failures
+            .store(0, Ordering::SeqCst);
         {
             let mut active = self
                 .inner
@@ -287,6 +357,8 @@ impl BrowserAutomationManager {
             succeeded: 0,
             skipped: 0,
             failed: 0,
+            pause_reason: None,
+            pause_message: None,
             items,
         };
         recompute_job_counts(&mut initial_snapshot);
@@ -326,6 +398,10 @@ impl BrowserAutomationManager {
     }
 
     pub fn resume_job(&self, app: &AppHandle) -> Option<AutomationJobSnapshot> {
+        self.inner.breaker_epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .consecutive_risk_failures
+            .store(0, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
         let updated = {
             let mut guard = self.inner.job.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +409,8 @@ impl BrowserAutomationManager {
                 if job.status == "paused" && !self.inner.stopping.load(Ordering::SeqCst) {
                     job.status = "running".to_string();
                 }
+                job.pause_reason = None;
+                job.pause_message = None;
                 Some(job.clone())
             } else {
                 None
@@ -355,6 +433,8 @@ impl BrowserAutomationManager {
                 if matches!(job.status.as_str(), "running" | "paused") {
                     job.status = "stopping".to_string();
                 }
+                job.pause_reason = None;
+                job.pause_message = None;
                 Some(job.clone())
             } else {
                 None
@@ -523,7 +603,77 @@ fn is_running_item_status(status: &str) -> bool {
             | "probing_antigravity"
             | "probing_membership"
             | "probing_colab"
+            | "rotating_password"
+            | "rotating_totp"
     )
+}
+
+fn reset_risk_streak(inner: &AutomationInner, item_breaker_epoch: usize) {
+    if inner.breaker_epoch.load(Ordering::SeqCst) == item_breaker_epoch {
+        inner
+            .consecutive_risk_failures
+            .store(0, Ordering::SeqCst);
+    }
+}
+
+fn record_risk_signal_and_maybe_trip_breaker(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    config: &EffectiveJobConfig,
+    item_breaker_epoch: usize,
+    reason_label: &str,
+) {
+    if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
+        return;
+    }
+    let count = inner
+        .consecutive_risk_failures
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
+        return;
+    }
+    let threshold = config.circuit_breaker_threshold;
+    if threshold == 0 || count < threshold {
+        return;
+    }
+    if inner.stopping.load(Ordering::SeqCst) || inner.paused.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let snapshot_to_emit = {
+        let mut guard = inner.job.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.breaker_epoch.load(Ordering::SeqCst) != item_breaker_epoch {
+            None
+        } else if let Some(ref mut job) = *guard {
+            if job.job_id == job_id
+                && job.total >= threshold
+                && job.status == "running"
+                && !inner.stopping.load(Ordering::SeqCst)
+                && inner
+                    .paused
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                job.status = "paused".to_string();
+                job.pause_reason = Some("circuit_breaker".to_string());
+                job.pause_message = Some(format!(
+                    "连续 {} 个账号触发 Google 身份验证/风控拦截（{}），已自动暂停队列保护剩余账号。请更换代理 IP 后点击「恢复」继续",
+                    count, reason_label
+                ));
+                Some(job.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(snap) = snapshot_to_emit {
+        emit_job_updated(app, &snap);
+    }
 }
 
 fn recompute_job_counts(job: &mut AutomationJobSnapshot) {
@@ -812,6 +962,8 @@ async fn run_scheduler_loop(
                 } else {
                     "completed".to_string()
                 };
+                job.pause_reason = None;
+                job.pause_message = None;
                 job.finished_at = Some(finished_at);
                 Some(job.clone())
             } else {
@@ -1155,6 +1307,26 @@ async fn execute_automation_item(
                 gemini_override.as_ref(),
                 colab_tokens_opt,
                 colab_override.as_ref(),
+                effective_browser.as_deref(),
+                &profiles_root,
+                &control,
+                &skip_requested,
+            )
+            .await;
+        }
+        "rotate_security" => {
+            execute_rotate_security(
+                app,
+                inner,
+                job_id,
+                config,
+                &db,
+                &browser_coord,
+                &sms,
+                account_id,
+                &email,
+                &old_status,
+                &creds,
                 effective_browser.as_deref(),
                 &profiles_root,
                 &control,
@@ -1839,6 +2011,11 @@ async fn execute_login_only(
                     final_window_open = true;
                     ("failed".to_string(), outcome.step, outcome.message)
                 }
+                "terminal_failed" => {
+                    managed_proc.close_gracefully(Some(&cdp_client)).await;
+                    clear_active_item_pid(inner, account_id);
+                    ("failed".to_string(), outcome.step, outcome.message)
+                }
                 "cancelled" => {
                     managed_proc.close_gracefully(Some(&cdp_client)).await;
                     clear_active_item_pid(inner, account_id);
@@ -2415,6 +2592,11 @@ async fn execute_full_probe(
                     aborted_status = Some(("failed", outcome.step, outcome.message));
                     None
                 }
+                "terminal_failed" => {
+                    keep_window_open_for_human = false;
+                    aborted_status = Some(("failed", outcome.step, outcome.message));
+                    None
+                }
                 "cancelled" => {
                     aborted_status =
                         Some(("cancelled", "cancelled".to_string(), outcome.message));
@@ -2559,6 +2741,11 @@ async fn execute_full_probe(
                         }
                         Ok(outcome) if outcome.status == "manual_action_needed" => {
                             keep_window_open_for_human = true;
+                            aborted_status = Some(("failed", outcome.step, outcome.message));
+                            Err(String::new())
+                        }
+                        Ok(outcome) if outcome.status == "terminal_failed" => {
+                            keep_window_open_for_human = false;
                             aborted_status = Some(("failed", outcome.step, outcome.message));
                             Err(String::new())
                         }
@@ -2938,6 +3125,997 @@ async fn execute_full_probe(
             format!("{}（部分异常：{}）", notes.join(" · "), errors.join("；"))
         };
         ("failed".to_string(), "partial_error".to_string(), msg)
+    };
+
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        probe,
+        account,
+        status_synced,
+        true,
+        |it| {
+            it.status = final_status;
+            it.step = final_step;
+            it.human_reason = None;
+            it.message = Some(final_msg.clone());
+            it.finished_at = Some(finished_at);
+            it.window_open = final_window_open;
+            if should_keep_by_config {
+                push_item_log(it, "按设置保留已登录浏览器窗口");
+            }
+            push_item_log(it, &final_msg);
+        },
+    );
+}
+
+fn is_risk_login_step(step: &str) -> bool {
+    matches!(
+        step,
+        "identity_unverifiable" | "security_change_blocked" | "browser_not_secure"
+    )
+}
+
+fn format_risk_reason_label(code: &str) -> &'static str {
+    match code {
+        "identity_unverifiable" => "无法验证身份",
+        "security_change_blocked" => "安全更改被拦截",
+        "browser_not_secure" => "浏览器/环境不安全",
+        "account_disabled" => "账号已停用",
+        _ => "Google 安全风控拦截",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_rotate_security(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    config: &EffectiveJobConfig,
+    db: &Database,
+    browser_coord: &BrowserProbeCoordinator,
+    sms: &SmsService,
+    account_id: i64,
+    email: &str,
+    old_status: &str,
+    creds: &GoogleLoginCredentials,
+    effective_browser: Option<&std::path::Path>,
+    profiles_root: &std::path::Path,
+    control: &LoginControl,
+    skip_requested: &AtomicBool,
+) {
+    let item_breaker_epoch = inner.breaker_epoch.load(Ordering::SeqCst);
+
+    // ─── 阶段 1：启动独立浏览器 + 登录与防串号核验 ──────────────────
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        true,
+        |it| {
+            it.status = "launching".to_string();
+            it.step = "launching".to_string();
+            it.message = Some("正在启动账号独立浏览器进行安全轮换...".to_string());
+            push_item_log(it, "正在启动账号独立浏览器");
+        },
+    );
+
+    let mut managed_proc = match cdp::launch_visible_automation_browser(
+        effective_browser,
+        profiles_root,
+        email,
+        "about:blank",
+        browser_coord,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            let err_msg = format_browser_launch_error(&err);
+            let (probe, account, status_synced) =
+                read_final_account_and_probe(db, account_id, old_status);
+            let now = Utc::now().to_rfc3339();
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                probe,
+                account,
+                status_synced,
+                true,
+                |it| {
+                    it.status = "failed".to_string();
+                    it.step = "launch_failed".to_string();
+                    it.message = Some(err_msg.clone());
+                    it.finished_at = Some(now);
+                    it.window_open = false;
+                    push_item_log(it, &format!("启动浏览器失败：{}", err_msg));
+                },
+            );
+            return;
+        }
+    };
+
+    register_active_item_pid(inner, account_id, managed_proc.pid());
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        true,
+        |it| {
+            it.window_open = true;
+            it.message = Some("正在连接浏览器调试通道...".to_string());
+        },
+    );
+
+    let cdp_client = match connect_and_prepare_cdp(managed_proc.cdp_port()).await {
+        Ok(c) => c,
+        Err(err) => {
+            managed_proc.close_gracefully(None).await;
+            clear_active_item_pid(inner, account_id);
+            let (probe, account, status_synced) =
+                read_final_account_and_probe(db, account_id, old_status);
+            let now = Utc::now().to_rfc3339();
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                probe,
+                account,
+                status_synced,
+                true,
+                |it| {
+                    it.status = "failed".to_string();
+                    it.step = "cdp_failed".to_string();
+                    it.message = Some(err.clone());
+                    it.finished_at = Some(now);
+                    it.window_open = false;
+                    push_item_log(it, &err);
+                },
+            );
+            return;
+        }
+    };
+
+    let human_timeout = Duration::from_secs(config.human_timeout_sec);
+    let mut keep_window_open_for_human = false;
+    let mut aborted_status: Option<(&'static str, String, String)> = None;
+    let mut risk_signal_label: Option<&'static str> = None;
+    let mut notes: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut password_rotated = false;
+
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        false,
+        |it| {
+            it.status = "logging_in".to_string();
+            it.step = "logging_in".to_string();
+            it.message = Some("正在校验并自动登录 Google 账号...".to_string());
+            push_item_log(it, "阶段 1：确保 Google 登录会话");
+        },
+    );
+
+    let login_res = google_auto_login::run_google_login_with_takeover(
+        &cdp_client,
+        creds,
+        LoginGoal::GoogleSession,
+        "https://accounts.google.com/",
+        Some(sms),
+        human_timeout,
+        control,
+        |step, msg| {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    if it.status != "waiting_human" {
+                        it.status = "logging_in".to_string();
+                    }
+                    it.step = step.to_string();
+                    it.message = Some(msg.to_string());
+                    push_item_log(it, msg);
+                },
+            );
+        },
+        |info| {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                true,
+                |it| {
+                    it.status = "waiting_human".to_string();
+                    it.step = info.reason.clone();
+                    it.human_reason = Some(info.reason.clone());
+                    it.current_url = if info.url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(info.url.clone())
+                    };
+                    it.message = Some(info.message.clone());
+                    push_item_log(it, &format!("需要人工接管：{}", info.message));
+                },
+            );
+            emit_human_required(app, job_id, account_id, email, &info);
+        },
+        |resume_msg| {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "resuming".to_string();
+                    it.step = "resuming".to_string();
+                    it.human_reason = None;
+                    it.message = Some(resume_msg.to_string());
+                    push_item_log(it, resume_msg);
+                },
+            );
+        },
+    )
+    .await;
+
+    let verified_email_opt: Option<String> = if skip_requested.load(Ordering::SeqCst) {
+        aborted_status = Some((
+            "skipped",
+            "skipped".to_string(),
+            "用户已跳过该账号".to_string(),
+        ));
+        None
+    } else {
+        match login_res {
+            Ok(outcome) => match outcome.status.as_str() {
+                "already_logged_in" | "done" => {
+                    if outcome.status == "already_logged_in" {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                push_item_log(
+                                    it,
+                                    "浏览器已登录目标账号，继续执行安全凭据轮换",
+                                );
+                            },
+                        );
+                    }
+                    save_login_status_short_lock(db, account_id, email, "logged_in");
+                    match verify_google_session_on_cdp(&cdp_client, email).await {
+                        Ok(verified) => Some(verified),
+                        Err(err) => {
+                            if err.contains("BROWSER_ACCOUNT_MISMATCH:") {
+                                save_login_status_short_lock(db, account_id, email, "mismatch");
+                            }
+                            aborted_status =
+                                Some(("failed", "verify_session_failed".to_string(), err));
+                            None
+                        }
+                    }
+                }
+                "terminal_failed" => {
+                    if is_risk_login_step(outcome.step.as_str()) {
+                        risk_signal_label = Some(format_risk_reason_label(outcome.step.as_str()));
+                    }
+                    aborted_status = Some(("failed", outcome.step, outcome.message));
+                    None
+                }
+                "manual_action_needed" => {
+                    save_login_status_short_lock(db, account_id, email, "needs_human");
+                    if outcome.step == "browser_not_secure" {
+                        risk_signal_label = Some(format_risk_reason_label("browser_not_secure"));
+                        keep_window_open_for_human = false;
+                    } else {
+                        keep_window_open_for_human = true;
+                    }
+                    aborted_status = Some(("failed", outcome.step, outcome.message));
+                    None
+                }
+                "cancelled" => {
+                    aborted_status = Some((
+                        if skip_requested.load(Ordering::SeqCst) {
+                            "skipped"
+                        } else {
+                            "cancelled"
+                        },
+                        "cancelled".to_string(),
+                        outcome.message,
+                    ));
+                    None
+                }
+                _ => {
+                    if outcome.message.contains("BROWSER_ACCOUNT_MISMATCH:") {
+                        save_login_status_short_lock(db, account_id, email, "mismatch");
+                    }
+                    if is_risk_login_step(outcome.step.as_str()) {
+                        risk_signal_label = Some(format_risk_reason_label(outcome.step.as_str()));
+                    }
+                    aborted_status = Some(("failed", outcome.step, outcome.message));
+                    None
+                }
+            },
+            Err(err) => {
+                if err.contains("BROWSER_ACCOUNT_MISMATCH:") {
+                    save_login_status_short_lock(db, account_id, email, "mismatch");
+                }
+                aborted_status = Some(("failed", "login_error".to_string(), err));
+                None
+            }
+        }
+    };
+
+    if verified_email_opt.is_some()
+        && aborted_status.is_none()
+        && !control.is_cancelled()
+        && !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+    {
+        // 可变凭据副本：阶段 2 改密成功后立即热更新密码，确保阶段 3 换 2FA 触发 Reauth 时自动使用新密码
+        let mut active_creds = creds.clone();
+        let mut continue_to_totp = true;
+
+        // ─── 阶段 2：修改 Google 登录密码 ─────────────────────────────
+        if config.rotate_password {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "rotating_password".to_string();
+                    it.step = "rotating_password".to_string();
+                    it.message = Some("正在自动修改 Google 登录密码...".to_string());
+                    push_item_log(it, "开始自动修改 Google 登录密码...");
+                },
+            );
+
+            let candidate_pwd_res: Result<String, String> = if config.password_mode == "custom" {
+                Ok(config.custom_password.clone().unwrap_or_default())
+            } else {
+                match security_rotate_password::generate_strong_password(config.password_length) {
+                    Ok(pwd) if pwd == active_creds.password => {
+                        security_rotate_password::generate_strong_password(config.password_length)
+                    }
+                    other => other,
+                }
+            };
+
+            match candidate_pwd_res {
+                Err(err) => {
+                    errors.push(format!("生成新密码失败：{}", err));
+                    continue_to_totp = false;
+                }
+                Ok(candidate_pwd) => {
+                    let mut on_step = |step: &str, msg: &str| {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                if it.status != "waiting_human" {
+                                    it.status = "rotating_password".to_string();
+                                }
+                                it.step = step.to_string();
+                                it.message = Some(msg.to_string());
+                                push_item_log(it, msg);
+                            },
+                        );
+                    };
+                    let mut on_human_required = |info: HumanTakeoverInfo| {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            true,
+                            |it| {
+                                it.status = "waiting_human".to_string();
+                                it.step = info.reason.clone();
+                                it.human_reason = Some(info.reason.clone());
+                                it.current_url = if info.url.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(info.url.clone())
+                                };
+                                it.message = Some(info.message.clone());
+                                push_item_log(it, &format!("修改密码需要人工接管：{}", info.message));
+                            },
+                        );
+                        emit_human_required(app, job_id, account_id, email, &info);
+                    };
+                    let mut on_human_resumed = |resume_msg: &str| {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                it.status = "resuming".to_string();
+                                it.step = "resuming".to_string();
+                                it.human_reason = None;
+                                it.message = Some(resume_msg.to_string());
+                                push_item_log(it, resume_msg);
+                            },
+                        );
+                    };
+
+                    let pwd_res = security_rotate_password::rotate_google_password_on_cdp(
+                        &cdp_client,
+                        &active_creds,
+                        &candidate_pwd,
+                        Some(sms),
+                        control,
+                        human_timeout,
+                        &mut on_step,
+                        &mut on_human_required,
+                        &mut on_human_resumed,
+                    )
+                    .await;
+
+                    match pwd_res {
+                        Ok(SecurityRotateStepOutcome::Confirmed { value: new_pwd, .. }) => {
+                            let save_res = {
+                                let conn = db.0.lock().map_err(|e| e.to_string());
+                                match conn {
+                                    Ok(conn) => database::update_account_password_only(
+                                        &conn,
+                                        account_id,
+                                        email,
+                                        &new_pwd,
+                                    ),
+                                    Err(e) => Err(e),
+                                }
+                            };
+                            match save_res {
+                                Ok(updated_account) => {
+                                    // 立刻热更新内存密码，供阶段 3 2FA Reauth 使用
+                                    active_creds.password = new_pwd;
+                                    password_rotated = true;
+                                    notes.push("密码已更新".to_string());
+                                    update_item_state(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        account_id,
+                                        None,
+                                        Some(updated_account),
+                                        false,
+                                        false,
+                                        |it| {
+                                            push_item_log(
+                                                it,
+                                                "Google 登录密码修改成功，已自动写回管理器",
+                                            );
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    // 写库失败时将新密码落盘到恢复日志，防止新密码丢失
+                                    let rec_hint =
+                                        match database::append_security_rotate_recovery_record(
+                                            account_id,
+                                            email,
+                                            "password",
+                                            &new_pwd,
+                                            &err,
+                                        ) {
+                                            Ok(path) => {
+                                                format!("（候选新密码已备份至恢复文件：{}）", path)
+                                            }
+                                            Err(rec_err) => {
+                                                format!("（备份恢复记录失败：{}）", rec_err)
+                                            }
+                                        };
+                                    let msg = format!(
+                                        "Google 密码已修改，但写回本地库失败：{}{}；已中止后续步骤",
+                                        err, rec_hint
+                                    );
+                                    errors.push(msg.clone());
+                                    update_item_state(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        account_id,
+                                        None,
+                                        None,
+                                        false,
+                                        false,
+                                        |it| {
+                                            push_item_log(it, &msg);
+                                        },
+                                    );
+                                    continue_to_totp = false;
+                                }
+                            }
+                        }
+                        Ok(SecurityRotateStepOutcome::TerminalFailed {
+                            reason_code,
+                            message,
+                            is_risk_signal,
+                        }) => {
+                            if is_risk_signal || is_risk_login_step(reason_code.as_str()) {
+                                risk_signal_label =
+                                    Some(format_risk_reason_label(reason_code.as_str()));
+                            }
+                            aborted_status = Some(("failed", reason_code, message));
+                            continue_to_totp = false;
+                        }
+                        Ok(SecurityRotateStepOutcome::Ambiguous {
+                            candidate_value,
+                            reason,
+                        }) => {
+                            // 状态不明：绝不覆写主库旧密码，落盘恢复记录并中止 2FA 步骤
+                            let rec_hint = match database::append_security_rotate_recovery_record(
+                                account_id,
+                                email,
+                                "password",
+                                &candidate_value,
+                                &reason,
+                            ) {
+                                Ok(path) => format!(
+                                    "候选新密码已安全写入恢复文件：{}（未覆盖本地旧密码，请核实后再更新）",
+                                    path
+                                ),
+                                Err(rec_err) => format!(
+                                    "未覆盖本地旧密码，且写入恢复文件失败：{}",
+                                    rec_err
+                                ),
+                            };
+                            let msg = format!(
+                                "修改密码结果未确认（{}）；{}；已跳过后续 2FA 更换",
+                                reason, rec_hint
+                            );
+                            errors.push(msg.clone());
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    push_item_log(it, &msg);
+                                },
+                            );
+                            continue_to_totp = false;
+                        }
+                        Ok(SecurityRotateStepOutcome::Cancelled(msg)) => {
+                            aborted_status = Some((
+                                if skip_requested.load(Ordering::SeqCst) {
+                                    "skipped"
+                                } else {
+                                    "cancelled"
+                                },
+                                "cancelled".to_string(),
+                                msg,
+                            ));
+                            continue_to_totp = false;
+                        }
+                        Ok(SecurityRotateStepOutcome::Failed {
+                            reason_code,
+                            message,
+                        }) => {
+                            if is_risk_login_step(reason_code.as_str()) {
+                                risk_signal_label =
+                                    Some(format_risk_reason_label(reason_code.as_str()));
+                            }
+                            errors.push(format!("修改密码失败：{}", message));
+                            continue_to_totp = false;
+                        }
+                        Err(err) => {
+                            errors.push(format!("修改密码异常：{}", err));
+                            continue_to_totp = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ─── 阶段 3：更换 / 新增 Google Authenticator 2FA 密钥 ────────
+        if continue_to_totp
+            && config.rotate_totp
+            && aborted_status.is_none()
+            && !control.is_cancelled()
+            && !inner.stopping.load(Ordering::SeqCst)
+            && !skip_requested.load(Ordering::SeqCst)
+        {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "rotating_totp".to_string();
+                    it.step = "rotating_totp".to_string();
+                    it.message =
+                        Some("正在自动更换 / 新增 Google Authenticator 2FA 密钥...".to_string());
+                    push_item_log(it, "开始自动更换 / 新增 Google Authenticator 2FA 密钥...");
+                },
+            );
+
+            let mut on_step = |step: &str, msg: &str| {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        if it.status != "waiting_human" {
+                            it.status = "rotating_totp".to_string();
+                        }
+                        it.step = step.to_string();
+                        it.message = Some(msg.to_string());
+                        push_item_log(it, msg);
+                    },
+                );
+            };
+            let mut on_human_required = |info: HumanTakeoverInfo| {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    true,
+                    |it| {
+                        it.status = "waiting_human".to_string();
+                        it.step = info.reason.clone();
+                        it.human_reason = Some(info.reason.clone());
+                        it.current_url = if info.url.trim().is_empty() {
+                            None
+                        } else {
+                            Some(info.url.clone())
+                        };
+                        it.message = Some(info.message.clone());
+                        push_item_log(it, &format!("更换 2FA 需要人工接管：{}", info.message));
+                    },
+                );
+                emit_human_required(app, job_id, account_id, email, &info);
+            };
+            let mut on_human_resumed = |resume_msg: &str| {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        it.status = "resuming".to_string();
+                        it.step = "resuming".to_string();
+                        it.human_reason = None;
+                        it.message = Some(resume_msg.to_string());
+                        push_item_log(it, resume_msg);
+                    },
+                );
+            };
+
+            let totp_res = security_rotate_totp::rotate_google_totp_on_cdp(
+                &cdp_client,
+                &active_creds,
+                Some(sms),
+                control,
+                human_timeout,
+                &mut on_step,
+                &mut on_human_required,
+                &mut on_human_resumed,
+            )
+            .await;
+
+            match totp_res {
+                Ok(SecurityRotateStepOutcome::Confirmed {
+                    value: new_secret, ..
+                }) => {
+                    let save_res = {
+                        let conn = db.0.lock().map_err(|e| e.to_string());
+                        match conn {
+                            Ok(conn) => database::update_account_secret_only(
+                                &conn,
+                                account_id,
+                                email,
+                                &new_secret,
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match save_res {
+                        Ok(updated_account) => {
+                            notes.push("2FA 已更新".to_string());
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                Some(updated_account),
+                                false,
+                                false,
+                                |it| {
+                                    push_item_log(
+                                        it,
+                                        "Authenticator 2FA 密钥已更换，已自动写回管理器",
+                                    );
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let rec_hint = match database::append_security_rotate_recovery_record(
+                                account_id,
+                                email,
+                                "totp_secret",
+                                &new_secret,
+                                &err,
+                            ) {
+                                Ok(path) => {
+                                    format!("（新 2FA 密钥已备份至恢复文件：{}）", path)
+                                }
+                                Err(rec_err) => {
+                                    format!("（备份恢复记录失败：{}）", rec_err)
+                                }
+                            };
+                            let msg = format!(
+                                "Authenticator 2FA 已更换，但写回本地库失败：{}{}",
+                                err, rec_hint
+                            );
+                            errors.push(msg.clone());
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    push_item_log(it, &msg);
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(SecurityRotateStepOutcome::TerminalFailed {
+                    reason_code,
+                    message,
+                    is_risk_signal,
+                }) => {
+                    if is_risk_signal || is_risk_login_step(reason_code.as_str()) {
+                        risk_signal_label = Some(format_risk_reason_label(reason_code.as_str()));
+                    }
+                    let msg = if password_rotated {
+                        format!("密码已修改并保存；2FA 更换被风控中断：{}", message)
+                    } else {
+                        format!("2FA 更换被风控中断：{}", message)
+                    };
+                    errors.push(msg);
+                }
+                Ok(SecurityRotateStepOutcome::Ambiguous {
+                    candidate_value,
+                    reason,
+                }) => {
+                    let rec_hint = match database::append_security_rotate_recovery_record(
+                        account_id,
+                        email,
+                        "totp_secret",
+                        &candidate_value,
+                        &reason,
+                    ) {
+                        Ok(path) => format!(
+                            "候选 2FA 密钥已安全写入恢复文件：{}（未覆盖本地旧 2FA 密钥，请核实后再更新）",
+                            path
+                        ),
+                        Err(rec_err) => {
+                            format!("未覆盖本地旧 2FA 密钥，且写入恢复文件失败：{}", rec_err)
+                        }
+                    };
+                    let msg = if password_rotated {
+                        format!(
+                            "密码已修改并保存；2FA 更换结果未确认（{}）；{}",
+                            reason, rec_hint
+                        )
+                    } else {
+                        format!("2FA 更换结果未确认（{}）；{}", reason, rec_hint)
+                    };
+                    errors.push(msg.clone());
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, &msg);
+                        },
+                    );
+                }
+                Ok(SecurityRotateStepOutcome::Cancelled(msg)) => {
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, &format!("2FA 更换已取消：{}", msg));
+                        },
+                    );
+                    if password_rotated {
+                        errors.push(format!("密码已修改并保存；2FA 更换已取消：{}", msg));
+                    } else {
+                        aborted_status = Some((
+                            if skip_requested.load(Ordering::SeqCst) {
+                                "skipped"
+                            } else {
+                                "cancelled"
+                            },
+                            "cancelled".to_string(),
+                            msg,
+                        ));
+                    }
+                }
+                Ok(SecurityRotateStepOutcome::Failed {
+                    reason_code,
+                    message,
+                }) => {
+                    if is_risk_login_step(reason_code.as_str()) {
+                        risk_signal_label = Some(format_risk_reason_label(reason_code.as_str()));
+                    }
+                    let msg = if password_rotated {
+                        format!("密码已修改并保存；2FA 更换失败：{}", message)
+                    } else {
+                        format!("2FA 更换失败：{}", message)
+                    };
+                    errors.push(msg);
+                }
+                Err(err) => {
+                    let msg = if password_rotated {
+                        format!("密码已修改并保存；2FA 更换异常：{}", err)
+                    } else {
+                        format!("2FA 更换异常：{}", err)
+                    };
+                    errors.push(msg);
+                }
+            }
+        }
+    }
+
+    // ─── 阶段 4：风控熔断结算 + 关窗/留窗 + 终态广播 ─────────────────
+    let skip_now = skip_requested.load(Ordering::SeqCst);
+    let stopping_now = inner.stopping.load(Ordering::SeqCst);
+
+    if let Some(reason_label) = risk_signal_label {
+        record_risk_signal_and_maybe_trip_breaker(
+            app,
+            inner,
+            job_id,
+            config,
+            item_breaker_epoch,
+            reason_label,
+        );
+    } else {
+        reset_risk_streak(inner, item_breaker_epoch);
+    }
+
+    let should_keep_by_config = !keep_window_open_for_human
+        && !config.close_browser_after_login
+        && aborted_status.is_none()
+        && errors.is_empty()
+        && !skip_now
+        && !stopping_now
+        && verified_email_opt.is_some();
+    let final_window_open = if keep_window_open_for_human || should_keep_by_config {
+        if should_keep_by_config && !keep_window_open_for_human {
+            leave_list_accounts_page_if_needed(&cdp_client).await;
+        }
+        managed_proc.set_keep_open(true);
+        true
+    } else {
+        managed_proc.close_gracefully(Some(&cdp_client)).await;
+        clear_active_item_pid(inner, account_id);
+        false
+    };
+
+    let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
+    let finished_at = Utc::now().to_rfc3339();
+
+    let (final_status, final_step, final_msg) = if let Some((st, step, msg)) = aborted_status {
+        (st.to_string(), step, msg)
+    } else if skip_now {
+        let msg = if password_rotated {
+            "密码已修改并保存；用户已跳过后续步骤".to_string()
+        } else {
+            "用户已跳过该账号".to_string()
+        };
+        ("skipped".to_string(), "skipped".to_string(), msg)
+    } else if stopping_now {
+        let msg = if password_rotated {
+            "密码已修改并保存；任务已停止".to_string()
+        } else {
+            "任务已停止".to_string()
+        };
+        ("cancelled".to_string(), "cancelled".to_string(), msg)
+    } else if errors.is_empty() {
+        let msg = if notes.is_empty() {
+            "安全凭据轮换完成".to_string()
+        } else {
+            format!("安全轮换完成（{}）", notes.join(" · "))
+        };
+        ("succeeded".to_string(), "succeeded".to_string(), msg)
+    } else {
+        let msg = errors.join("；");
+        ("failed".to_string(), "rotate_error".to_string(), msg)
     };
 
     update_item_state(

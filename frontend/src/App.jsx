@@ -102,6 +102,7 @@ const AppShell = () => {
     // 跨视图待消费的一次性动作（搜索聚焦 / 导出弹窗 / 回收站抽屉）
     const [pendingListAction, setPendingListAction] = useState(null);
     const listActionSeqRef = useRef(0);
+    const [pendingRotateAccountRequest, setPendingRotateAccountRequest] = useState(null);
 
     // Modals state
     const [editingAccount, setEditingAccount] = useState(null);
@@ -1102,6 +1103,8 @@ const AppShell = () => {
                                 onProbeStateChanged={bumpProbeVersion}
                                 pendingAction={pendingListAction}
                                 onConsumePendingAction={consumePendingListAction}
+                                pendingRotateAccountRequest={pendingRotateAccountRequest}
+                                onConsumePendingRotateAccount={() => setPendingRotateAccountRequest(null)}
                             />
                         ) : view === 'recycle' ? (
                             <RecycleView
@@ -1208,6 +1211,11 @@ const AppShell = () => {
                 onSubmit={handleUpdate}
                 onNotify={showNotification}
                 onBrowserStateChanged={handleBrowserStateChanged}
+                onOpenRotateSecurity={(acc) => {
+                    setEditingAccount(null);
+                    setView('list');
+                    setPendingRotateAccountRequest(prev => ({ account: acc, seq: (prev?.seq || 0) + 1 }));
+                }}
             />
 
             <UpdateDialog updater={updater} />

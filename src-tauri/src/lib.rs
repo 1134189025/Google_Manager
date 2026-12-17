@@ -16,6 +16,8 @@ mod domain_probe;
 mod fx;
 mod google_auto_login;
 mod membership_probe;
+mod security_rotate_password;
+mod security_rotate_totp;
 mod sms;
 mod ssh_client;
 mod totp;

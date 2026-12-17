@@ -836,7 +836,11 @@ export interface AccountProbe {
   updatedAt: string | null;
 }
 
-export type AutomationJobMode = 'login_only' | 'full_probe' | 'probe_fast_oauth';
+export type AutomationJobMode =
+  | 'login_only'
+  | 'full_probe'
+  | 'probe_fast_oauth'
+  | 'rotate_security';
 
 export type AutomationJobStatus = 'idle' | 'running' | 'paused' | 'stopping' | 'completed' | 'stopped';
 
@@ -850,6 +854,8 @@ export type AutomationItemStatus =
   | 'probing_antigravity'
   | 'probing_membership'
   | 'probing_colab'
+  | 'rotating_password'
+  | 'rotating_totp'
   | 'succeeded'
   | 'skipped'
   | 'failed'
@@ -888,6 +894,12 @@ export interface StartAutomationJobRequest {
   enableMembershipScan?: boolean | null;
   skipAlreadyLoggedIn?: boolean | null;
   forceRecheck?: boolean | null;
+  rotatePassword?: boolean | null;
+  rotateTotp?: boolean | null;
+  passwordMode?: 'random' | 'custom' | null;
+  customPassword?: string | null;
+  passwordLength?: number | null;
+  circuitBreakerThreshold?: number | null;
 }
 
 export interface AutomationItemSnapshot {
@@ -918,6 +930,8 @@ export interface AutomationJobSnapshot {
   succeeded: number;
   skipped: number;
   failed: number;
+  pauseReason?: string | null;
+  pauseMessage?: string | null;
   items: AutomationItemSnapshot[];
 }
 
