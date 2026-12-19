@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter};
@@ -35,7 +35,7 @@ pub const DEFAULT_TEMPERATURE: f64 = 0.2;
 pub const DEFAULT_RESERVE_TOKENS: u32 = 16_384;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u32 = 20_000;
 pub const MAX_CUSTOM_SYSTEM_PROMPT_CHARS: usize = 4_000;
-const MAX_TOOL_STEPS: usize = 6;
+const MAX_TOOL_STEPS: usize = 10;
 const AGENT_HTTP_TIMEOUT_SECS: u64 = 300;
 #[allow(dead_code)]
 const HISTORY_CONTEXT_LIMIT: usize = 20;
@@ -634,11 +634,29 @@ pub struct SanitizedGoogleAccount {
     pub reg_year: Option<String>,
     pub country: Option<String>,
     pub group_name: Option<String>,
+    pub groups: Vec<String>,
+    pub remark: Option<String>,
     pub has_2fa: bool,
     pub has_sms_url: bool,
     pub antigravity_status: Option<String>,
     pub colab_compute_units: Option<f64>,
+    pub deleted: bool,
     pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SanitizedAccountCategory {
+    pub id: i64,
+    pub name: String,
+    pub color: Option<String>,
+    pub sort_order: i64,
+    pub account_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SanitizedUnregisteredTag {
+    pub name: String,
+    pub account_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -823,7 +841,7 @@ pub fn execute_search_assets(
     query: &str,
     kind: Option<&str>,
 ) -> Result<Value, String> {
-    let kw = query.trim().to_ascii_lowercase();
+    let kw = query.trim().to_lowercase();
     let kind_filter = kind
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -835,7 +853,7 @@ pub fn execute_search_assets(
         fields
             .iter()
             .flatten()
-            .any(|v| v.to_ascii_lowercase().contains(&kw))
+            .any(|v| v.to_lowercase().contains(&kw))
     };
     let wants = |target: &str| -> bool {
         kind_filter
@@ -844,14 +862,19 @@ pub fn execute_search_assets(
             .unwrap_or(true)
     };
 
-    const MAX_RESULTS: usize = 30;
+    let max_results: usize = if kind_filter.as_deref().is_some_and(|k| k != "all") {
+        50
+    } else {
+        30
+    };
     let mut total = 0usize;
     let mut results = Map::new();
 
-    if wants("google") && total < MAX_RESULTS {
+    if wants("google") && total < max_results {
+        let known_lower = assets_db::load_known_category_names_lower(conn)?;
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.email, a.status, a.reg_year, a.country, a.group_name,
+                "SELECT a.id, a.email, a.status, a.reg_year, a.country, a.group_name, a.remark,
                         COALESCE(NULLIF(TRIM(a.secret), ''), '') != '' AS has_2fa,
                         COALESCE(NULLIF(TRIM(a.sms_url), ''), '') != '' AS has_sms_url,
                         p.antigravity_status,
@@ -864,18 +887,26 @@ pub fn execute_search_assets(
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let group_name: Option<String> = r.get(5)?;
+                let groups = group_name
+                    .as_deref()
+                    .map(|raw| assets_db::split_group_name_values(raw, &known_lower))
+                    .unwrap_or_default();
                 Ok(SanitizedGoogleAccount {
                     id: r.get(0)?,
                     email: r.get(1)?,
                     status: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "inactive".to_string()),
                     reg_year: r.get(3)?,
                     country: r.get(4)?,
-                    group_name: r.get(5)?,
-                    has_2fa: r.get::<_, i64>(6)? != 0,
-                    has_sms_url: r.get::<_, i64>(7)? != 0,
-                    antigravity_status: r.get(8)?,
-                    colab_compute_units: r.get(9)?,
-                    updated_at: r.get(10)?,
+                    group_name,
+                    groups,
+                    remark: r.get(6)?,
+                    has_2fa: r.get::<_, i64>(7)? != 0,
+                    has_sms_url: r.get::<_, i64>(8)? != 0,
+                    antigravity_status: r.get(9)?,
+                    colab_compute_units: r.get(10)?,
+                    deleted: false,
+                    updated_at: r.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -886,11 +917,13 @@ pub fn execute_search_assets(
                 Some(item.email.as_str()),
                 Some(item.status.as_str()),
                 item.country.as_deref(),
+                item.reg_year.as_deref(),
                 item.group_name.as_deref(),
+                item.remark.as_deref(),
             ]) {
                 matched.push(item);
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -900,7 +933,7 @@ pub fn execute_search_assets(
         }
     }
 
-    if wants("card") && total < MAX_RESULTS {
+    if wants("card") && total < max_results {
         let cards = assets_db::query_payment_cards(conn)?;
         let mut matched = Vec::new();
         for c in cards {
@@ -931,7 +964,7 @@ pub fn execute_search_assets(
                     tags: c.tags,
                 });
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -941,7 +974,7 @@ pub fn execute_search_assets(
         }
     }
 
-    if wants("ai") && total < MAX_RESULTS {
+    if wants("ai") && total < max_results {
         let subs = assets_db::query_ai_subscriptions(conn)?;
         let mut matched = Vec::new();
         for s in subs {
@@ -986,7 +1019,7 @@ pub fn execute_search_assets(
                     notes: s.notes,
                 });
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -996,7 +1029,7 @@ pub fn execute_search_assets(
         }
     }
 
-    if wants("server") && total < MAX_RESULTS {
+    if wants("server") && total < max_results {
         let servers = assets_db::query_servers(conn, None)?;
         let mut matched = Vec::new();
         for s in servers {
@@ -1010,7 +1043,7 @@ pub fn execute_search_assets(
             ]) {
                 matched.push(sanitize_server(&s));
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -1020,7 +1053,7 @@ pub fn execute_search_assets(
         }
     }
 
-    if wants("domain") && total < MAX_RESULTS {
+    if wants("domain") && total < max_results {
         let domains = assets_db::query_domains(conn)?;
         let mut matched = Vec::new();
         for d in domains {
@@ -1046,7 +1079,7 @@ pub fn execute_search_assets(
                     notes: d.notes,
                 });
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -1056,7 +1089,7 @@ pub fn execute_search_assets(
         }
     }
 
-    if wants("reminder") && total < MAX_RESULTS {
+    if wants("reminder") && total < max_results {
         let reminders = assets_db::query_reminders(conn)?;
         let mut matched = Vec::new();
         for r in reminders {
@@ -1073,7 +1106,7 @@ pub fn execute_search_assets(
                     ref_id: r.ref_id,
                 });
                 total += 1;
-                if total >= MAX_RESULTS {
+                if total >= max_results {
                     break;
                 }
             }
@@ -1085,8 +1118,275 @@ pub fn execute_search_assets(
 
     Ok(json!({
         "total_returned": total,
-        "truncated": total >= MAX_RESULTS,
+        "truncated": total >= max_results,
         "results": results,
+    }))
+}
+
+pub fn execute_list_account_categories(conn: &Connection) -> Result<Value, String> {
+    let raw_categories = assets_db::query_account_categories(conn)?;
+    let known_lower = assets_db::load_known_category_names_lower(conn)?;
+
+    let mut stmt = conn
+        .prepare("SELECT group_name FROM accounts WHERE deleted_at IS NULL")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Option<String>>(0))
+        .map_err(|e| e.to_string())?;
+
+    let mut total_active_accounts = 0usize;
+    let mut uncategorized_count = 0usize;
+    let mut formal_counts: HashMap<String, usize> = HashMap::new();
+    let mut extra_counts: HashMap<String, (String, usize)> = HashMap::new();
+
+    for row in rows {
+        let group_name = row.map_err(|e| e.to_string())?;
+        total_active_accounts += 1;
+        let groups = group_name
+            .as_deref()
+            .map(|raw| assets_db::split_group_name_values(raw, &known_lower))
+            .unwrap_or_default();
+        if groups.is_empty() {
+            uncategorized_count += 1;
+            continue;
+        }
+        let mut seen_in_account = HashSet::new();
+        for g in groups {
+            let lower = g.to_lowercase();
+            if !seen_in_account.insert(lower.clone()) {
+                continue;
+            }
+            if known_lower.contains(&lower) {
+                *formal_counts.entry(lower).or_insert(0) += 1;
+            } else {
+                let entry = extra_counts.entry(lower).or_insert((g, 0));
+                entry.1 += 1;
+            }
+        }
+    }
+
+    let categories: Vec<SanitizedAccountCategory> = raw_categories
+        .into_iter()
+        .map(|cat| {
+            let count = formal_counts
+                .get(&cat.name.to_lowercase())
+                .copied()
+                .unwrap_or(0);
+            SanitizedAccountCategory {
+                id: cat.id,
+                name: cat.name,
+                color: cat.color,
+                sort_order: cat.sort_order,
+                account_count: count,
+            }
+        })
+        .collect();
+
+    let mut unregistered_tags: Vec<SanitizedUnregisteredTag> = extra_counts
+        .into_values()
+        .map(|(name, account_count)| SanitizedUnregisteredTag {
+            name,
+            account_count,
+        })
+        .collect();
+    unregistered_tags.sort_by(|a, b| {
+        b.account_count
+            .cmp(&a.account_count)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(json!({
+        "total_active_accounts": total_active_accounts,
+        "uncategorized_count": uncategorized_count,
+        "categories": categories,
+        "unregistered_tags": unregistered_tags,
+        "allowed_colors": assets_db::ALLOWED_CATEGORY_COLORS,
+    }))
+}
+
+pub fn execute_list_google_accounts(conn: &Connection, args: &Value) -> Result<Value, String> {
+    let query_kw = match args.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_lowercase())
+            }
+        }
+        Some(_) => return Err("query 必须是字符串".to_string()),
+    };
+    let group_filter = match args.get("group") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        Some(_) => return Err("group 必须是字符串".to_string()),
+    };
+    let status_filter = match args.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(database::normalize_account_status(t)?)
+            }
+        }
+        Some(_) => return Err("status 必须是字符串".to_string()),
+    };
+    let country_filter = match args.get("country") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_lowercase())
+            }
+        }
+        Some(_) => return Err("country 必须是字符串".to_string()),
+    };
+    let deleted_only = match args.get("deleted_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("deleted_only 必须是布尔值".to_string()),
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 50,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "limit 必须是非负整数".to_string())?
+            .clamp(1, 200) as usize,
+    };
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "offset 必须是非负整数".to_string())?;
+            usize::try_from(n).unwrap_or(usize::MAX)
+        }
+    };
+
+    let known_lower = assets_db::load_known_category_names_lower(conn)?;
+    let sql = if deleted_only {
+        "SELECT a.id, a.email, a.status, a.reg_year, a.country, a.group_name, a.remark,
+                COALESCE(NULLIF(TRIM(a.secret), ''), '') != '' AS has_2fa,
+                COALESCE(NULLIF(TRIM(a.sms_url), ''), '') != '' AS has_sms_url,
+                p.antigravity_status,
+                p.colab_compute_units,
+                a.updated_at
+         FROM accounts a
+         LEFT JOIN account_probes p ON p.account_id = a.id
+         WHERE a.deleted_at IS NOT NULL ORDER BY a.id DESC"
+    } else {
+        "SELECT a.id, a.email, a.status, a.reg_year, a.country, a.group_name, a.remark,
+                COALESCE(NULLIF(TRIM(a.secret), ''), '') != '' AS has_2fa,
+                COALESCE(NULLIF(TRIM(a.sms_url), ''), '') != '' AS has_sms_url,
+                p.antigravity_status,
+                p.colab_compute_units,
+                a.updated_at
+         FROM accounts a
+         LEFT JOIN account_probes p ON p.account_id = a.id
+         WHERE a.deleted_at IS NULL ORDER BY a.id DESC"
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            let group_name: Option<String> = r.get(5)?;
+            let groups = group_name
+                .as_deref()
+                .map(|raw| assets_db::split_group_name_values(raw, &known_lower))
+                .unwrap_or_default();
+            Ok(SanitizedGoogleAccount {
+                id: r.get(0)?,
+                email: r.get(1)?,
+                status: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "inactive".to_string()),
+                reg_year: r.get(3)?,
+                country: r.get(4)?,
+                group_name,
+                groups,
+                remark: r.get(6)?,
+                has_2fa: r.get::<_, i64>(7)? != 0,
+                has_sms_url: r.get::<_, i64>(8)? != 0,
+                antigravity_status: r.get(9)?,
+                colab_compute_units: r.get(10)?,
+                deleted: deleted_only,
+                updated_at: r.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let item = row.map_err(|e| e.to_string())?;
+        if let Some(target_status) = status_filter {
+            if item.status.to_ascii_lowercase() != target_status {
+                continue;
+            }
+        }
+        if let Some(ref c_kw) = country_filter {
+            let hit = item
+                .country
+                .as_deref()
+                .map(|c| c.to_lowercase().contains(c_kw))
+                .unwrap_or(false);
+            if !hit {
+                continue;
+            }
+        }
+        if let Some(g_filter) = group_filter {
+            if g_filter.eq_ignore_ascii_case("__uncategorized__") || g_filter == "未分类" {
+                if !item.groups.is_empty() {
+                    continue;
+                }
+            } else {
+                let target_lower = g_filter.to_lowercase();
+                if !item.groups.iter().any(|g| g.to_lowercase() == target_lower) {
+                    continue;
+                }
+            }
+        }
+        if let Some(ref kw) = query_kw {
+            let fields = [
+                Some(item.email.as_str()),
+                Some(item.status.as_str()),
+                item.country.as_deref(),
+                item.reg_year.as_deref(),
+                item.group_name.as_deref(),
+                item.remark.as_deref(),
+            ];
+            if !fields
+                .iter()
+                .flatten()
+                .any(|v| v.to_lowercase().contains(kw))
+            {
+                continue;
+            }
+        }
+        matched.push(item);
+    }
+
+    let total_matched = matched.len();
+    let accounts: Vec<SanitizedGoogleAccount> = matched.into_iter().skip(offset).take(limit).collect();
+    let returned = accounts.len();
+    let has_more = offset.saturating_add(returned) < total_matched;
+
+    Ok(json!({
+        "total_matched": total_matched,
+        "returned": returned,
+        "offset": offset,
+        "has_more": has_more,
+        "deleted_only": deleted_only,
+        "accounts": accounts,
     }))
 }
 
@@ -1135,6 +1435,11 @@ const ALLOWED_PATCH_FIELDS: &[&str] = &[
     "renews_at",
     "notes",
     "tags",
+    "group_name",
+    "status",
+    "country",
+    "reg_year",
+    "remark",
 ];
 
 fn field_label(field: &str) -> &'static str {
@@ -1146,13 +1451,1088 @@ fn field_label(field: &str) -> &'static str {
         "renews_at" => "下次续费日",
         "notes" => "备注",
         "tags" => "标签",
+        "group_name" => "分组/标签",
+        "status" => "账号等级",
+        "country" => "地区/国家",
+        "reg_year" => "注册年份",
+        "remark" => "账号备注",
         "title" => "提醒标题",
         "due_at" => "提醒日期",
         "repeat" => "重复周期",
         "lead_days" => "提前天数",
         "note" => "提醒备注",
+        "name" => "名称",
+        "color" => "颜色",
+        "sort_order" => "排序",
         _ => "字段",
     }
+}
+
+fn format_group_display(raw: Option<&str>, known_lower: &HashSet<String>) -> String {
+    match raw {
+        Some(s) if !s.trim().is_empty() => {
+            let parts = assets_db::split_group_name_values(s, known_lower);
+            if parts.is_empty() {
+                "未分类".to_string()
+            } else {
+                parts.join(" / ")
+            }
+        }
+        _ => "未分类".to_string(),
+    }
+}
+
+fn compute_moved_group_name(
+    raw_group: Option<&str>,
+    mode: &str,
+    target_groups: &[String],
+    known_lower: &HashSet<String>,
+) -> Option<String> {
+    let existing = raw_group
+        .map(|raw| assets_db::split_group_name_values(raw, known_lower))
+        .unwrap_or_default();
+
+    let next: Vec<String> = match mode {
+        "replace" => target_groups.to_vec(),
+        "add" => {
+            let mut out = existing;
+            let mut seen: HashSet<String> = out.iter().map(|g| g.to_lowercase()).collect();
+            for g in target_groups {
+                if seen.insert(g.to_lowercase()) {
+                    out.push(g.clone());
+                }
+            }
+            out
+        }
+        "remove" => {
+            let remove_set: HashSet<String> =
+                target_groups.iter().map(|g| g.to_lowercase()).collect();
+            existing
+                .into_iter()
+                .filter(|g| !remove_set.contains(&g.to_lowercase()))
+                .collect()
+        }
+        _ => existing,
+    };
+
+    if next.is_empty() {
+        None
+    } else {
+        Some(next.join("\n"))
+    }
+}
+
+fn count_active_accounts_in_category(
+    conn: &Connection,
+    category_name: &str,
+    known_lower: &HashSet<String>,
+) -> Result<usize, String> {
+    let target_lower = category_name.to_lowercase();
+    let mut stmt = conn
+        .prepare("SELECT group_name FROM accounts WHERE deleted_at IS NULL AND group_name IS NOT NULL AND TRIM(group_name) != ''")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for row in rows {
+        let raw = row.map_err(|e| e.to_string())?;
+        if assets_db::split_group_name_values(&raw, known_lower)
+            .iter()
+            .any(|g| g.to_lowercase() == target_lower)
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn resolve_google_accounts_by_ids_or_emails(
+    conn: &Connection,
+    args: &Value,
+    deleted_only: bool,
+    max_count: usize,
+) -> Result<Vec<(i64, String, Option<String>)>, String> {
+    let mut requested_ids: Vec<i64> = Vec::new();
+    match args.get("account_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let id = item
+                    .as_i64()
+                    .ok_or_else(|| "account_ids 必须为整数数组".to_string())?;
+                requested_ids.push(id);
+            }
+        }
+        Some(_) => return Err("account_ids 必须为整数数组".to_string()),
+    }
+    let mut requested_emails: Vec<String> = Vec::new();
+    match args.get("emails") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let email = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "emails 必须为非空字符串数组".to_string())?;
+                requested_emails.push(email.to_string());
+            }
+        }
+        Some(_) => return Err("emails 必须为非空字符串数组".to_string()),
+    }
+    if requested_ids.is_empty() && requested_emails.is_empty() {
+        return Err("请至少提供 account_ids 或 emails 中的一项".to_string());
+    }
+
+    let condition = if deleted_only {
+        "deleted_at IS NOT NULL"
+    } else {
+        "deleted_at IS NULL"
+    };
+    let label_scope = if deleted_only { "回收站" } else { "正常列表" };
+    let mut seen_ids = HashSet::new();
+    let mut resolved = Vec::new();
+
+    for id in requested_ids {
+        let sql = format!(
+            "SELECT id, email, group_name FROM accounts WHERE id = ?1 AND {}",
+            condition
+        );
+        let row: Option<(i64, String, Option<String>)> = conn
+            .query_row(&sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(rec) = row else {
+            return Err(format!("{}中未找到账号 ID：{}", label_scope, id));
+        };
+        if seen_ids.insert(rec.0) {
+            resolved.push(rec);
+        }
+    }
+
+    if !requested_emails.is_empty() {
+        let sql = format!(
+            "SELECT id, email, group_name FROM accounts WHERE {} ORDER BY id ASC",
+            condition
+        );
+        let scope_accounts: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        for email in requested_emails {
+            let email_lower = email.to_lowercase();
+            let matches: Vec<(i64, String, Option<String>)> = scope_accounts
+                .iter()
+                .filter(|(_, row_email, _)| row_email.to_lowercase() == email_lower)
+                .cloned()
+                .collect();
+            let rec = match matches.len() {
+                0 => return Err(format!("{}中未找到账号邮箱：{}", label_scope, email)),
+                1 => matches.into_iter().next().unwrap(),
+                _ => {
+                    let exact: Vec<(i64, String, Option<String>)> = matches
+                        .iter()
+                        .filter(|(_, e, _)| e == &email)
+                        .cloned()
+                        .collect();
+                    if exact.len() == 1 {
+                        exact.into_iter().next().unwrap()
+                    } else {
+                        let ids_text = matches
+                            .iter()
+                            .map(|(id, _, _)| id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!(
+                            "{}中邮箱「{}」存在多条匹配记录（账号 ID：{}），请改用 account_ids 精确指定",
+                            label_scope, email, ids_text
+                        ));
+                    }
+                }
+            };
+            if seen_ids.insert(rec.0) {
+                resolved.push(rec);
+            }
+        }
+    }
+
+    if resolved.len() > max_count {
+        return Err(format!("单次提案最多操作 {} 个账号", max_count));
+    }
+    Ok(resolved)
+}
+
+fn validate_optional_category_color(
+    val: Option<&Value>,
+    default_color: Option<String>,
+) -> Result<Option<String>, String> {
+    match val {
+        None => Ok(default_color),
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                assets_db::normalize_category_color(Some(trimmed))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "不支持的颜色：{}，可选值：{}",
+                            trimmed,
+                            assets_db::ALLOWED_CATEGORY_COLORS.join(" / ")
+                        )
+                    })
+            }
+        }
+        Some(_) => Err("color 必须是字符串或 null".to_string()),
+    }
+}
+
+pub fn build_manage_account_category_proposal(
+    conn: &Connection,
+    args: &Value,
+) -> Result<AgentProposal, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "缺少 action (create / update / delete)".to_string())?;
+
+    let known_lower = assets_db::load_known_category_names_lower(conn)?;
+
+    match action.as_str() {
+        "create" => {
+            let raw_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "创建分组必须提供 name".to_string())?;
+            let name = assets_db::validate_account_category_name(raw_name)?;
+            if assets_db::find_account_category_by_name_ci(conn, &name)?.is_some() {
+                return Err(format!("分组「{}」已存在", name));
+            }
+            let color = validate_optional_category_color(
+                args.get("color"),
+                Some("blue".to_string()),
+            )?
+            .unwrap_or_else(|| "blue".to_string());
+            let sort_order = match args.get("sort_order") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| "sort_order 必须是整数".to_string())?,
+                ),
+            };
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议新建账号分组")
+                .to_string();
+
+            let mut diffs = vec![
+                AgentProposalDiffRow {
+                    field: "name".to_string(),
+                    label: field_label("name").to_string(),
+                    before: Value::Null,
+                    after: json!(name),
+                },
+                AgentProposalDiffRow {
+                    field: "color".to_string(),
+                    label: field_label("color").to_string(),
+                    before: Value::Null,
+                    after: json!(color),
+                },
+            ];
+            if let Some(order) = sort_order {
+                diffs.push(AgentProposalDiffRow {
+                    field: "sort_order".to_string(),
+                    label: field_label("sort_order").to_string(),
+                    before: Value::Null,
+                    after: json!(order),
+                });
+            }
+
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "create_account_category".to_string(),
+                target_label: format!("新建账号分组：{}", name),
+                reason,
+                status: "pending".to_string(),
+                payload: json!({
+                    "name": name,
+                    "color": color,
+                    "sort_order": sort_order,
+                }),
+                diffs,
+            })
+        }
+        "update" => {
+            let category_id = match args.get("category_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| "category_id 必须是整数".to_string())?,
+                ),
+            };
+            let existing = if let Some(cid) = category_id {
+                assets_db::get_account_category_by_id(conn, cid)?
+            } else if let Some(cname) = args
+                .get("current_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                assets_db::find_account_category_by_name_ci(conn, cname)?
+                    .ok_or_else(|| format!("未找到分组「{}」", cname))?
+            } else {
+                return Err("更新分组必须提供 category_id 或 current_name".to_string());
+            };
+
+            let new_name = match args.get("name") {
+                None | Some(Value::Null) => existing.name.clone(),
+                Some(Value::String(raw)) => {
+                    if raw.trim().is_empty() {
+                        existing.name.clone()
+                    } else {
+                        assets_db::validate_account_category_name(raw)?
+                    }
+                }
+                Some(_) => return Err("name 必须是字符串".to_string()),
+            };
+            if new_name.to_lowercase() != existing.name.to_lowercase() {
+                if let Some(conflict) = assets_db::find_account_category_by_name_ci(conn, &new_name)? {
+                    if conflict.id != existing.id {
+                        return Err(format!("分组「{}」已存在", new_name));
+                    }
+                }
+            }
+            let new_color = validate_optional_category_color(
+                args.get("color"),
+                existing.color.clone(),
+            )?;
+            let new_sort_order = match args.get("sort_order") {
+                None | Some(Value::Null) => existing.sort_order,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| "sort_order 必须是整数".to_string())?,
+            };
+
+            if new_name == existing.name
+                && new_color == existing.color
+                && new_sort_order == existing.sort_order
+            {
+                return Err("分组名称、颜色与排序均未发生变化".to_string());
+            }
+
+            let mut diffs = Vec::new();
+            let mut payload = Map::new();
+            payload.insert("category_id".to_string(), json!(existing.id));
+
+            if new_name != existing.name {
+                payload.insert("name".to_string(), json!(new_name));
+                diffs.push(AgentProposalDiffRow {
+                    field: "name".to_string(),
+                    label: field_label("name").to_string(),
+                    before: json!(existing.name),
+                    after: json!(new_name),
+                });
+                let affected_count = count_active_accounts_in_category(conn, &existing.name, &known_lower)?;
+                diffs.push(AgentProposalDiffRow {
+                    field: "affected_accounts".to_string(),
+                    label: "同步更新账号数".to_string(),
+                    before: json!(format!("{} 个（{}）", affected_count, existing.name)),
+                    after: json!(format!("{} 个（{}）", affected_count, new_name)),
+                });
+            }
+            if new_color != existing.color {
+                payload.insert(
+                    "color".to_string(),
+                    match new_color {
+                        Some(ref c) => json!(c),
+                        None => Value::Null,
+                    },
+                );
+                diffs.push(AgentProposalDiffRow {
+                    field: "color".to_string(),
+                    label: field_label("color").to_string(),
+                    before: json!(existing.color),
+                    after: json!(new_color),
+                });
+            }
+            if new_sort_order != existing.sort_order {
+                payload.insert("sort_order".to_string(), json!(new_sort_order));
+                diffs.push(AgentProposalDiffRow {
+                    field: "sort_order".to_string(),
+                    label: field_label("sort_order").to_string(),
+                    before: json!(existing.sort_order),
+                    after: json!(new_sort_order),
+                });
+            }
+
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议更新账号分组")
+                .to_string();
+
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "update_account_category".to_string(),
+                target_label: format!("更新账号分组：{}", existing.name),
+                reason,
+                status: "pending".to_string(),
+                payload: Value::Object(payload),
+                diffs,
+            })
+        }
+        "delete" => {
+            let category_id = match args.get("category_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| "category_id 必须是整数".to_string())?,
+                ),
+            };
+            let existing = if let Some(cid) = category_id {
+                assets_db::get_account_category_by_id(conn, cid)?
+            } else if let Some(cname) = args
+                .get("current_name")
+                .or_else(|| args.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                assets_db::find_account_category_by_name_ci(conn, cname)?
+                    .ok_or_else(|| format!("未找到分组「{}」", cname))?
+            } else {
+                return Err("删除分组必须提供 category_id 或 current_name/name".to_string());
+            };
+
+            let affected_count = count_active_accounts_in_category(conn, &existing.name, &known_lower)?;
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议删除账号分组（保留账号本身）")
+                .to_string();
+
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "delete_account_category".to_string(),
+                target_label: format!("删除账号分组：{}", existing.name),
+                reason,
+                status: "pending".to_string(),
+                payload: json!({
+                    "category_id": existing.id,
+                    "name": existing.name,
+                }),
+                diffs: vec![
+                    AgentProposalDiffRow {
+                        field: "delete_category".to_string(),
+                        label: "删除分组".to_string(),
+                        before: json!(existing.name),
+                        after: Value::Null,
+                    },
+                    AgentProposalDiffRow {
+                        field: "affected_accounts".to_string(),
+                        label: "影响账号数".to_string(),
+                        before: json!(format!("{} 个", affected_count)),
+                        after: json!("移除该分组标签（账号保留）"),
+                    },
+                ],
+            })
+        }
+        other => Err(format!("不支持的分组操作：{}，仅允许 create / update / delete", other)),
+    }
+}
+
+fn move_accounts_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "replace" => "设为",
+        "add" => "追加",
+        "remove" => "移除",
+        _ => "调整",
+    }
+}
+
+fn format_move_accounts_groups_summary(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "未分类".to_string()
+    } else {
+        groups.join(" / ")
+    }
+}
+
+fn format_move_accounts_target_label(
+    account_count: usize,
+    mode: &str,
+    groups: &[String],
+) -> String {
+    let mode_label = move_accounts_mode_label(mode);
+    let groups_summary = format_move_accounts_groups_summary(groups);
+    if account_count == 1 {
+        format!("移动 1 个账号分组（{}「{}」）", mode_label, groups_summary)
+    } else {
+        format!(
+            "批量调整 {} 个账号分组（{}「{}」）",
+            account_count, mode_label, groups_summary
+        )
+    }
+}
+
+fn build_move_accounts_to_group_proposal_with_pending(
+    conn: &Connection,
+    args: &Value,
+    pending_proposals: &[AgentProposal],
+) -> Result<AgentProposal, String> {
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => "replace",
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "replace" => "replace",
+            "add" => "add",
+            "remove" => "remove",
+            other => {
+                return Err(format!(
+                    "不支持的移动模式：{}，仅允许 replace / add / remove",
+                    other
+                ));
+            }
+        },
+        Some(_) => return Err("mode 必须是字符串 (replace / add / remove)".to_string()),
+    };
+
+    let raw_groups = args
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "提案缺少 groups 字符串数组".to_string())?;
+
+    let formal_by_lower: HashMap<String, String> = assets_db::query_account_categories(conn)?
+        .into_iter()
+        .map(|c| (c.name.to_lowercase(), c.name))
+        .collect();
+    let known_lower: HashSet<String> = formal_by_lower.keys().cloned().collect();
+
+    let mut pending_create_lower: HashMap<String, String> = HashMap::new();
+    for prop in pending_proposals {
+        if prop.kind == "create_account_category" && prop.status == "pending" {
+            if let Some(name) = prop.payload.get("name").and_then(|v| v.as_str()) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    pending_create_lower
+                        .entry(trimmed.to_lowercase())
+                        .or_insert_with(|| trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let mut target_groups = Vec::new();
+    let mut seen_groups = HashSet::new();
+    for item in raw_groups {
+        let g = item
+            .as_str()
+            .ok_or_else(|| "groups 必须为字符串数组".to_string())?;
+        let valid = assets_db::validate_account_category_name(g)?;
+        let lower = valid.to_lowercase();
+        let canonical = formal_by_lower
+            .get(&lower)
+            .or_else(|| pending_create_lower.get(&lower))
+            .cloned()
+            .unwrap_or(valid);
+        if seen_groups.insert(lower) {
+            target_groups.push(canonical);
+        }
+    }
+    if mode != "replace" && target_groups.is_empty() {
+        return Err(format!("{} 模式必须指定至少一个目标分组", mode));
+    }
+
+    let create_missing_categories = match args.get("create_missing_categories") {
+        None | Some(Value::Null) => mode != "remove" && !target_groups.is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("create_missing_categories 必须是布尔值".to_string()),
+    };
+
+    if mode != "remove" && !create_missing_categories {
+        for g in &target_groups {
+            let lower = g.to_lowercase();
+            if !formal_by_lower.contains_key(&lower) && !pending_create_lower.contains_key(&lower) {
+                return Err(format!(
+                    "目标分组「{}」尚未创建，请将 create_missing_categories 设为 true，或先调用 propose_manage_account_category 创建该分组",
+                    g
+                ));
+            }
+        }
+    }
+
+    let accounts = resolve_google_accounts_by_ids_or_emails(conn, args, false, 200)?;
+
+    let auto_create_categories: Vec<String> = if create_missing_categories && mode != "remove" {
+        target_groups
+            .iter()
+            .filter(|g| {
+                let lower = g.to_lowercase();
+                !formal_by_lower.contains_key(&lower) && !pending_create_lower.contains_key(&lower)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut known_after_lower = known_lower.clone();
+    for g in &target_groups {
+        known_after_lower.insert(g.to_lowercase());
+    }
+
+    let mut changed_ids = Vec::new();
+    let mut changed_rows: Vec<(String, String, String)> = Vec::new();
+    for (acc_id, email, current_group) in accounts {
+        let before_vec = current_group
+            .as_deref()
+            .map(|raw| assets_db::split_group_name_values(raw, &known_lower))
+            .unwrap_or_default();
+        let next_group = compute_moved_group_name(
+            current_group.as_deref(),
+            mode,
+            &target_groups,
+            &known_lower,
+        );
+        let after_vec = next_group
+            .as_deref()
+            .map(|raw| assets_db::split_group_name_values(raw, &known_after_lower))
+            .unwrap_or_default();
+        if before_vec != after_vec {
+            let before_display = format_group_display(current_group.as_deref(), &known_lower);
+            let after_display = format_group_display(next_group.as_deref(), &known_after_lower);
+            changed_ids.push(acc_id);
+            changed_rows.push((email, before_display, after_display));
+        }
+    }
+
+    if changed_ids.is_empty() {
+        return Err(
+            "所选账号当前已处于目标分组状态，无需移动；若仅需登记正式分组，请使用 propose_manage_account_category"
+                .to_string(),
+        );
+    }
+
+    let mode_label = move_accounts_mode_label(mode);
+    let groups_summary = format_move_accounts_groups_summary(&target_groups);
+
+    let mut diffs = Vec::new();
+    if !auto_create_categories.is_empty() {
+        diffs.push(AgentProposalDiffRow {
+            field: "create_categories".to_string(),
+            label: "自动新建分组".to_string(),
+            before: Value::Null,
+            after: json!(auto_create_categories.join("、")),
+        });
+    }
+    if changed_rows.len() <= 10 {
+        for (email, before, after) in changed_rows {
+            diffs.push(AgentProposalDiffRow {
+                field: "group_name".to_string(),
+                label: email,
+                before: json!(before),
+                after: json!(after),
+            });
+        }
+    } else {
+        let total_changed = changed_rows.len();
+        diffs.push(AgentProposalDiffRow {
+            field: "scope".to_string(),
+            label: "操作范围".to_string(),
+            before: json!(format!("共 {} 个账号", total_changed)),
+            after: json!(format!("{}「{}」", mode_label, groups_summary)),
+        });
+        for (email, before, after) in changed_rows.iter().take(8) {
+            diffs.push(AgentProposalDiffRow {
+                field: "group_name".to_string(),
+                label: email.clone(),
+                before: json!(before),
+                after: json!(after),
+            });
+        }
+        diffs.push(AgentProposalDiffRow {
+            field: "more".to_string(),
+            label: "其余账号".to_string(),
+            before: Value::Null,
+            after: json!(format!("还有 {} 个账号将一并变更", total_changed - 8)),
+        });
+    }
+
+    let target_label = format_move_accounts_target_label(changed_ids.len(), mode, &target_groups);
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AI 助手建议调整账号分组")
+        .to_string();
+
+    Ok(AgentProposal {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "move_accounts_group".to_string(),
+        target_label,
+        reason,
+        status: "pending".to_string(),
+        payload: json!({
+            "account_ids": changed_ids,
+            "mode": mode,
+            "groups": target_groups,
+            "create_missing_categories": !auto_create_categories.is_empty(),
+            "auto_create_categories": auto_create_categories,
+        }),
+        diffs,
+    })
+}
+
+#[allow(dead_code)]
+pub fn build_move_accounts_to_group_proposal(
+    conn: &Connection,
+    args: &Value,
+) -> Result<AgentProposal, String> {
+    build_move_accounts_to_group_proposal_with_pending(conn, args, &[])
+}
+
+pub fn build_manage_reminder_proposal(
+    conn: &Connection,
+    args: &Value,
+) -> Result<AgentProposal, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "缺少 action (update / complete / reopen / delete)".to_string())?;
+    let reminder_id = args
+        .get("reminder_id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "提案缺少 reminder_id".to_string())?;
+    let existing = assets_db::get_reminder_by_id(conn, reminder_id)
+        .map_err(|_| format!("未找到提醒 ID：{}", reminder_id))?;
+
+    match action.as_str() {
+        "update" => {
+            let next_title = match args.get("title") {
+                None | Some(Value::Null) => existing.title.clone(),
+                Some(Value::String(raw)) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        existing.title.clone()
+                    } else {
+                        if t.chars().count() > 80 {
+                            return Err("提醒标题不能超过 80 个字符".to_string());
+                        }
+                        t.to_string()
+                    }
+                }
+                Some(_) => return Err("title 必须是字符串".to_string()),
+            };
+            let next_due_at = match args.get("due_at") {
+                None | Some(Value::Null) => existing.due_at.clone(),
+                Some(Value::String(raw)) => {
+                    if raw.trim().is_empty() {
+                        existing.due_at.clone()
+                    } else {
+                        assets_db::validate_calendar_day(raw)?
+                    }
+                }
+                Some(_) => return Err("due_at 必须是 YYYY-MM-DD 字符串".to_string()),
+            };
+            let next_repeat = match args.get("repeat") {
+                None | Some(Value::Null) => existing.repeat.clone(),
+                Some(Value::String(raw)) => match raw.trim() {
+                    "" => existing.repeat.clone(),
+                    "none" => "none".to_string(),
+                    "week" => "week".to_string(),
+                    "month" => "month".to_string(),
+                    "year" => "year".to_string(),
+                    other => return Err(format!("不支持的重复周期：{}", other)),
+                },
+                Some(_) => return Err("repeat 必须是字符串 (none / week / month / year)".to_string()),
+            };
+            let next_lead_days = match args.get("lead_days") {
+                None | Some(Value::Null) => existing.lead_days,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| "lead_days 必须是整数".to_string())?
+                    .clamp(0, 90),
+            };
+            let next_note = match args.get("note") {
+                None => existing.note.clone(),
+                Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.chars().take(1000).collect::<String>())
+                    }
+                }
+                Some(_) => return Err("note 必须是字符串或 null".to_string()),
+            };
+
+            let mut diffs = Vec::new();
+            let mut payload = Map::new();
+            payload.insert("reminder_id".to_string(), json!(reminder_id));
+
+            if next_title != existing.title {
+                payload.insert("title".to_string(), json!(next_title));
+                diffs.push(AgentProposalDiffRow {
+                    field: "title".to_string(),
+                    label: field_label("title").to_string(),
+                    before: json!(existing.title),
+                    after: json!(next_title),
+                });
+            }
+            if next_due_at != existing.due_at {
+                payload.insert("due_at".to_string(), json!(next_due_at));
+                diffs.push(AgentProposalDiffRow {
+                    field: "due_at".to_string(),
+                    label: field_label("due_at").to_string(),
+                    before: json!(existing.due_at),
+                    after: json!(next_due_at),
+                });
+            }
+            if next_repeat != existing.repeat {
+                payload.insert("repeat".to_string(), json!(next_repeat));
+                diffs.push(AgentProposalDiffRow {
+                    field: "repeat".to_string(),
+                    label: field_label("repeat").to_string(),
+                    before: json!(existing.repeat),
+                    after: json!(next_repeat),
+                });
+            }
+            if next_lead_days != existing.lead_days {
+                payload.insert("lead_days".to_string(), json!(next_lead_days));
+                diffs.push(AgentProposalDiffRow {
+                    field: "lead_days".to_string(),
+                    label: field_label("lead_days").to_string(),
+                    before: json!(existing.lead_days),
+                    after: json!(next_lead_days),
+                });
+            }
+            if next_note != existing.note {
+                payload.insert(
+                    "note".to_string(),
+                    match next_note {
+                        Some(ref n) => json!(n),
+                        None => Value::Null,
+                    },
+                );
+                diffs.push(AgentProposalDiffRow {
+                    field: "note".to_string(),
+                    label: field_label("note").to_string(),
+                    before: json!(existing.note),
+                    after: json!(next_note),
+                });
+            }
+            if diffs.is_empty() {
+                return Err("提醒内容未发生变化".to_string());
+            }
+
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议更新备忘提醒")
+                .to_string();
+
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "update_reminder".to_string(),
+                target_label: format!("更新提醒：{}", existing.title),
+                reason,
+                status: "pending".to_string(),
+                payload: Value::Object(payload),
+                diffs,
+            })
+        }
+        "complete" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议标记提醒为已完成")
+                .to_string();
+            let after_text = if existing.repeat == "none" {
+                "已完成".to_string()
+            } else {
+                format!("推进至下一周期（repeat={}）", existing.repeat)
+            };
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "complete_reminder".to_string(),
+                target_label: format!("完成提醒：{}", existing.title),
+                reason,
+                status: "pending".to_string(),
+                payload: json!({ "reminder_id": reminder_id }),
+                diffs: vec![AgentProposalDiffRow {
+                    field: "done".to_string(),
+                    label: "状态".to_string(),
+                    before: json!(if existing.done { "已完成" } else { "未完成" }),
+                    after: json!(after_text),
+                }],
+            })
+        }
+        "reopen" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议重新打开提醒")
+                .to_string();
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "reopen_reminder".to_string(),
+                target_label: format!("重开提醒：{}", existing.title),
+                reason,
+                status: "pending".to_string(),
+                payload: json!({ "reminder_id": reminder_id }),
+                diffs: vec![AgentProposalDiffRow {
+                    field: "done".to_string(),
+                    label: "状态".to_string(),
+                    before: json!(if existing.done { "已完成" } else { "未完成" }),
+                    after: json!("未完成"),
+                }],
+            })
+        }
+        "delete" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 助手建议删除备忘提醒")
+                .to_string();
+            Ok(AgentProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "delete_reminder".to_string(),
+                target_label: format!("删除提醒：{}", existing.title),
+                reason,
+                status: "pending".to_string(),
+                payload: json!({ "reminder_id": reminder_id }),
+                diffs: vec![AgentProposalDiffRow {
+                    field: "delete_reminder".to_string(),
+                    label: "删除提醒".to_string(),
+                    before: json!(format!("{}（{}）", existing.title, existing.due_at)),
+                    after: Value::Null,
+                }],
+            })
+        }
+        other => Err(format!(
+            "不支持的提醒操作：{}，仅允许 update / complete / reopen / delete",
+            other
+        )),
+    }
+}
+
+pub fn build_google_accounts_lifecycle_proposal(
+    conn: &Connection,
+    args: &Value,
+) -> Result<AgentProposal, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "缺少 action (soft_delete / restore)".to_string())?;
+    let (deleted_only, kind, before_text, after_text, title_prefix, default_reason) = match action
+        .as_str()
+    {
+        "soft_delete" => (
+            false,
+            "soft_delete_accounts",
+            "正常",
+            "回收站（可随时恢复）",
+            "移入回收站",
+            "AI 助手建议将账号软删除至回收站",
+        ),
+        "restore" => (
+            true,
+            "restore_accounts",
+            "回收站",
+            "正常",
+            "从回收站恢复",
+            "AI 助手建议从回收站恢复账号",
+        ),
+        other => {
+            return Err(format!(
+                "不支持的账号生命周期操作：{}，仅允许 soft_delete / restore（禁止永久彻底删除）",
+                other
+            ));
+        }
+    };
+
+    let accounts = resolve_google_accounts_by_ids_or_emails(conn, args, deleted_only, 100)?;
+    let ids: Vec<i64> = accounts.iter().map(|(id, _, _)| *id).collect();
+    let mut diffs = Vec::new();
+    if accounts.len() <= 10 {
+        for (_, email, _) in &accounts {
+            diffs.push(AgentProposalDiffRow {
+                field: "lifecycle".to_string(),
+                label: email.clone(),
+                before: json!(before_text),
+                after: json!(after_text),
+            });
+        }
+    } else {
+        diffs.push(AgentProposalDiffRow {
+            field: "scope".to_string(),
+            label: "操作范围".to_string(),
+            before: json!(format!("共 {} 个账号（{}）", accounts.len(), before_text)),
+            after: json!(after_text),
+        });
+        for (_, email, _) in accounts.iter().take(8) {
+            diffs.push(AgentProposalDiffRow {
+                field: "lifecycle".to_string(),
+                label: email.clone(),
+                before: json!(before_text),
+                after: json!(after_text),
+            });
+        }
+        diffs.push(AgentProposalDiffRow {
+            field: "more".to_string(),
+            label: "其余账号".to_string(),
+            before: Value::Null,
+            after: json!(format!("还有 {} 个账号将一并处理", accounts.len() - 8)),
+        });
+    }
+
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_reason)
+        .to_string();
+
+    Ok(AgentProposal {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.to_string(),
+        target_label: format!("{}：{} 个谷歌账号", title_prefix, ids.len()),
+        reason,
+        status: "pending".to_string(),
+        payload: json!({ "account_ids": ids }),
+        diffs,
+    })
 }
 
 pub fn build_create_reminder_proposal(args: &Value) -> Result<AgentProposal, String> {
@@ -1273,6 +2653,33 @@ pub fn build_update_asset_proposal(
 
     // 加载目标资产当前值（只取允许修改的元数据字段）
     let (target_label, current_map): (String, HashMap<&str, Value>) = match asset_kind {
+        "google" => {
+            let row = conn
+                .query_row(
+                    "SELECT email, group_name, status, country, reg_year, remark
+                     FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+                    [asset_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?
+                                .unwrap_or_else(|| "inactive".to_string()),
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .map_err(|_| "谷歌账号不存在或已在回收站中".to_string())?;
+            let mut m = HashMap::new();
+            m.insert("group_name", json!(row.1));
+            m.insert("status", json!(row.2));
+            m.insert("country", json!(row.3));
+            m.insert("reg_year", json!(row.4));
+            m.insert("remark", json!(row.5));
+            (format!("谷歌账号：{}", row.0), m)
+        }
         "server" => {
             let s = assets_db::require_server_by_id(conn, asset_id)?;
             let mut m = HashMap::new();
@@ -1323,10 +2730,132 @@ pub fn build_update_asset_proposal(
         other => return Err(format!("不支持修改的资产类型：{}", other)),
     };
 
+    let formal_by_lower: HashMap<String, String> = if asset_kind == "google" {
+        assets_db::query_account_categories(conn)?
+            .into_iter()
+            .map(|c| (c.name.to_lowercase(), c.name))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let mut clean_patch = Map::new();
     let mut diffs = Vec::new();
     for (k, v) in raw_patch {
+        let is_google_field = matches!(
+            k.as_str(),
+            "group_name" | "status" | "country" | "reg_year" | "remark"
+        );
+        if asset_kind == "google" && !is_google_field {
+            return Err(format!("谷歌账号仅允许修改 group_name / status / country / reg_year / remark，禁止修改 {}", k));
+        }
+        if asset_kind != "google" && is_google_field {
+            return Err(format!("字段 {} 仅适用于谷歌账号", k));
+        }
+
         let normalized_val = match k.as_str() {
+            "group_name" => {
+                if v.is_null() {
+                    Value::Null
+                } else {
+                    let raw_str = v
+                        .as_str()
+                        .ok_or_else(|| "group_name 必须是字符串或 null".to_string())?;
+                    let normalized_raw = raw_str.replace("\r\n", "\n");
+                    let s = normalized_raw.trim();
+                    if s.is_empty() {
+                        Value::Null
+                    } else if s.chars().count() > 500 {
+                        return Err("group_name 不能超过 500 个字符".to_string());
+                    } else {
+                        const EXPLICIT_GROUP_SEPARATORS: [char; 5] = ['\n', ',', '，', ';', '；'];
+                        let raw_parts: Vec<&str> = if s.contains(EXPLICIT_GROUP_SEPARATORS) {
+                            s.split(EXPLICIT_GROUP_SEPARATORS)
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .collect()
+                        } else {
+                            vec![s]
+                        };
+                        let mut parts = Vec::new();
+                        let mut seen_lower = HashSet::new();
+                        for part in raw_parts {
+                            let valid = assets_db::validate_account_category_name(part)?;
+                            let lower = valid.to_lowercase();
+                            if valid.chars().any(char::is_whitespace)
+                                && !formal_by_lower.contains_key(&lower)
+                            {
+                                return Err(format!(
+                                    "分组「{}」含空格且尚未登记为正式分组，请改用 propose_move_accounts_to_group（自动建组）或先调用 propose_manage_account_category 创建正式分组",
+                                    valid
+                                ));
+                            }
+                            let canonical = formal_by_lower
+                                .get(&lower)
+                                .cloned()
+                                .unwrap_or(valid);
+                            if seen_lower.insert(lower) {
+                                parts.push(canonical);
+                            }
+                        }
+                        if parts.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(parts.join("\n"))
+                        }
+                    }
+                }
+            }
+            "status" => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "status 必须是字符串 (inactive / pro / ultra_lite / ultra)".to_string())?;
+                json!(database::normalize_account_status(s)?)
+            }
+            "country" => {
+                if v.is_null() {
+                    Value::Null
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "country 必须是字符串或 null".to_string())?
+                        .trim();
+                    if s.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(s.chars().take(80).collect::<String>())
+                    }
+                }
+            }
+            "reg_year" => {
+                if v.is_null() {
+                    Value::Null
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "reg_year 必须是字符串或 null".to_string())?
+                        .trim();
+                    if s.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(s.chars().take(20).collect::<String>())
+                    }
+                }
+            }
+            "remark" => {
+                if v.is_null() {
+                    Value::Null
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "remark 必须是字符串或 null".to_string())?
+                        .trim();
+                    if s.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(s.chars().take(2000).collect::<String>())
+                    }
+                }
+            }
             "billing_amount" => {
                 if v.is_null() {
                     Value::Null
@@ -1372,9 +2901,14 @@ pub fn build_update_asset_proposal(
                 } else {
                     let s = v
                         .as_str()
-                        .ok_or_else(|| format!("{} 必须是 YYYY-MM-DD 字符串", k))?;
-                    let day = assets_db::validate_calendar_day(s)?;
-                    json!(day)
+                        .ok_or_else(|| format!("{} 必须是 YYYY-MM-DD 字符串", k))?
+                        .trim();
+                    if s.is_empty() {
+                        Value::Null
+                    } else {
+                        let day = assets_db::validate_calendar_day(s)?;
+                        json!(day)
+                    }
                 }
             }
             "notes" => {
@@ -1384,28 +2918,32 @@ pub fn build_update_asset_proposal(
                 if v.is_null() {
                     Value::Null
                 } else {
-                    let s: String = v
+                    let trimmed = v
                         .as_str()
                         .ok_or_else(|| "notes 必须是字符串".to_string())?
-                        .trim()
-                        .chars()
-                        .take(2000)
-                        .collect();
-                    json!(s)
+                        .trim();
+                    if trimmed.is_empty() {
+                        Value::Null
+                    } else {
+                        let s: String = trimmed.chars().take(2000).collect();
+                        json!(s)
+                    }
                 }
             }
             "tags" => {
                 if v.is_null() {
                     Value::Null
                 } else {
-                    let s: String = v
+                    let trimmed = v
                         .as_str()
                         .ok_or_else(|| "tags 必须是字符串".to_string())?
-                        .trim()
-                        .chars()
-                        .take(500)
-                        .collect();
-                    json!(s)
+                        .trim();
+                    if trimmed.is_empty() {
+                        Value::Null
+                    } else {
+                        let s: String = trimmed.chars().take(500).collect();
+                        json!(s)
+                    }
                 }
             }
             _ => return Err(format!("不允许的字段：{}", k)),
@@ -2888,6 +4426,54 @@ fn execute_allowed_patch_in_tx(
     asset_id: i64,
     patch: &Map<String, Value>,
 ) -> Result<(), String> {
+    if asset_kind == "google" {
+        for (key, val) in patch {
+            if !ALLOWED_PATCH_FIELDS.contains(&key.as_str()) {
+                return Err(format!("拒绝写入未授权字段：{}", key));
+            }
+            let column = match key.as_str() {
+                "group_name" | "status" | "country" | "reg_year" | "remark" => key.as_str(),
+                _ => return Err(format!("字段 {} 不适用于谷歌账号", key)),
+            };
+            let select_sql = format!(
+                "SELECT {} FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+                column
+            );
+            let before_val: Option<String> = tx
+                .query_row(&select_sql, [asset_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "目标谷歌账号已不存在或位于回收站中，无法写入".to_string())?;
+            let after_val: Option<String> = match val {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                _ => return Err(format!("字段 {} 值类型不合法", key)),
+            };
+            let sql = format!(
+                "UPDATE accounts SET {} = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
+                column
+            );
+            let changed = tx
+                .execute(&sql, params![after_val, asset_id])
+                .map_err(|e| format!("更新字段失败: {}", e))?;
+            if changed == 0 {
+                return Err("目标谷歌账号已不存在，无法写入".to_string());
+            }
+            if before_val != after_val {
+                tx.execute(
+                    "INSERT INTO account_history (account_id, field_name, old_value, new_value)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![asset_id, column, before_val, after_val],
+                )
+                .map_err(|e| format!("记录账号变更历史失败: {}", e))?;
+                if column == "status" {
+                    database::mark_manual_status_lock_in_tx(tx, asset_id);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let table = match asset_kind {
         "server" => "servers",
         "domain" => "domains",
@@ -2994,6 +4580,266 @@ pub fn apply_agent_proposal(
                 .ok_or_else(|| "提案缺少 patch".to_string())?;
             execute_allowed_patch_in_tx(&tx, asset_kind, asset_id, patch)?;
         }
+        "create_account_category" => {
+            let name = payload
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "提案缺少 name".to_string())?
+                .to_string();
+            let color = payload
+                .get("color")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let sort_order = payload.get("sort_order").and_then(|v| v.as_i64());
+            assets_db::create_account_category(
+                &tx,
+                &assets_db::AccountCategoryInput {
+                    name,
+                    color,
+                    sort_order,
+                },
+            )?;
+        }
+        "update_account_category" => {
+            let category_id = payload
+                .get("category_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 category_id".to_string())?;
+            let name_patch = match payload.get("name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return Err("提案 name 字段类型不合法".to_string()),
+            };
+            let color_update = match payload.get("color") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(_) => return Err("提案 color 字段类型不合法".to_string()),
+            };
+            let sort_order_patch = match payload.get("sort_order") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| "提案 sort_order 字段类型不合法".to_string())?,
+                ),
+            };
+            assets_db::update_account_category_patch_in_tx(
+                &tx,
+                category_id,
+                name_patch,
+                color_update,
+                sort_order_patch,
+                true,
+            )?;
+        }
+        "delete_account_category" => {
+            let category_id = payload
+                .get("category_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 category_id".to_string())?;
+            assets_db::delete_account_category_in_tx_with_options(&tx, category_id, true, true)?;
+        }
+        "move_accounts_group" => {
+            let account_ids: Vec<i64> = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect();
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "提案缺少 mode".to_string())?;
+            if !matches!(mode, "replace" | "add" | "remove") {
+                return Err(format!("不支持的移动模式：{}", mode));
+            }
+            let groups: Vec<String> = payload
+                .get("groups")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 groups".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let auto_create_categories: Vec<String> = payload
+                .get("auto_create_categories")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let effective_groups: Vec<String> = if mode != "remove" {
+                for g in &auto_create_categories {
+                    if assets_db::find_account_category_by_name_ci(&tx, g)?.is_none() {
+                        assets_db::create_account_category(
+                            &tx,
+                            &assets_db::AccountCategoryInput {
+                                name: g.clone(),
+                                color: Some("blue".to_string()),
+                                sort_order: None,
+                            },
+                        )?;
+                    }
+                }
+                let mut resolved = Vec::with_capacity(groups.len());
+                for g in &groups {
+                    let cat = assets_db::find_account_category_by_name_ci(&tx, g)?.ok_or_else(
+                        || {
+                            format!(
+                                "目标分组「{}」不存在，请先确认新建分组提案或重新生成提案",
+                                g
+                            )
+                        },
+                    )?;
+                    resolved.push(cat.name);
+                }
+                resolved
+            } else {
+                groups
+            };
+
+            let known_lower = assets_db::load_known_category_names_lower(&tx)?;
+            for acc_id in account_ids {
+                let current_group: Option<String> = tx
+                    .query_row(
+                        "SELECT group_name FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+                        [acc_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("账号 ID {} 已不存在或位于回收站中", acc_id))?;
+                let next_group = compute_moved_group_name(
+                    current_group.as_deref(),
+                    mode,
+                    &effective_groups,
+                    &known_lower,
+                );
+                if current_group != next_group {
+                    tx.execute(
+                        "UPDATE accounts SET group_name = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
+                        params![next_group, acc_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "INSERT INTO account_history (account_id, field_name, old_value, new_value)
+                         VALUES (?1, 'group_name', ?2, ?3)",
+                        params![acc_id, current_group, next_group],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        "update_reminder" => {
+            let reminder_id = payload
+                .get("reminder_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 reminder_id".to_string())?;
+            let existing = assets_db::get_reminder_by_id(&tx, reminder_id)
+                .map_err(|_| "提醒已不存在，无法更新".to_string())?;
+            let title = match payload.get("title") {
+                None | Some(Value::Null) => existing.title,
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("提案 title 字段类型不合法".to_string()),
+            };
+            let due_at = match payload.get("due_at") {
+                None | Some(Value::Null) => existing.due_at,
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("提案 due_at 字段类型不合法".to_string()),
+            };
+            let repeat = match payload.get("repeat") {
+                None | Some(Value::Null) => Some(existing.repeat),
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err("提案 repeat 字段类型不合法".to_string()),
+            };
+            let lead_days = match payload.get("lead_days") {
+                None | Some(Value::Null) => Some(existing.lead_days),
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| "提案 lead_days 字段类型不合法".to_string())?,
+                ),
+            };
+            let note = match payload.get("note") {
+                None => existing.note,
+                Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                Some(_) => return Err("提案 note 字段类型不合法".to_string()),
+            };
+            assets_db::update_reminder(
+                &tx,
+                reminder_id,
+                &assets_db::ReminderInput {
+                    title,
+                    note,
+                    due_at,
+                    repeat,
+                    lead_days,
+                    ref_kind: existing.ref_kind,
+                    ref_id: existing.ref_id,
+                },
+            )?;
+        }
+        "complete_reminder" => {
+            let reminder_id = payload
+                .get("reminder_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 reminder_id".to_string())?;
+            assets_db::complete_reminder(&tx, reminder_id, assets_db::today_local())?;
+        }
+        "reopen_reminder" => {
+            let reminder_id = payload
+                .get("reminder_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 reminder_id".to_string())?;
+            let changed = tx
+                .execute(
+                    "UPDATE reminders SET done = 0, done_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                    [reminder_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("提醒已不存在，无法重开".to_string());
+            }
+        }
+        "delete_reminder" => {
+            let reminder_id = payload
+                .get("reminder_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "提案缺少 reminder_id".to_string())?;
+            assets_db::delete_reminder(&tx, reminder_id)?;
+        }
+        "soft_delete_accounts" => {
+            let account_ids = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?;
+            for item in account_ids {
+                if let Some(id) = item.as_i64() {
+                    database::delete_account(&tx, id)?;
+                }
+            }
+        }
+        "restore_accounts" => {
+            let account_ids = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?;
+            for item in account_ids {
+                if let Some(id) = item.as_i64() {
+                    database::restore_account(&tx, id)?;
+                }
+            }
+        }
         other => return Err(format!("未知提案类型：{}", other)),
     }
 
@@ -3054,8 +4900,11 @@ pub fn build_agent_system_prompt(
    - **严禁**使用 `*****`、`=====`、`-----`、`~~~~~` 等连续字符分隔线，也不要用过多星号修饰整段文字；日期、金额、IP、域名用反引号标注。
    - 保持高信噪比：不寒暄、不赘述、不重复隐私声明。
 3. **统一人民币结算**：统计总支出时优先给出折算后的人民币月/年总额，美元项可在括号内注明原价。
-4. **严格隐私边界**：你只能访问脱敏白名单元数据，无法读取密码、2FA 密钥、接码链接、卡号/CVV、OAuth 令牌、SSH 私钥或 Cloudflare Token。仅当用户明确索要这些敏感值时，用一句话说明本地隔离限制并告知对应管理页。
-5. **变更走提案确认**：新增备忘或更新资产非敏感字段（费用/周期/到期日/备注/标签），必须先查清目标 ID，再调用 `propose_create_reminder` 或 `propose_update_asset` 生成待审提案，并提示用户在下方卡片点击「确认写入」后生效。"
+4. **严格隐私边界**：你只能访问脱敏白名单元数据，无法读取或修改密码、2FA 密钥、接码链接、辅助邮箱、绑定手机号、卡号/CVV、OAuth 令牌、SSH 私钥或 Cloudflare Token，也不允许永久清空/彻底删除账号。仅当用户明确索要这些敏感值时，用一句话说明本地隔离限制并告知对应管理页。
+5. **变更走提案确认**：所有写操作均须先调用只读工具查清目标 ID/名称，再调用对应提案工具生成待审 Diff 卡片，并提示用户在下方点击「确认写入」（或「一键应用全部」）后生效：
+   - 账号分组管理：先调用 `list_account_categories` / `list_google_accounts` 盘点，再调用 `propose_manage_account_category`（新建/重命名/改色/排序/删除分组）或 `propose_move_accounts_to_group`（批量移动/追加/移除账号分组；若要求“新建分组并把账号移过去”且未指定自定义颜色，直接用 `propose_move_accounts_to_group` 并设 `create_missing_categories: true` 一次完成）。
+   - 谷歌账号元数据与生命周期：调用 `propose_update_asset(asset_kind=\"google\")` 修改非敏感字段（`group_name`/`status`/`country`/`reg_year`/`remark`）；移入回收站或恢复使用 `propose_manage_google_accounts_lifecycle`（仅限软删除与恢复）。
+   - 备忘提醒与其他资产：新建用 `propose_create_reminder`，更新/完成/重开/删除用 `propose_manage_reminder`；更新服务器/域名/AI 订阅/支付卡的非敏感字段（费用/周期/到期日/续费日/备注/标签）用 `propose_update_asset`。"
     );
 
     if memory_enabled {
@@ -3087,10 +4936,16 @@ fn tool_display_label(tool_name: &str) -> &'static str {
     match tool_name {
         "get_workspace_summary" => "读取工作区总览",
         "search_assets" => "检索脱敏资产",
+        "list_account_categories" => "读取账号分组",
+        "list_google_accounts" => "检索谷歌账号",
         "get_renewals_and_spend" => "统计续费与支出",
         "get_server_status" => "检查服务器状态",
         "propose_create_reminder" => "生成提醒提案",
+        "propose_manage_reminder" => "生成提醒管理提案",
         "propose_update_asset" => "生成变更提案",
+        "propose_manage_account_category" => "生成分组管理提案",
+        "propose_move_accounts_to_group" => "生成账号分组迁移提案",
+        "propose_manage_google_accounts_lifecycle" => "生成回收站/恢复提案",
         "manage_memory" => "读写本地记忆",
         _ => "调用工具",
     }
@@ -3114,7 +4969,7 @@ pub fn agent_tool_definitions_for(memory_enabled: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "search_assets",
-                "description": "按关键词搜索脱敏后的各类资产元数据（google/card/ai/server/domain/reminder），最多返回 30 条。",
+                "description": "按关键词搜索脱敏后的各类资产元数据（google/card/ai/server/domain/reminder），综合查询最多 30 条，单类查询最多 50 条。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -3180,23 +5035,141 @@ pub fn agent_tool_definitions_for(memory_enabled: bool) -> Value {
         json!({
             "type": "function",
             "function": {
-                "name": "propose_update_asset",
-                "description": "生成更新资产非敏感元数据的待确认提案（仅允许 billing_amount/billing_currency/billing_cycle/expires_at/renews_at/notes/tags）。需要用户确认后才生效。",
+                "name": "list_account_categories",
+                "description": "读取全部正式谷歌账号分组（含 ID、名称、颜色、排序、活跃账号数）、未分类账号数，以及账号上存在但未登记的自由标签。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_google_accounts",
+                "description": "按关键词、分组、账号等级、国家/地区或回收站状态分页查询脱敏谷歌账号列表（含分组数组与备注，不含密码/2FA/接码URL/辅助邮箱/手机号）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "asset_kind": { "type": "string", "enum": ["server", "domain", "ai", "card"] },
+                        "query": { "type": "string", "description": "可选关键词，匹配邮箱/状态/国家/年份/分组/备注" },
+                        "group": { "type": "string", "description": "可选分组名；传入 __uncategorized__ 或 未分类 可筛选未分类账号" },
+                        "status": { "type": "string", "enum": ["inactive", "pro", "ultra_lite", "ultra"] },
+                        "country": { "type": "string" },
+                        "deleted_only": { "type": "boolean", "description": "true 仅查回收站账号，默认 false" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "offset": { "type": "integer", "minimum": 0 }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_manage_account_category",
+                "description": "生成创建、重命名/改色/排序或删除谷歌账号分组的待确认提案。删除分组仅移除账号上的该标签，保留账号本身。需要用户确认后才生效。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                        "category_id": { "type": "integer", "description": "update/delete 可选：分组 ID" },
+                        "current_name": { "type": "string", "description": "update/delete 可选：当前分组名（忽略大小写）" },
+                        "name": { "type": "string", "maxLength": 40, "description": "create 为新分组名，update 为修改后的名称" },
+                        "color": { "type": "string", "enum": ["blue", "emerald", "amber", "rose", "violet", "cyan", "orange", "slate", ""], "description": "可选颜色；更新时传空字符串 \"\" 可清空颜色" },
+                        "sort_order": { "type": "integer" },
+                        "reason": { "type": "string", "maxLength": 500 }
+                    },
+                    "required": ["action", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_move_accounts_to_group",
+                "description": "生成单条或批量调整谷歌账号分组的待确认提案（replace 替换 / add 追加 / remove 移除）。groups 为空配合 replace 可移至未分类；create_missing_categories 默认在非 remove 且 groups 非空时为 true。需要用户确认后才生效。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "account_ids": { "type": "array", "items": { "type": "integer" } },
+                        "emails": { "type": "array", "items": { "type": "string" } },
+                        "mode": { "type": "string", "enum": ["replace", "add", "remove"] },
+                        "groups": { "type": "array", "items": { "type": "string" } },
+                        "create_missing_categories": { "type": "boolean" },
+                        "reason": { "type": "string", "maxLength": 500 }
+                    },
+                    "required": ["groups", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_manage_reminder",
+                "description": "生成更新、完成、重开或删除已有备忘提醒的待确认提案。需要用户确认后才生效。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["update", "complete", "reopen", "delete"] },
+                        "reminder_id": { "type": "integer" },
+                        "title": { "type": "string", "maxLength": 80 },
+                        "due_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "repeat": { "type": "string", "enum": ["none", "week", "month", "year"] },
+                        "lead_days": { "type": "integer", "minimum": 0, "maximum": 90 },
+                        "note": { "type": "string", "maxLength": 1000, "description": "提醒备注；更新时传空字符串 \"\" 可清空" },
+                        "reason": { "type": "string", "maxLength": 500 }
+                    },
+                    "required": ["action", "reminder_id", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_manage_google_accounts_lifecycle",
+                "description": "生成将谷歌账号软删除至回收站（soft_delete）或从回收站恢复（restore）的待确认提案。禁止永久彻底删除。需要用户确认后才生效。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["soft_delete", "restore"] },
+                        "account_ids": { "type": "array", "items": { "type": "integer" } },
+                        "emails": { "type": "array", "items": { "type": "string" } },
+                        "reason": { "type": "string", "maxLength": 500 }
+                    },
+                    "required": ["action", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_update_asset",
+                "description": "生成更新资产非敏感元数据的待确认提案。google 仅允许 group_name/status/country/reg_year/remark；server/domain/ai/card 仅允许 billing_amount/billing_currency/billing_cycle/expires_at/renews_at/notes/tags。需要用户确认后才生效。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "asset_kind": { "type": "string", "enum": ["google", "server", "domain", "ai", "card"] },
                         "asset_id": { "type": "integer" },
                         "patch": {
                             "type": "object",
                             "properties": {
-                                "billing_amount": { "type": ["number", "null"] },
+                                "billing_amount": { "type": "number", "description": "费用金额（非负数字）" },
                                 "billing_currency": { "type": "string", "enum": ["CNY", "USD"] },
                                 "billing_cycle": { "type": "string", "enum": ["month", "year", "once"] },
-                                "expires_at": { "type": ["string", "null"] },
-                                "renews_at": { "type": ["string", "null"] },
-                                "notes": { "type": ["string", "null"] },
-                                "tags": { "type": ["string", "null"] }
+                                "expires_at": { "type": "string", "description": "到期日期 YYYY-MM-DD；传空字符串 \"\" 可清空" },
+                                "renews_at": { "type": "string", "description": "下次续费日期 YYYY-MM-DD；传空字符串 \"\" 可清空" },
+                                "notes": { "type": "string", "description": "备注；传空字符串 \"\" 可清空" },
+                                "tags": { "type": "string", "description": "标签；传空字符串 \"\" 可清空" },
+                                "group_name": { "type": "string", "description": "谷歌账号分组/标签；多个分组可用换行或逗号分隔，传空字符串 \"\" 可清空" },
+                                "status": { "type": "string", "enum": ["inactive", "pro", "ultra_lite", "ultra"] },
+                                "country": { "type": "string", "description": "国家/地区；传空字符串 \"\" 可清空" },
+                                "reg_year": { "type": "string", "description": "注册年份；传空字符串 \"\" 可清空" },
+                                "remark": { "type": "string", "description": "账号备注；传空字符串 \"\" 可清空" }
                             },
                             "additionalProperties": false
                         },
@@ -3309,6 +5282,8 @@ pub fn dispatch_agent_tool_with_options(
             let kind = args.get("kind").and_then(|v| v.as_str());
             execute_search_assets(conn, query, kind)
         }
+        "list_account_categories" => execute_list_account_categories(conn),
+        "list_google_accounts" => execute_list_google_accounts(conn, args),
         "get_renewals_and_spend" => {
             let days = args.get("within_days").and_then(|v| v.as_i64());
             execute_get_renewals_and_spend(conn, days)
@@ -3331,6 +5306,226 @@ pub fn dispatch_agent_tool_with_options(
             }
             Err(e) => Err(e),
         },
+        "propose_manage_reminder" => match build_manage_reminder_proposal(conn, args) {
+            Ok(prop) => {
+                let id = prop.id.clone();
+                let label = prop.target_label.clone();
+                proposals.push(prop);
+                Ok(json!({
+                    "queued_for_confirmation": true,
+                    "proposal_id": id,
+                    "target": label,
+                    "note": "提案已放入待确认卡片，尚未写入数据库。"
+                }))
+            }
+            Err(e) => Err(e),
+        },
+        "propose_manage_account_category" => {
+            match build_manage_account_category_proposal(conn, args) {
+                Ok(prop) => {
+                    let id = prop.id.clone();
+                    let label = prop.target_label.clone();
+                    if prop.kind == "create_account_category" {
+                        if let Some(new_cat_name) = prop
+                            .payload
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                        {
+                            let new_cat_lower = new_cat_name.to_lowercase();
+                            let mut first_dependent_idx: Option<usize> = None;
+                            for (idx, existing_prop) in proposals.iter_mut().enumerate() {
+                                if existing_prop.kind != "move_accounts_group" {
+                                    continue;
+                                }
+                                let mode = existing_prop
+                                    .payload
+                                    .get("mode")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("replace")
+                                    .to_string();
+                                let groups_has = mode != "remove"
+                                    && existing_prop
+                                        .payload
+                                        .get("groups")
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|arr| {
+                                            arr.iter()
+                                                .filter_map(|v| v.as_str())
+                                                .any(|g| g.to_lowercase() == new_cat_lower)
+                                        });
+                                let auto_has = existing_prop
+                                    .payload
+                                    .get("auto_create_categories")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .any(|g| g.to_lowercase() == new_cat_lower)
+                                    });
+                                if !groups_has && !auto_has {
+                                    continue;
+                                }
+                                if first_dependent_idx.is_none() {
+                                    first_dependent_idx = Some(idx);
+                                }
+                                let account_count = existing_prop
+                                    .payload
+                                    .get("account_ids")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| arr.len())
+                                    .unwrap_or(0);
+                                let mut renamed_case = false;
+                                let mut updated_groups: Vec<String> = Vec::new();
+                                if let Some(obj) = existing_prop.payload.as_object_mut() {
+                                    if groups_has {
+                                        if let Some(arr) =
+                                            obj.get_mut("groups").and_then(|v| v.as_array_mut())
+                                        {
+                                            for item in arr.iter_mut() {
+                                                if let Some(old_name) = item.as_str() {
+                                                    if old_name.to_lowercase() == new_cat_lower {
+                                                        if old_name != new_cat_name {
+                                                            renamed_case = true;
+                                                        }
+                                                        *item = json!(new_cat_name);
+                                                    }
+                                                }
+                                            }
+                                            updated_groups = arr
+                                                .iter()
+                                                .filter_map(|v| v.as_str().map(str::to_string))
+                                                .collect();
+                                        }
+                                    }
+                                    if auto_has {
+                                        let filtered: Vec<String> = obj
+                                            .get("auto_create_categories")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|v| v.as_str())
+                                                    .filter(|s| s.to_lowercase() != new_cat_lower)
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        obj.insert(
+                                            "auto_create_categories".to_string(),
+                                            json!(filtered),
+                                        );
+                                        obj.insert(
+                                            "create_missing_categories".to_string(),
+                                            json!(!filtered.is_empty()),
+                                        );
+                                        if filtered.is_empty() {
+                                            existing_prop
+                                                .diffs
+                                                .retain(|d| d.field != "create_categories");
+                                        } else {
+                                            for diff in existing_prop.diffs.iter_mut() {
+                                                if diff.field == "create_categories" {
+                                                    diff.after = json!(filtered.join("、"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if renamed_case {
+                                    existing_prop.target_label =
+                                        format_move_accounts_target_label(
+                                            account_count,
+                                            &mode,
+                                            &updated_groups,
+                                        );
+                                    let scope_after = format!(
+                                        "{}「{}」",
+                                        move_accounts_mode_label(&mode),
+                                        format_move_accounts_groups_summary(&updated_groups)
+                                    );
+                                    for diff in existing_prop.diffs.iter_mut() {
+                                        if diff.field == "scope" {
+                                            diff.after = json!(scope_after);
+                                        } else if diff.field == "group_name" {
+                                            if let Some(after_str) = diff.after.as_str() {
+                                                let updated_after = if after_str.to_lowercase()
+                                                    == new_cat_lower
+                                                {
+                                                    new_cat_name.clone()
+                                                } else {
+                                                    after_str
+                                                        .split(" / ")
+                                                        .map(|seg| {
+                                                            if seg.to_lowercase() == new_cat_lower {
+                                                                new_cat_name.as_str()
+                                                            } else {
+                                                                seg
+                                                            }
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join(" / ")
+                                                };
+                                                diff.after = json!(updated_after);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(insert_idx) = first_dependent_idx {
+                                proposals.insert(insert_idx, prop);
+                            } else {
+                                proposals.push(prop);
+                            }
+                        } else {
+                            proposals.push(prop);
+                        }
+                    } else {
+                        proposals.push(prop);
+                    }
+                    Ok(json!({
+                        "queued_for_confirmation": true,
+                        "proposal_id": id,
+                        "target": label,
+                        "note": "提案已放入待确认卡片，尚未写入数据库。"
+                    }))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "propose_move_accounts_to_group" => {
+            match build_move_accounts_to_group_proposal_with_pending(conn, args, proposals) {
+                Ok(prop) => {
+                    let id = prop.id.clone();
+                    let label = prop.target_label.clone();
+                    proposals.push(prop);
+                    Ok(json!({
+                        "queued_for_confirmation": true,
+                        "proposal_id": id,
+                        "target": label,
+                        "note": "提案已放入待确认卡片，尚未写入数据库。"
+                    }))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "propose_manage_google_accounts_lifecycle" => {
+            match build_google_accounts_lifecycle_proposal(conn, args) {
+                Ok(prop) => {
+                    let id = prop.id.clone();
+                    let label = prop.target_label.clone();
+                    proposals.push(prop);
+                    Ok(json!({
+                        "queued_for_confirmation": true,
+                        "proposal_id": id,
+                        "target": label,
+                        "note": "提案已放入待确认卡片，尚未写入数据库。"
+                    }))
+                }
+                Err(e) => Err(e),
+            }
+        }
         "propose_update_asset" => match build_update_asset_proposal(conn, args) {
             Ok(prop) => {
                 let id = prop.id.clone();
@@ -4136,6 +6331,8 @@ mod tests {
             execute_get_workspace_summary(&conn).unwrap(),
             execute_search_assets(&conn, "alpha", None).unwrap(),
             execute_search_assets(&conn, "", Some("all")).unwrap(),
+            execute_list_account_categories(&conn).unwrap(),
+            execute_list_google_accounts(&conn, &json!({})).unwrap(),
             execute_get_renewals_and_spend(&conn, Some(365)).unwrap(),
             execute_get_server_status(&conn, None).unwrap(),
         ];
@@ -4655,5 +6852,374 @@ mod tests {
             assert!(res.is_err());
             assert!(started.elapsed() < Duration::from_secs(2));
         });
+    }
+
+    #[test]
+    fn test_account_categories_and_group_move_proposals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_temp_db(tmp.path());
+
+        let work_cat = assets_db::create_account_category(
+            &conn,
+            &assets_db::AccountCategoryInput {
+                name: "主力工作".to_string(),
+                color: Some("emerald".to_string()),
+                sort_order: Some(0),
+            },
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (email, password, status, country, group_name, remark)
+             VALUES ('a@gmail.com', 'pw1', 'pro', 'US', '主力工作', '主用')",
+            [],
+        )
+        .unwrap();
+        let id_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO accounts (email, password, status, country, group_name)
+             VALUES ('b@gmail.com', 'pw2', 'inactive', 'JP', 'free-tag')",
+            [],
+        )
+        .unwrap();
+        let id_b = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO accounts (email, password, status, country, group_name)
+             VALUES ('c@gmail.com', 'pw3', 'ultra', 'SG', NULL)",
+            [],
+        )
+        .unwrap();
+        let id_c = conn.last_insert_rowid();
+
+        // 分组盘点：正式分组计数、未分类计数、未登记自由标签
+        let summary = execute_list_account_categories(&conn).unwrap();
+        assert_eq!(summary["total_active_accounts"], 3);
+        assert_eq!(summary["uncategorized_count"], 1);
+        assert_eq!(summary["categories"][0]["name"], "主力工作");
+        assert_eq!(summary["categories"][0]["account_count"], 1);
+        assert_eq!(summary["unregistered_tags"][0]["name"], "free-tag");
+        assert_eq!(summary["unregistered_tags"][0]["account_count"], 1);
+
+        // 账号过滤与分页
+        let by_group = execute_list_google_accounts(&conn, &json!({ "group": "主力工作" })).unwrap();
+        assert_eq!(by_group["total_matched"], 1);
+        assert_eq!(by_group["accounts"][0]["email"], "a@gmail.com");
+        assert_eq!(by_group["accounts"][0]["remark"], "主用");
+
+        let uncat = execute_list_google_accounts(&conn, &json!({ "group": "__uncategorized__" })).unwrap();
+        assert_eq!(uncat["total_matched"], 1);
+        assert_eq!(uncat["accounts"][0]["email"], "c@gmail.com");
+
+        let by_status = execute_list_google_accounts(&conn, &json!({ "status": "ultra" })).unwrap();
+        assert_eq!(by_status["total_matched"], 1);
+        assert_eq!(by_status["accounts"][0]["email"], "c@gmail.com");
+
+        let paged = execute_list_google_accounts(&conn, &json!({ "limit": 2, "offset": 0 })).unwrap();
+        assert_eq!(paged["total_matched"], 3);
+        assert_eq!(paged["returned"], 2);
+        assert_eq!(paged["has_more"], true);
+
+        // 创建分组提案并应用
+        let p_create = build_manage_account_category_proposal(
+            &conn,
+            &json!({
+                "action": "create",
+                "name": "备用池",
+                "color": "amber",
+                "reason": "新增备用池"
+            }),
+        )
+        .unwrap();
+        let msg_create = insert_agent_message(&conn, "assistant", "创建分组", &[p_create.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_create.id, &p_create.id).unwrap();
+        assert!(assets_db::find_account_category_by_name_ci(&conn, "备用池")
+            .unwrap()
+            .is_some());
+
+        // 批量 replace 移动并自动创建缺失分组 "AI 测试"
+        let p_move_replace = build_move_accounts_to_group_proposal(
+            &conn,
+            &json!({
+                "account_ids": [id_b],
+                "emails": ["C@GMAIL.COM"],
+                "mode": "replace",
+                "groups": ["AI 测试"],
+                "create_missing_categories": true,
+                "reason": "归档测试号"
+            }),
+        )
+        .unwrap();
+        assert!(p_move_replace.diffs.iter().any(|d| d.field == "create_categories"));
+        let msg_move = insert_agent_message(&conn, "assistant", "移动分组", &[p_move_replace.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_move.id, &p_move_replace.id).unwrap();
+        assert!(assets_db::find_account_category_by_name_ci(&conn, "AI 测试")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            database::get_account_by_id(&conn, id_b).unwrap().group_name.as_deref(),
+            Some("AI 测试")
+        );
+        assert_eq!(
+            database::get_account_by_id(&conn, id_c).unwrap().group_name.as_deref(),
+            Some("AI 测试")
+        );
+        let hist_b = database::get_account_history(&conn, id_b).unwrap();
+        assert!(hist_b.iter().any(|h| h.field_name == "group_name" && h.new_value.as_deref() == Some("AI 测试")));
+
+        // add 模式追加分组
+        let p_add = build_move_accounts_to_group_proposal(
+            &conn,
+            &json!({
+                "account_ids": [id_b],
+                "mode": "add",
+                "groups": ["备用池"],
+                "reason": "追加分组"
+            }),
+        )
+        .unwrap();
+        let msg_add = insert_agent_message(&conn, "assistant", "追加分组", &[p_add.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_add.id, &p_add.id).unwrap();
+        assert_eq!(
+            database::get_account_by_id(&conn, id_b).unwrap().group_name.as_deref(),
+            Some("AI 测试\n备用池")
+        );
+
+        // remove 模式移除分组
+        let p_rm = build_move_accounts_to_group_proposal(
+            &conn,
+            &json!({
+                "account_ids": [id_b],
+                "mode": "remove",
+                "groups": ["备用池"],
+                "reason": "移除备用池"
+            }),
+        )
+        .unwrap();
+        let msg_rm = insert_agent_message(&conn, "assistant", "移除分组", &[p_rm.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_rm.id, &p_rm.id).unwrap();
+        assert_eq!(
+            database::get_account_by_id(&conn, id_b).unwrap().group_name.as_deref(),
+            Some("AI 测试")
+        );
+
+        // 重命名分组（应同步更新关联账号且不报嵌套事务错误）
+        let p_rename = build_manage_account_category_proposal(
+            &conn,
+            &json!({
+                "action": "update",
+                "category_id": work_cat.id,
+                "name": "核心办公",
+                "color": "cyan",
+                "reason": "统一命名"
+            }),
+        )
+        .unwrap();
+        let msg_rename = insert_agent_message(&conn, "assistant", "重命名分组", &[p_rename.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_rename.id, &p_rename.id).unwrap();
+        assert_eq!(
+            database::get_account_by_id(&conn, id_a).unwrap().group_name.as_deref(),
+            Some("核心办公")
+        );
+
+        // 删除分组（仅移除标签，保留账号）
+        let p_del = build_manage_account_category_proposal(
+            &conn,
+            &json!({
+                "action": "delete",
+                "current_name": "AI 测试",
+                "reason": "清理分组"
+            }),
+        )
+        .unwrap();
+        let msg_del = insert_agent_message(&conn, "assistant", "删除分组", &[p_del.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_del.id, &p_del.id).unwrap();
+        assert!(assets_db::find_account_category_by_name_ci(&conn, "AI 测试")
+            .unwrap()
+            .is_none());
+        assert_eq!(database::get_account_by_id(&conn, id_b).unwrap().group_name, None);
+        assert_eq!(database::get_account_by_id(&conn, id_c).unwrap().group_name, None);
+    }
+
+    #[test]
+    fn test_google_account_patch_reminder_and_lifecycle_proposals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_temp_db(tmp.path());
+
+        conn.execute(
+            "INSERT INTO accounts (email, password, secret, sms_url, recovery, phone, status, country, reg_year, remark)
+             VALUES ('target@gmail.com', 'pw-stay', 'sec-stay', 'https://sms.example/t=1', 'rec@mail.com', '+1555000', 'inactive', 'US', '2022', '旧备注')",
+            [],
+        )
+        .unwrap();
+        let acc_id = conn.last_insert_rowid();
+
+        let srv = assets_db::create_server(
+            &conn,
+            assets_db::ServerInput {
+                name: "JP-1".to_string(),
+                host: "2.2.2.2".to_string(),
+                port: Some(22),
+                username: Some("root".to_string()),
+                auth_kind: Some("password".to_string()),
+                credential: Some("cred".to_string()),
+                passphrase: None,
+                region: None,
+                os: None,
+                kernel: None,
+                collect_enabled: None,
+                billing_amount: None,
+                billing_currency: None,
+                billing_cycle: None,
+                expires_at: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        // 拒绝修改 Google 敏感字段与跨资产类型字段
+        for forbidden_field in ["password", "secret", "sms_url", "recovery", "phone", "email"] {
+            let mut patch = Map::new();
+            patch.insert(forbidden_field.to_string(), json!("bad"));
+            assert!(build_update_asset_proposal(
+                &conn,
+                &json!({
+                    "asset_kind": "google",
+                    "asset_id": acc_id,
+                    "patch": Value::Object(patch),
+                    "reason": "test"
+                }),
+            )
+            .is_err());
+        }
+        assert!(build_update_asset_proposal(
+            &conn,
+            &json!({
+                "asset_kind": "server",
+                "asset_id": srv.id,
+                "patch": { "status": "pro" },
+                "reason": "cross-kind forbidden"
+            }),
+        )
+        .is_err());
+
+        // 合法修改 Google 非敏感字段
+        let p_patch = build_update_asset_proposal(
+            &conn,
+            &json!({
+                "asset_kind": "google",
+                "asset_id": acc_id,
+                "patch": {
+                    "status": "pro",
+                    "country": "JP",
+                    "reg_year": "2024",
+                    "remark": "已续费"
+                },
+                "reason": "更新非敏感资料"
+            }),
+        )
+        .unwrap();
+        let msg_patch = insert_agent_message(&conn, "assistant", "更新账号", &[p_patch.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_patch.id, &p_patch.id).unwrap();
+
+        let updated = database::get_account_by_id(&conn, acc_id).unwrap();
+        assert_eq!(updated.status, "pro");
+        assert_eq!(updated.country.as_deref(), Some("JP"));
+        assert_eq!(updated.reg_year.as_deref(), Some("2024"));
+        assert_eq!(updated.remark.as_deref(), Some("已续费"));
+        assert_eq!(updated.password, "pw-stay");
+        assert_eq!(updated.secret.as_deref(), Some("sec-stay"));
+
+        let hist = database::get_account_history(&conn, acc_id).unwrap();
+        assert!(hist.iter().any(|h| h.field_name == "status" && h.new_value.as_deref() == Some("pro")));
+        let locked: i64 = conn
+            .query_row(
+                "SELECT manual_status_locked FROM account_probes WHERE account_id = ?1",
+                [acc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(locked, 1);
+
+        // 提醒全生命周期：update / complete / reopen / delete
+        let rem = assets_db::create_reminder(
+            &conn,
+            &assets_db::ReminderInput {
+                title: "续费检查".to_string(),
+                note: None,
+                due_at: "2026-12-25".to_string(),
+                repeat: Some("none".to_string()),
+                lead_days: Some(3),
+                ref_kind: None,
+                ref_id: None,
+            },
+        )
+        .unwrap();
+        let p_upd = build_manage_reminder_proposal(
+            &conn,
+            &json!({ "action": "update", "reminder_id": rem.id, "title": "年度续费检查", "due_at": "2026-12-28", "reason": "延期" }),
+        )
+        .unwrap();
+        let msg_r1 = insert_agent_message(&conn, "assistant", "更新提醒", &[p_upd.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_r1.id, &p_upd.id).unwrap();
+        assert_eq!(assets_db::get_reminder_by_id(&conn, rem.id).unwrap().title, "年度续费检查");
+
+        let p_done = build_manage_reminder_proposal(
+            &conn,
+            &json!({ "action": "complete", "reminder_id": rem.id, "reason": "已完成" }),
+        )
+        .unwrap();
+        let msg_r2 = insert_agent_message(&conn, "assistant", "完成提醒", &[p_done.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_r2.id, &p_done.id).unwrap();
+        assert!(assets_db::get_reminder_by_id(&conn, rem.id).unwrap().done);
+
+        let p_reopen = build_manage_reminder_proposal(
+            &conn,
+            &json!({ "action": "reopen", "reminder_id": rem.id, "reason": "需复查" }),
+        )
+        .unwrap();
+        let msg_r3 = insert_agent_message(&conn, "assistant", "重开提醒", &[p_reopen.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_r3.id, &p_reopen.id).unwrap();
+        assert!(!assets_db::get_reminder_by_id(&conn, rem.id).unwrap().done);
+
+        let p_del_r = build_manage_reminder_proposal(
+            &conn,
+            &json!({ "action": "delete", "reminder_id": rem.id, "reason": "不再需要" }),
+        )
+        .unwrap();
+        let msg_r4 = insert_agent_message(&conn, "assistant", "删除提醒", &[p_del_r.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_r4.id, &p_del_r.id).unwrap();
+        assert!(assets_db::get_reminder_by_id(&conn, rem.id).is_err());
+
+        // 账号软删除 / 回收站查询 / 恢复（拒绝永久 purge）
+        assert!(build_google_accounts_lifecycle_proposal(
+            &conn,
+            &json!({ "action": "purge", "account_ids": [acc_id], "reason": "forbidden" }),
+        )
+        .is_err());
+
+        let p_soft = build_google_accounts_lifecycle_proposal(
+            &conn,
+            &json!({ "action": "soft_delete", "emails": ["target@gmail.com"], "reason": "暂时停用" }),
+        )
+        .unwrap();
+        let msg_l1 = insert_agent_message(&conn, "assistant", "移入回收站", &[p_soft.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_l1.id, &p_soft.id).unwrap();
+
+        let in_trash = execute_list_google_accounts(&conn, &json!({ "deleted_only": true })).unwrap();
+        assert_eq!(in_trash["total_matched"], 1);
+        assert_eq!(in_trash["accounts"][0]["deleted"], true);
+
+        let p_restore = build_google_accounts_lifecycle_proposal(
+            &conn,
+            &json!({ "action": "restore", "account_ids": [acc_id], "reason": "重新启用" }),
+        )
+        .unwrap();
+        let msg_l2 = insert_agent_message(&conn, "assistant", "恢复账号", &[p_restore.clone()]).unwrap();
+        apply_agent_proposal(&conn, msg_l2.id, &p_restore.id).unwrap();
+
+        let active = execute_list_google_accounts(&conn, &json!({ "query": "target@gmail.com" })).unwrap();
+        assert_eq!(active["total_matched"], 1);
+        assert_eq!(active["accounts"][0]["deleted"], false);
     }
 }

@@ -79,11 +79,68 @@ pub fn save_window_close_settings(
     })
 }
 
+#[cfg(windows)]
+fn force_foreground_window(raw_hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, IsZoomed, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        SW_SHOWMAXIMIZED,
+    };
+
+    let hwnd: HWND = raw_hwnd;
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: hwnd 来自当前进程主窗口，所有指针与句柄均在调用期间有效
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+        } else if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd) == 0 {
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if fg_hwnd.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            };
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+                BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+}
+
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if app
+        .try_state::<AppCloseState>()
+        .is_some_and(|s| s.is_exit_allowed())
+    {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
         let _ = window.show();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         let _ = window.set_focus();
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            force_foreground_window(hwnd.0);
+        }
     }
 }
 
@@ -96,6 +153,9 @@ pub fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
 pub fn quit_app<R: Runtime>(app: &AppHandle<R>) {
     if let Some(state) = app.try_state::<AppCloseState>() {
         state.allow_exit();
+    }
+    if let Some(si) = app.try_state::<crate::single_instance::SingleInstanceState>() {
+        si.release();
     }
     app.exit(0);
 }
@@ -173,9 +233,7 @@ pub fn handle_window_close_requested(window: &Window, api: &CloseRequestApi) {
         }
         _ => {
             api.prevent_close();
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+            show_main_window(app);
             let _ = window.emit(EVENT_WINDOW_CLOSE_REQUESTED, ());
         }
     }

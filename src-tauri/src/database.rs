@@ -580,7 +580,7 @@ fn has_account_probes_table(conn: &Connection) -> bool {
         > 0
 }
 
-fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
+pub(crate) fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
     if !has_account_probes_table(tx) {
         return;
     }

@@ -1076,11 +1076,11 @@ pub struct AccountCategoryInput {
     pub sort_order: Option<i64>,
 }
 
-const ALLOWED_CATEGORY_COLORS: &[&str] = &[
+pub(crate) const ALLOWED_CATEGORY_COLORS: &[&str] = &[
     "blue", "emerald", "amber", "rose", "violet", "cyan", "orange", "slate",
 ];
 
-fn validate_account_category_name(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_account_category_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("分类名称不能为空".to_string());
@@ -1090,17 +1090,17 @@ fn validate_account_category_name(raw: &str) -> Result<String, String> {
     }
     if trimmed
         .chars()
-        .any(|c| matches!(c, '\n' | '\r' | ',' | '，' | ';' | '；'))
+        .any(|c| c.is_control() || matches!(c, ',' | '，' | ';' | '；'))
     {
-        return Err("分类名称不能包含换行、逗号或分号".to_string());
+        return Err("分类名称不能包含控制字符、逗号或分号".to_string());
     }
-    if matches!(trimmed, "全部" | "未分类" | "__uncategorized__") {
+    if matches!(trimmed, "全部" | "未分类") || trimmed.eq_ignore_ascii_case("__uncategorized__") {
         return Err("分类名称不能与系统保留项重名".to_string());
     }
     Ok(trimmed.to_string())
 }
 
-fn normalize_category_color(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_category_color(raw: Option<&str>) -> Option<String> {
     let key = raw?.trim().to_ascii_lowercase();
     ALLOWED_CATEGORY_COLORS
         .iter()
@@ -1145,7 +1145,7 @@ pub fn split_group_name_values(
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for item in raw_items {
-        if seen.insert(item.clone()) {
+        if seen.insert(item.to_lowercase()) {
             out.push(item);
         }
     }
@@ -1217,7 +1217,7 @@ fn rewrite_account_group_name(
     }
 }
 
-fn load_known_category_names_lower(conn: &Connection) -> Result<HashSet<String>, String> {
+pub(crate) fn load_known_category_names_lower(conn: &Connection) -> Result<HashSet<String>, String> {
     let mut stmt = conn
         .prepare("SELECT name FROM account_categories")
         .map_err(|e| e.to_string())?;
@@ -1255,7 +1255,7 @@ pub fn query_account_categories(conn: &Connection) -> Result<Vec<AccountCategory
         .map_err(|e| e.to_string())
 }
 
-fn get_account_category_by_id(conn: &Connection, id: i64) -> Result<AccountCategory, String> {
+pub(crate) fn get_account_category_by_id(conn: &Connection, id: i64) -> Result<AccountCategory, String> {
     conn.query_row(
         "SELECT id, name, color, sort_order, created_at, updated_at
          FROM account_categories
@@ -1280,6 +1280,9 @@ pub fn create_account_category(
     input: &AccountCategoryInput,
 ) -> Result<AccountCategory, String> {
     let name = validate_account_category_name(&input.name)?;
+    if find_account_category_by_name_ci(conn, &name)?.is_some() {
+        return Err(format!("分类「{}」已存在", name));
+    }
     let color = normalize_category_color(input.color.as_deref()).or_else(|| Some("blue".to_string()));
     let next_order: i64 = input.sort_order.unwrap_or_else(|| {
         conn.query_row(
@@ -1305,13 +1308,34 @@ pub fn create_account_category(
     get_account_category_by_id(conn, conn.last_insert_rowid())
 }
 
-pub fn update_account_category(
+pub(crate) fn find_account_category_by_name_ci(
     conn: &Connection,
+    name: &str,
+) -> Result<Option<AccountCategory>, String> {
+    let target_lower = name.trim().to_lowercase();
+    if target_lower.is_empty() {
+        return Ok(None);
+    }
+    let categories = query_account_categories(conn)?;
+    Ok(categories
+        .into_iter()
+        .find(|cat| cat.name.to_lowercase() == target_lower))
+}
+
+pub(crate) fn update_account_category_in_tx(
+    tx: &Connection,
     id: i64,
     input: &AccountCategoryInput,
 ) -> Result<AccountCategory, String> {
-    let existing = get_account_category_by_id(conn, id)?;
+    let existing = get_account_category_by_id(tx, id)?;
     let new_name = validate_account_category_name(&input.name)?;
+    if new_name != existing.name {
+        if let Some(conflict) = find_account_category_by_name_ci(tx, &new_name)? {
+            if conflict.id != id {
+                return Err(format!("分类「{}」已存在", new_name));
+            }
+        }
+    }
     let color = if input.color.is_some() {
         normalize_category_color(input.color.as_deref())
     } else {
@@ -1319,12 +1343,8 @@ pub fn update_account_category(
     };
     let sort_order = input.sort_order.unwrap_or(existing.sort_order);
 
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("开启事务失败: {}", e))?;
-
     // 先读取变更前全部已知分类名，确保重命名/同步阶段不会把其他含空格分类拆碎
-    let known_categories_lower = load_known_category_names_lower(&tx)?;
+    let known_categories_lower = load_known_category_names_lower(tx)?;
 
     tx.execute(
         "UPDATE account_categories
@@ -1371,28 +1391,152 @@ pub fn update_account_category(
         }
     }
 
-    tx.commit().map_err(|e| format!("提交事务失败: {}", e))?;
-    get_account_category_by_id(conn, id)
+    get_account_category_by_id(tx, id)
 }
 
-pub fn delete_account_category(conn: &Connection, id: i64) -> Result<(), String> {
-    let existing = get_account_category_by_id(conn, id)?;
+pub(crate) fn update_account_category_patch_in_tx(
+    tx: &Connection,
+    id: i64,
+    name: Option<&str>,
+    color_update: Option<Option<&str>>,
+    sort_order: Option<i64>,
+    record_history: bool,
+) -> Result<AccountCategory, String> {
+    let existing = get_account_category_by_id(tx, id)?;
+    let new_name = match name {
+        Some(raw) => validate_account_category_name(raw)?,
+        None => existing.name.clone(),
+    };
+    if new_name != existing.name {
+        if let Some(conflict) = find_account_category_by_name_ci(tx, &new_name)? {
+            if conflict.id != id {
+                return Err(format!("分类「{}」已存在", new_name));
+            }
+        }
+    }
+    let color = match color_update {
+        None => existing.color.clone(),
+        Some(None) => None,
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(normalize_category_color(Some(trimmed)).ok_or_else(|| {
+                    format!(
+                        "不支持的颜色：{}，可选值：{}",
+                        trimmed,
+                        ALLOWED_CATEGORY_COLORS.join(" / ")
+                    )
+                })?)
+            }
+        }
+    };
+    let next_sort_order = sort_order.unwrap_or(existing.sort_order);
+
+    // 先读取变更前全部已知分类名，确保重命名/同步阶段不会把其他含空格分类拆碎
+    let known_categories_lower = load_known_category_names_lower(tx)?;
+
+    tx.execute(
+        "UPDATE account_categories
+         SET name = ?1, color = ?2, sort_order = ?3, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?4",
+        params![new_name, color, next_sort_order, id],
+    )
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            format!("分类「{}」已存在", new_name)
+        } else {
+            format!("更新分类失败: {}", e)
+        }
+    })?;
+
+    if existing.name != new_name {
+        let affected: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, group_name FROM accounts
+                     WHERE deleted_at IS NULL
+                       AND group_name IS NOT NULL
+                       AND TRIM(group_name) != ''",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (acc_id, raw_group) in affected {
+            if let Some(updated) = rewrite_account_group_name(
+                &raw_group,
+                &existing.name,
+                Some(&new_name),
+                &known_categories_lower,
+            ) {
+                if updated.as_deref() != Some(raw_group.as_str()) {
+                    tx.execute(
+                        "UPDATE accounts SET group_name = ?1, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?2 AND deleted_at IS NULL",
+                        params![updated, acc_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if record_history {
+                        tx.execute(
+                            "INSERT INTO account_history (account_id, field_name, old_value, new_value)
+                             VALUES (?1, 'group_name', ?2, ?3)",
+                            params![acc_id, raw_group, updated],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+
+    get_account_category_by_id(tx, id)
+}
+
+pub fn update_account_category(
+    conn: &Connection,
+    id: i64,
+    input: &AccountCategoryInput,
+) -> Result<AccountCategory, String> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("开启事务失败: {}", e))?;
+    let updated = update_account_category_in_tx(&tx, id, input)?;
+    tx.commit().map_err(|e| format!("提交事务失败: {}", e))?;
+    Ok(updated)
+}
+
+pub(crate) fn delete_account_category_in_tx_with_options(
+    tx: &Connection,
+    id: i64,
+    active_only: bool,
+    record_history: bool,
+) -> Result<(), String> {
+    let existing = get_account_category_by_id(tx, id)?;
 
     // 先读取删除前全部已知分类名，避免误拆其他含空格分类
-    let known_categories_lower = load_known_category_names_lower(&tx)?;
+    let known_categories_lower = load_known_category_names_lower(tx)?;
 
     tx.execute("DELETE FROM account_categories WHERE id = ?1", [id])
         .map_err(|e| e.to_string())?;
 
+    let select_sql = if active_only {
+        "SELECT id, group_name FROM accounts WHERE deleted_at IS NULL AND group_name IS NOT NULL AND TRIM(group_name) != ''"
+    } else {
+        "SELECT id, group_name FROM accounts WHERE group_name IS NOT NULL AND TRIM(group_name) != ''"
+    };
+    let update_sql = if active_only {
+        "UPDATE accounts SET group_name = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL"
+    } else {
+        "UPDATE accounts SET group_name = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"
+    };
+
     let affected: Vec<(i64, String)> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, group_name FROM accounts WHERE group_name IS NOT NULL AND TRIM(group_name) != ''",
-            )
-            .map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare(select_sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
@@ -1405,15 +1549,32 @@ pub fn delete_account_category(conn: &Connection, id: i64) -> Result<(), String>
             rewrite_account_group_name(&raw_group, &existing.name, None, &known_categories_lower)
         {
             if updated.as_deref() != Some(raw_group.as_str()) {
-                tx.execute(
-                    "UPDATE accounts SET group_name = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-                    params![updated, acc_id],
-                )
-                .map_err(|e| e.to_string())?;
+                tx.execute(update_sql, params![updated, acc_id])
+                    .map_err(|e| e.to_string())?;
+                if record_history {
+                    tx.execute(
+                        "INSERT INTO account_history (account_id, field_name, old_value, new_value)
+                         VALUES (?1, 'group_name', ?2, ?3)",
+                        params![acc_id, raw_group, updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn delete_account_category_in_tx(tx: &Connection, id: i64) -> Result<(), String> {
+    delete_account_category_in_tx_with_options(tx, id, false, false)
+}
+
+pub fn delete_account_category(conn: &Connection, id: i64) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启事务失败: {}", e))?;
+    delete_account_category_in_tx(&tx, id)?;
     tx.commit().map_err(|e| format!("提交事务失败: {}", e))?;
     Ok(())
 }

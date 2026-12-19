@@ -28,13 +28,18 @@ import AgentMemoryDialog from './AgentMemoryDialog';
 import { GlassButton, GlassCapsule, PageToolbar } from './glass';
 
 const STARTER_PROMPTS = [
+    '盘点当前所有谷歌账号分组、各分组人数与未分类账号，并列出未登记的自由标签。',
+    '帮我新建分组「常用测试」并把未分类账号中等级为 pro 的账号批量移进去（先生成提案让我确认）。',
     '盘点未来 90 天内到期的服务器、域名和 AI 订阅，并按人民币汇总月度与年度支出。',
     '检查当前所有服务器在线状态和 CPU/内存/磁盘指标，指出需要关注的节点。',
-    '帮我新建一条提醒：下个月 1 号检查主力服务器和域名续费情况。',
-    '总结目前工作区已录入的谷歌账号、支付卡、服务器、域名与 AI 订阅分布。',
 ];
 
 const SLASH_SHORTCUTS = [
+    {
+        cmd: '/groups',
+        label: '分组盘点',
+        prompt: '盘点当前所有谷歌账号分组（含正式分组人数、未分类账号数和未登记自由标签），并以表格列出。',
+    },
     {
         cmd: '/summary',
         label: '资产盘点',
@@ -72,15 +77,52 @@ const PROPOSAL_STATUS_STYLE = {
 
 function formatDiffValue(val) {
     if (val === null || val === undefined || val === '') return '（空）';
-    if (typeof val === 'object') return JSON.stringify(val);
+    if (typeof val === 'boolean') return val ? '是' : '否';
+    if (typeof val === 'object') {
+        try {
+            return JSON.stringify(val);
+        } catch {
+            try {
+                return String(val);
+            } catch {
+                return '[对象]';
+            }
+        }
+    }
     return String(val);
 }
+
+function toDisplayText(val, fallback = '') {
+    if (val === null || val === undefined) return fallback;
+    if (typeof val === 'object') {
+        try {
+            const serialized = JSON.stringify(val);
+            return typeof serialized === 'string' ? serialized : fallback;
+        } catch {
+            return fallback;
+        }
+    }
+    try {
+        return String(val);
+    } catch {
+        return fallback;
+    }
+}
+
+const getErrorText = (err) =>
+    typeof err === 'string' ? err : err?.message ? toDisplayText(err.message) : toDisplayText(err);
+
+const isValidProposalId = (id) =>
+    typeof id === 'string' ? id.trim() !== '' : typeof id === 'number' && Number.isFinite(id);
+
+const isActionablePending = (p) =>
+    Boolean(p && typeof p === 'object' && isValidProposalId(p.id) && p.status === 'pending');
 
 /**
  * 拆分内联 <think>...</think> 标签（兼容直接把思考写在 content 中的推理网关）
  */
 function splitInlineThink(rawText = '') {
-    const text = String(rawText ?? '');
+    const text = toDisplayText(rawText);
     const openIdx = text.indexOf('<think>');
     if (openIdx === -1) {
         return { thinking: '', answer: text };
@@ -101,7 +143,7 @@ function splitInlineThink(rawText = '') {
  * 轻量内联 Markdown 渲染（支持粗斜体、粗体、斜体、删除线、等宽代码，以及流式尾端残缺星号平滑清理）
  */
 function renderInlineMarkdown(text, streaming = false) {
-    let source = String(text ?? '');
+    let source = toDisplayText(text);
     // 流式输出中若行尾出现尚未闭合的孤立 **，临时隐去避免闪烁原始星号
     if (streaming) {
         const starPairs = (source.match(/\*\*/g) || []).length;
@@ -158,14 +200,28 @@ function renderInlineMarkdown(text, streaming = false) {
     return tokens;
 }
 
-const isDividerLine = (line) => /^[\s]*([-*_=~•·─━—]{3,})[\s]*$/.test(line);
+const isDividerLine = (line) => {
+    const trimmed = toDisplayText(line).trim();
+    return /^[-*_=~•·─━—]{3,}$/.test(trimmed);
+};
+
+const isTableSeparatorLine = (line) => {
+    const trimmed = toDisplayText(line).trim();
+    if (!trimmed || !trimmed.includes('|') || !trimmed.includes('-')) return false;
+    let inner = trimmed;
+    if (inner.startsWith('|')) inner = inner.slice(1);
+    if (inner.endsWith('|')) inner = inner.slice(0, -1);
+    const cells = inner.split('|');
+    if (cells.length === 0) return false;
+    return cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
+};
 
 /**
  * 桌面客户端原生风格 Markdown 渲染器（自动清洗 ***** 分隔符、卡片化标题/引用/数据表/代码块/像素列表）
  */
 const AgentMarkdown = ({ content, streaming = false, onCopyCode }) => {
     const blocks = useMemo(() => {
-        const lines = String(content ?? '').replace(/\r\n/g, '\n').split('\n');
+        const lines = toDisplayText(content).replace(/\r\n/g, '\n').split('\n');
         const out = [];
         let i = 0;
         while (i < lines.length) {
@@ -188,7 +244,7 @@ const AgentMarkdown = ({ content, streaming = false, onCopyCode }) => {
                 continue;
             }
             // 标题（# / ## / ### / ####）
-            const heading = line.match(/^(#{1,4})\s+(.+)$/);
+            const heading = line.match(/^(#{1,4})\s+(\S[\s\S]*)$/);
             if (heading) {
                 out.push({ type: 'heading', level: heading[1].length, text: heading[2].trim() });
                 i += 1;
@@ -206,7 +262,7 @@ const AgentMarkdown = ({ content, streaming = false, onCopyCode }) => {
             if (
                 line.includes('|') &&
                 i + 1 < lines.length &&
-                /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+                isTableSeparatorLine(lines[i + 1])
             ) {
                 const parseRow = (row) =>
                     row
@@ -262,11 +318,15 @@ const AgentMarkdown = ({ content, streaming = false, onCopyCode }) => {
                 lines[i].trim() &&
                 !isDividerLine(lines[i]) &&
                 !lines[i].trim().startsWith('```') &&
-                !/^(#{1,4})\s+/.test(lines[i]) &&
+                !/^(#{1,4})\s+\S/.test(lines[i]) &&
                 !/^\s*[-*•]\s+/.test(lines[i]) &&
                 !/^\s*\d+[.)、]\s+/.test(lines[i]) &&
                 !lines[i].trim().startsWith('>')
             ) {
+                paraLines.push(lines[i]);
+                i += 1;
+            }
+            if (paraLines.length === 0) {
                 paraLines.push(lines[i]);
                 i += 1;
             }
@@ -293,7 +353,7 @@ const AgentMarkdown = ({ content, streaming = false, onCopyCode }) => {
                     return (
                         <div key={idx} className={`gm-md-heading is-l${block.level}`}>
                             <span className="gm-md-heading-bar" aria-hidden="true" />
-                            <span>{renderInlineMarkdown(block.text, streaming && isLast)}</span>
+                            <span className="min-w-0">{renderInlineMarkdown(block.text, streaming && isLast)}</span>
                             {streaming && isLast && <span className="gm-stream-cursor" aria-hidden="true" />}
                         </div>
                     );
@@ -457,11 +517,14 @@ const AgentView = ({
     const [sending, setSending] = useState(false);
     const [stopping, setStopping] = useState(false);
     const [compacting, setCompacting] = useState(false);
+    const [clearing, setClearing] = useState(false);
+    const [openingMemory, setOpeningMemory] = useState(false);
     const [input, setInput] = useState('');
     const [actingProposalKey, setActingProposalKey] = useState(null);
     const [contextStatus, setContextStatus] = useState(null);
     const [memorySnapshot, setMemorySnapshot] = useState(null);
     const [memoryDialogOpen, setMemoryDialogOpen] = useState(false);
+    const [memoryDialogEpoch, setMemoryDialogEpoch] = useState(0);
     const [showArchivedMessages, setShowArchivedMessages] = useState(false);
     const [compactionSummaryOpen, setCompactionSummaryOpen] = useState(false);
 
@@ -472,24 +535,65 @@ const AgentView = ({
     const [traceByMsgId, setTraceByMsgId] = useState({});
 
     const liveStreamRef = useRef(null);
+    const retiredStreamIdsRef = useRef(new Set());
     const sendingRef = useRef(false);
+    const stoppingRef = useRef(false);
+    const stopSeqRef = useRef(0);
+    const compactingRef = useRef(false);
+    const clearingRef = useRef(false);
+    const clearSeqRef = useRef(0);
+    const proposalBusyRef = useRef(false);
+    const memoryLoadingRef = useRef(false);
+    const loadingRef = useRef(false);
+    const refreshSeqRef = useRef(0);
+    const loadAllSeqRef = useRef(0);
+    const unmountedRef = useRef(false);
+    const sessionEpochRef = useRef(0);
     const onNotifyRef = useRef(onNotify);
     const prevSettingsVersionRef = useRef(settingsVersion);
     const scrollBottomRef = useRef(null);
 
-    useEffect(() => {
-        liveStreamRef.current = liveStream;
-    }, [liveStream]);
+    const retireStreamId = useCallback((id) => {
+        const normalized = typeof id === 'string' ? id.trim() : '';
+        if (!normalized) return;
+        const set = retiredStreamIdsRef.current;
+        if (set.has(normalized)) {
+            set.delete(normalized);
+        }
+        set.add(normalized);
+        while (set.size > 200) {
+            const oldest = set.values().next().value;
+            if (oldest === undefined) break;
+            set.delete(oldest);
+        }
+    }, []);
 
     useEffect(() => {
-        sendingRef.current = sending;
-    }, [sending]);
+        unmountedRef.current = false;
+        return () => {
+            unmountedRef.current = true;
+            sessionEpochRef.current += 1;
+            stopSeqRef.current += 1;
+            clearSeqRef.current += 1;
+            retireStreamId(liveStreamRef.current?.streamId);
+            loadingRef.current = false;
+            sendingRef.current = false;
+            stoppingRef.current = false;
+            compactingRef.current = false;
+            memoryLoadingRef.current = false;
+            clearingRef.current = false;
+            proposalBusyRef.current = false;
+            liveStreamRef.current = null;
+        };
+    }, [retireStreamId]);
 
     useEffect(() => {
         onNotifyRef.current = onNotify;
     }, [onNotify]);
 
-    const refreshContextAndMemory = useCallback(async () => {
+    const refreshContextAndMemory = useCallback(async (expectedEpoch = null) => {
+        const epoch = expectedEpoch ?? sessionEpochRef.current;
+        const seq = ++refreshSeqRef.current;
         try {
             const [ctxRes, memRes] = await Promise.all([
                 typeof api?.getAgentContextStatus === 'function'
@@ -499,6 +603,9 @@ const AgentView = ({
                     ? api.getAgentMemory()
                     : Promise.resolve(null),
             ]);
+            if (refreshSeqRef.current !== seq) return;
+            if (expectedEpoch !== null && sessionEpochRef.current !== expectedEpoch) return;
+            if (sessionEpochRef.current !== epoch) return;
             if (ctxRes?.success && ctxRes.data) setContextStatus(ctxRes.data);
             if (memRes?.success && memRes.data) setMemorySnapshot(memRes.data);
         } catch {
@@ -506,37 +613,87 @@ const AgentView = ({
         }
     }, []);
 
-    const loadAll = useCallback(async ({ preserveLoading = false } = {}) => {
-        if (!preserveLoading) setLoading(true);
+    const loadAll = useCallback(async () => {
+        const wasSending = sendingRef.current;
+        const prevStreamId = wasSending ? liveStreamRef.current?.streamId || null : null;
+
+        sessionEpochRef.current += 1;
+        stopSeqRef.current += 1;
+        clearSeqRef.current += 1;
+        const epoch = sessionEpochRef.current;
+        const loadId = ++loadAllSeqRef.current;
+
+        retireStreamId(liveStreamRef.current?.streamId);
+        liveStreamRef.current = null;
+        sendingRef.current = false;
+        stoppingRef.current = false;
+        compactingRef.current = false;
+        memoryLoadingRef.current = false;
+        clearingRef.current = false;
+        proposalBusyRef.current = false;
+
+        loadingRef.current = true;
+        if (!unmountedRef.current) {
+            setLiveStream(null);
+            setSending(false);
+            setStopping(false);
+            setCompacting(false);
+            setOpeningMemory(false);
+            setMemoryDialogOpen(false);
+            setMemoryDialogEpoch(epoch);
+            setClearing(false);
+            setActingProposalKey(null);
+            setTraceByMsgId({});
+            setShowArchivedMessages(false);
+            setCompactionSummaryOpen(false);
+            setLoading(true);
+        }
+        if (wasSending && typeof api?.cancelAgentStream === 'function') {
+            try {
+                void Promise.resolve(api.cancelAgentStream(prevStreamId)).catch(() => {});
+            } catch {
+                // ignore
+            }
+        }
         try {
             const [sRes, mRes] = await Promise.all([
                 api.getAgentSettings(),
                 api.getAgentMessages(),
             ]);
+            if (sessionEpochRef.current !== epoch) return;
             if (sRes?.success && sRes.data) setSettings(sRes.data);
-            if (!sendingRef.current && mRes?.success && Array.isArray(mRes.data)) {
+            if (mRes?.success && Array.isArray(mRes.data)) {
                 setMessages(mRes.data);
             }
-            await refreshContextAndMemory();
+            await refreshContextAndMemory(epoch);
+            if (sessionEpochRef.current !== epoch) return;
         } catch (err) {
+            if (sessionEpochRef.current !== epoch) return;
             onNotifyRef.current?.(`加载 AI 助手失败: ${err?.message || err}`, 'error');
         } finally {
-            if (!preserveLoading) setLoading(false);
+            if (loadAllSeqRef.current === loadId) {
+                loadingRef.current = false;
+                if (!unmountedRef.current) {
+                    setLoading(false);
+                }
+            }
         }
-    }, [refreshContextAndMemory]);
+    }, [refreshContextAndMemory, retireStreamId]);
 
     const refreshSettingsSilently = useCallback(async () => {
+        const epoch = sessionEpochRef.current;
         try {
             const sRes = await api.getAgentSettings();
+            if (sessionEpochRef.current !== epoch) return;
             if (sRes?.success && sRes.data) setSettings(sRes.data);
-            await refreshContextAndMemory();
+            await refreshContextAndMemory(epoch);
         } catch {
             // 静默跳过，避免中断当前会话
         }
     }, [refreshContextAndMemory]);
 
     useEffect(() => {
-        loadAll({ preserveLoading: sendingRef.current });
+        loadAll();
     }, [loadAll, reloadVersion]);
 
     // 仅 AI 配置保存（settingsVersion > 0）时静默刷新配置与上下文状态，不置 loading、不覆写消息流
@@ -562,76 +719,103 @@ const AgentView = ({
                     if (!active) return;
                     const p = event?.payload;
                     if (!p || typeof p !== 'object') return;
+                    const incomingId = typeof p.stream_id === 'string' ? p.stream_id.trim() : '';
+                    if (!incomingId) return;
+                    const curLive = liveStreamRef.current;
+                    if (!sendingRef.current || !curLive || curLive.epoch !== sessionEpochRef.current) {
+                        retireStreamId(incomingId);
+                        return;
+                    }
+                    if (retiredStreamIdsRef.current.has(incomingId)) return;
+                    if (!curLive.streamId) {
+                        if (p.type !== 'start' && p.type !== 'compacting') {
+                            retireStreamId(incomingId);
+                            return;
+                        }
+                    } else if (curLive.streamId !== incomingId) {
+                        retireStreamId(incomingId);
+                        return;
+                    }
+
+                    const streamId = curLive.streamId || incomingId;
+                    let nextLive =
+                        streamId !== curLive.streamId ? { ...curLive, streamId } : curLive;
+                    if (p.type === 'start') {
+                        nextLive = { ...curLive, streamId, phase: 'connecting' };
+                    } else if (p.type === 'compacting') {
+                        nextLive = { ...curLive, streamId, phase: 'compacting' };
+                    } else if (p.type === 'compacted') {
+                        nextLive = { ...curLive, streamId, phase: 'connecting' };
+                    } else if (p.type === 'reasoning') {
+                        nextLive = {
+                            ...curLive,
+                            streamId,
+                            phase: 'thinking',
+                            reasoning: curLive.reasoning + toDisplayText(p.text),
+                        };
+                    } else if (p.type === 'delta') {
+                        nextLive = {
+                            ...curLive,
+                            streamId,
+                            phase: 'streaming',
+                            content: curLive.content + toDisplayText(p.text),
+                        };
+                    } else if (p.type === 'tool_start') {
+                        nextLive = {
+                            ...curLive,
+                            streamId,
+                            phase: 'tool',
+                            tools: [
+                                ...curLive.tools,
+                                {
+                                    id: `${toDisplayText(p.tool, 'tool')}-${Date.now()}-${curLive.tools.length}`,
+                                    tool: p.tool,
+                                    label: toDisplayText(p.label || p.tool, '工具调用') || '工具调用',
+                                    status: 'running',
+                                },
+                            ],
+                        };
+                    } else if (p.type === 'tool_done') {
+                        const updated = [...curLive.tools];
+                        for (let idx = updated.length - 1; idx >= 0; idx -= 1) {
+                            if (updated[idx].tool === p.tool && updated[idx].status === 'running') {
+                                updated[idx] = {
+                                    ...updated[idx],
+                                    status: p.ok === false ? 'error' : 'done',
+                                };
+                                break;
+                            }
+                        }
+                        nextLive = { ...curLive, streamId, tools: updated };
+                    } else if (p.type === 'done' || p.type === 'error') {
+                        retireStreamId(streamId);
+                    }
+
+                    if (nextLive !== curLive) {
+                        liveStreamRef.current = nextLive;
+                        setLiveStream(nextLive);
+                    }
+
                     if (p.type === 'compacted' && p.status) {
+                        refreshSeqRef.current += 1;
                         setContextStatus(snakeToCamel(p.status));
                     }
                     if (p.type === 'memory_updated' && typeof api?.getAgentMemory === 'function') {
+                        const epoch = curLive.epoch;
+                        const seq = ++refreshSeqRef.current;
                         api.getAgentMemory().then(r => {
-                            if (active && r?.success && r.data) setMemorySnapshot(r.data);
+                            if (
+                                active &&
+                                !unmountedRef.current &&
+                                sessionEpochRef.current === epoch &&
+                                refreshSeqRef.current === seq &&
+                                r?.success &&
+                                r.data
+                            ) {
+                                setMemorySnapshot(r.data);
+                            }
                         }).catch(() => {});
                     }
-                    setLiveStream(prev => {
-                        if (!prev) return prev;
-                        if (prev.streamId && p.stream_id && prev.streamId !== p.stream_id) {
-                            return prev;
-                        }
-                        const streamId = prev.streamId || p.stream_id || null;
-                        if (p.type === 'start') {
-                            return { ...prev, streamId, phase: 'connecting' };
-                        }
-                        if (p.type === 'compacting') {
-                            return { ...prev, streamId, phase: 'compacting' };
-                        }
-                        if (p.type === 'compacted') {
-                            return { ...prev, streamId, phase: 'connecting' };
-                        }
-                        if (p.type === 'reasoning') {
-                            return {
-                                ...prev,
-                                streamId,
-                                phase: 'thinking',
-                                reasoning: prev.reasoning + String(p.text || ''),
-                            };
-                        }
-                        if (p.type === 'delta') {
-                            return {
-                                ...prev,
-                                streamId,
-                                phase: 'streaming',
-                                content: prev.content + String(p.text || ''),
-                            };
-                        }
-                        if (p.type === 'tool_start') {
-                            return {
-                                ...prev,
-                                streamId,
-                                phase: 'tool',
-                                tools: [
-                                    ...prev.tools,
-                                    {
-                                        id: `${p.tool}-${Date.now()}-${prev.tools.length}`,
-                                        tool: p.tool,
-                                        label: p.label || p.tool,
-                                        status: 'running',
-                                    },
-                                ],
-                            };
-                        }
-                        if (p.type === 'tool_done') {
-                            const updated = [...prev.tools];
-                            for (let idx = updated.length - 1; idx >= 0; idx -= 1) {
-                                if (updated[idx].tool === p.tool && updated[idx].status === 'running') {
-                                    updated[idx] = {
-                                        ...updated[idx],
-                                        status: p.ok === false ? 'error' : 'done',
-                                    };
-                                    break;
-                                }
-                            }
-                            return { ...prev, streamId, tools: updated };
-                        }
-                        return prev;
-                    });
                 });
                 if (active) {
                     unlisten = stop;
@@ -647,7 +831,7 @@ const AgentView = ({
             active = false;
             if (typeof unlisten === 'function') unlisten();
         };
-    }, []);
+    }, [retireStreamId]);
 
     // 流式输出计时器
     useEffect(() => {
@@ -667,6 +851,16 @@ const AgentView = ({
     }, [messages.length, liveStream?.content, liveStream?.reasoning, liveStream?.tools?.length]);
 
     const isConfigured = Boolean(settings?.baseUrl && settings?.model);
+    const isAnyProposalBusy = Boolean(actingProposalKey);
+    const isAnyActionBusy =
+        isAnyProposalBusy || sending || compacting || clearing || openingMemory || loading;
+    const isAnyRefBusy = () =>
+        proposalBusyRef.current ||
+        sendingRef.current ||
+        compactingRef.current ||
+        clearingRef.current ||
+        memoryLoadingRef.current ||
+        loadingRef.current;
 
     const copyText = async (text, label = '内容') => {
         try {
@@ -678,43 +872,90 @@ const AgentView = ({
     };
 
     const handleClear = async () => {
+        if (isAnyRefBusy()) {
+            if (proposalBusyRef.current) {
+                onNotify?.('提案正在写入中，请稍候再清空对话', 'error');
+            }
+            return;
+        }
         if (messages.length === 0) return;
-        const ok = await confirmDialog('确定要清空当前 AI 助手全部对话记录吗？', {
-            title: '清空对话',
-            okLabel: '清空',
-            cancelLabel: '取消',
-            kind: 'warning',
-        });
-        if (!ok) return;
-        const res = await api.clearAgentMessages();
-        if (res.success) {
-            setMessages([]);
-            setTraceByMsgId({});
-            setShowArchivedMessages(false);
-            setCompactionSummaryOpen(false);
-            await refreshContextAndMemory();
-            onNotify?.('对话历史已清空');
-        } else {
-            onNotify?.(res.message || '清空失败', 'error');
+        const startEpoch = sessionEpochRef.current;
+        let activeEpoch = startEpoch;
+        const clearSeq = ++clearSeqRef.current;
+        clearingRef.current = true;
+        setClearing(true);
+        try {
+            const ok = await confirmDialog('确定要清空当前 AI 助手全部对话记录吗？', {
+                title: '清空对话',
+                okLabel: '清空',
+                cancelLabel: '取消',
+                kind: 'warning',
+            });
+            if (
+                !ok ||
+                clearSeqRef.current !== clearSeq ||
+                sessionEpochRef.current !== startEpoch ||
+                proposalBusyRef.current ||
+                sendingRef.current ||
+                compactingRef.current ||
+                memoryLoadingRef.current ||
+                loadingRef.current
+            ) {
+                return;
+            }
+            retireStreamId(liveStreamRef.current?.streamId);
+            liveStreamRef.current = null;
+            sessionEpochRef.current += 1;
+            activeEpoch = sessionEpochRef.current;
+            const res = await api.clearAgentMessages();
+            if (sessionEpochRef.current !== activeEpoch || clearSeqRef.current !== clearSeq) return;
+            if (res.success) {
+                setMessages([]);
+                setTraceByMsgId({});
+                setShowArchivedMessages(false);
+                setCompactionSummaryOpen(false);
+                await refreshContextAndMemory(activeEpoch);
+                if (sessionEpochRef.current !== activeEpoch || clearSeqRef.current !== clearSeq) return;
+                onNotify?.('对话历史已清空');
+            } else {
+                onNotify?.(res.message || '清空失败', 'error');
+            }
+        } catch (err) {
+            if (sessionEpochRef.current === activeEpoch && clearSeqRef.current === clearSeq) {
+                onNotify?.(getErrorText(err) || '清空失败', 'error');
+            }
+        } finally {
+            if (clearSeqRef.current === clearSeq) {
+                clearingRef.current = false;
+                if (!unmountedRef.current) {
+                    setClearing(false);
+                }
+            }
         }
     };
 
     const handleCompact = async (instructions = null) => {
-        if (compacting || sending) return;
+        if (isAnyRefBusy()) {
+            return;
+        }
         if (!isConfigured) {
             onNotify?.('请先配置 AI 模型接口地址与模型名称', 'error');
             onOpenSystemSettings?.('ai');
             return;
         }
         if (typeof api?.compactAgentContext !== 'function') return;
+        const epoch = sessionEpochRef.current;
+        compactingRef.current = true;
         setCompacting(true);
         try {
             const res = await api.compactAgentContext(instructions || null);
-            if (!res.success || !res.data) {
-                onNotify?.(res.message || '压缩上下文失败', 'error');
+            if (sessionEpochRef.current !== epoch) return;
+            if (!res?.success || !res.data) {
+                onNotify?.(res?.message || '压缩上下文失败', 'error');
                 return;
             }
             if (res.data.status) {
+                refreshSeqRef.current += 1;
                 setContextStatus(res.data.status);
             }
             setShowArchivedMessages(false);
@@ -725,43 +966,118 @@ const AgentView = ({
                     ? `上下文已压缩（${formatTokenCount(beforeTok)} → ${formatTokenCount(afterTok)} tokens）`
                     : '上下文压缩完成',
             );
+        } catch (err) {
+            if (sessionEpochRef.current === epoch) {
+                onNotify?.(getErrorText(err) || '压缩上下文失败', 'error');
+            }
         } finally {
-            setCompacting(false);
+            if (sessionEpochRef.current === epoch) {
+                compactingRef.current = false;
+                setCompacting(false);
+            }
         }
     };
 
     const handleStop = async () => {
-        if (!sending || stopping) return;
+        if (!sendingRef.current || stoppingRef.current) return;
+        const epoch = sessionEpochRef.current;
+        const stopSeq = ++stopSeqRef.current;
+        stoppingRef.current = true;
         setStopping(true);
         try {
             if (typeof api?.cancelAgentStream === 'function') {
-                await api.cancelAgentStream(liveStreamRef.current?.streamId || null);
+                const res = await api.cancelAgentStream(liveStreamRef.current?.streamId || null);
+                if (
+                    sessionEpochRef.current !== epoch ||
+                    stopSeqRef.current !== stopSeq ||
+                    unmountedRef.current
+                ) {
+                    return;
+                }
+                if (res && res.success === false) {
+                    onNotify?.(res.message || '停止生成失败', 'error');
+                }
+            }
+        } catch (err) {
+            if (
+                sessionEpochRef.current === epoch &&
+                stopSeqRef.current === stopSeq &&
+                !unmountedRef.current
+            ) {
+                onNotify?.(getErrorText(err) || '停止生成失败', 'error');
             }
         } finally {
-            setStopping(false);
+            if (sessionEpochRef.current === epoch && stopSeqRef.current === stopSeq) {
+                stoppingRef.current = false;
+                if (!unmountedRef.current) {
+                    setStopping(false);
+                }
+            }
         }
     };
 
     const handleOpenMemoryDialog = async () => {
-        if (sending || compacting) return;
-        await refreshContextAndMemory();
-        setMemoryDialogOpen(true);
+        if (isAnyRefBusy()) {
+            return;
+        }
+        const epoch = sessionEpochRef.current;
+        memoryLoadingRef.current = true;
+        setOpeningMemory(true);
+        try {
+            await refreshContextAndMemory(epoch);
+            if (
+                sessionEpochRef.current !== epoch ||
+                unmountedRef.current ||
+                proposalBusyRef.current ||
+                clearingRef.current ||
+                sendingRef.current ||
+                compactingRef.current ||
+                loadingRef.current
+            ) {
+                return;
+            }
+            setMemoryDialogEpoch(epoch);
+            setMemoryDialogOpen(true);
+        } finally {
+            if (sessionEpochRef.current === epoch) {
+                memoryLoadingRef.current = false;
+                if (!unmountedRef.current) {
+                    setOpeningMemory(false);
+                }
+            }
+        }
     };
 
     const handleSend = async (customText = null) => {
         let text = String(customText ?? input).trim();
-        if (!text || sending || compacting) return;
+        if (!text) return;
+        if (isAnyRefBusy()) {
+            if (
+                proposalBusyRef.current ||
+                clearingRef.current ||
+                memoryLoadingRef.current ||
+                loadingRef.current
+            ) {
+                const busyMessage =
+                    proposalBusyRef.current || clearingRef.current
+                        ? '当前有提案或清空操作正在进行，请稍候'
+                        : memoryLoadingRef.current
+                            ? '正在加载本地记忆，请稍候'
+                            : '正在加载历史对话，请稍候';
+                onNotify?.(busyMessage, 'error');
+            }
+            return;
+        }
 
         // 支持 Pi 风格 & Hermes 风格斜杠快捷指令
-        if (text === '/clear') {
+        if (text.toLowerCase() === '/clear') {
             if (customText === null) setInput('');
             await handleClear();
             return;
         }
         if (text.toLowerCase() === '/memory') {
             if (customText === null) setInput('');
-            await refreshContextAndMemory();
-            setMemoryDialogOpen(true);
+            await handleOpenMemoryDialog();
             return;
         }
         const compactMatch = text.match(/^\/compact(?:\s+([\s\S]*))?$/i);
@@ -777,9 +1093,17 @@ const AgentView = ({
             return;
         }
 
-        const matchedSlash = SLASH_SHORTCUTS.find(item => item.cmd === text.toLowerCase());
-        if (matchedSlash) {
-            text = matchedSlash.prompt;
+        const slashMatch = text.match(/^(\/[a-z]+)(?:\s+([\s\S]*))?$/i);
+        if (slashMatch) {
+            const matchedSlash = SLASH_SHORTCUTS.find(
+                item => item.cmd === slashMatch[1].toLowerCase(),
+            );
+            if (matchedSlash) {
+                const extra = (slashMatch[2] || '').trim();
+                text = extra
+                    ? `${matchedSlash.prompt}\n补充要求：${extra}`
+                    : matchedSlash.prompt;
+            }
         }
 
         if (!isConfigured) {
@@ -791,6 +1115,7 @@ const AgentView = ({
         if (customText === null) setInput('');
 
         // 乐观立即上屏用户消息 + 立即展示流式占位区（不再等回答返回才看到自己发了什么）
+        const epoch = sessionEpochRef.current;
         const optimisticId = `optimistic-user-${Date.now()}`;
         const optimisticUserMsg = {
             id: optimisticId,
@@ -801,23 +1126,43 @@ const AgentView = ({
             createdAt: '',
         };
         const startedAt = Date.now();
-        setMessages(prev => [...prev, optimisticUserMsg]);
-        setLiveStream({
+        const initialLiveStream = {
             streamId: null,
+            epoch,
             phase: 'connecting',
             reasoning: '',
             content: '',
             tools: [],
             startedAt,
-        });
+        };
+        stopSeqRef.current += 1;
+        sendingRef.current = true;
+        stoppingRef.current = false;
+        liveStreamRef.current = initialLiveStream;
+        setMessages(prev => [...prev, optimisticUserMsg]);
+        setLiveStream(initialLiveStream);
         setSending(true);
         setStopping(false);
 
+        const finishLiveStreamIfCurrent = () => {
+            if (sessionEpochRef.current !== epoch) return;
+            retireStreamId(liveStreamRef.current?.streamId);
+            liveStreamRef.current = null;
+            stoppingRef.current = false;
+            stopSeqRef.current += 1;
+            if (!unmountedRef.current) {
+                setLiveStream(null);
+                setStopping(false);
+            }
+        };
+
         try {
             const res = await api.sendAgentMessage(text);
+            if (sessionEpochRef.current !== epoch) return;
             const finalTrace = liveStreamRef.current;
             const totalElapsed = Date.now() - startedAt;
-            if (res.success && Array.isArray(res.data)) {
+            finishLiveStreamIfCurrent();
+            if (res?.success && Array.isArray(res.data)) {
                 setMessages(res.data);
                 const lastMsg = res.data[res.data.length - 1];
                 if (
@@ -834,42 +1179,200 @@ const AgentView = ({
                         },
                     }));
                 }
-                await refreshContextAndMemory();
+                await refreshContextAndMemory(epoch);
             } else {
                 // 请求前参数校验失败时撤回乐观气泡并恢复输入，防止消息丢失
-                setMessages(prev => prev.filter(m => m.id !== optimisticId));
+                setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
                 if (customText === null) setInput(text);
-                await refreshContextAndMemory();
-                onNotify?.(res.message || '发送消息失败', 'error');
+                await refreshContextAndMemory(epoch);
+                if (sessionEpochRef.current !== epoch) return;
+                onNotify?.(res?.message || '发送消息失败', 'error');
             }
+        } catch (err) {
+            if (sessionEpochRef.current !== epoch) return;
+            finishLiveStreamIfCurrent();
+            setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
+            if (customText === null) setInput(text);
+            onNotify?.(getErrorText(err) || '发送消息失败', 'error');
         } finally {
-            setLiveStream(null);
-            setSending(false);
-            setStopping(false);
+            if (sessionEpochRef.current === epoch) {
+                finishLiveStreamIfCurrent();
+                sendingRef.current = false;
+                if (!unmountedRef.current) {
+                    setSending(false);
+                }
+            }
         }
     };
 
     const handleProposalAction = async (messageId, proposalId, action) => {
+        if (isAnyRefBusy()) {
+            return;
+        }
+        proposalBusyRef.current = true;
+        const epoch = sessionEpochRef.current;
         const key = `${messageId}:${proposalId}`;
         setActingProposalKey(key);
         try {
-            const res =
-                action === 'apply'
-                    ? await api.applyAgentProposal(messageId, proposalId)
-                    : await api.rejectAgentProposal(messageId, proposalId);
-            if (!res.success || !res.data) {
-                onNotify?.(res.message || '处理提案失败', 'error');
+            let res;
+            try {
+                res =
+                    action === 'apply'
+                        ? await api.applyAgentProposal(messageId, proposalId)
+                        : await api.rejectAgentProposal(messageId, proposalId);
+            } catch (err) {
+                if (sessionEpochRef.current !== epoch) return;
+                onNotify?.(getErrorText(err) || '处理提案失败', 'error');
                 return;
             }
-            setMessages(prev => prev.map(m => (m.id === messageId ? res.data : m)));
+            const appliedPersisted = action === 'apply' && Boolean(res?.success && res.data);
+            if (sessionEpochRef.current !== epoch) {
+                if (appliedPersisted) {
+                    try {
+                        void Promise.resolve(onOverviewChanged?.()).catch(() => {});
+                    } catch {
+                        // ignore
+                    }
+                }
+                return;
+            }
+            if (!res?.success || !res.data) {
+                onNotify?.(res?.message || '处理提案失败', 'error');
+                return;
+            }
+            setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
             if (action === 'apply') {
-                onOverviewChanged?.();
-                onNotify?.('变更提案已确认写入本地数据库');
+                let refreshFailed = false;
+                try {
+                    const refreshRes = await onOverviewChanged?.();
+                    if (refreshRes?.refreshFailed) refreshFailed = true;
+                } catch {
+                    refreshFailed = true;
+                }
+                if (sessionEpochRef.current !== epoch) return;
+                if (refreshFailed) {
+                    onNotify?.('变更提案已确认写入，但部分页面数据刷新失败', 'error');
+                } else {
+                    onNotify?.('变更提案已确认写入本地数据库');
+                }
             } else {
                 onNotify?.('已忽略该提案');
             }
         } finally {
-            setActingProposalKey(null);
+            if (sessionEpochRef.current === epoch) {
+                proposalBusyRef.current = false;
+                if (!unmountedRef.current) {
+                    setActingProposalKey(null);
+                }
+            }
+        }
+    };
+
+    const handleBatchProposalAction = async (messageId, action) => {
+        if (isAnyRefBusy()) {
+            return;
+        }
+        const targetMsg = messages.find(m => m && m.id === messageId);
+        let latestProposals = Array.isArray(targetMsg?.proposals)
+            ? targetMsg.proposals.filter(item => item && typeof item === 'object')
+            : [];
+        const pendingProposals = latestProposals.filter(isActionablePending);
+        const initialPendingIds = Array.from(new Set(pendingProposals.map(p => p.id)));
+        if (initialPendingIds.length === 0) return;
+
+        proposalBusyRef.current = true;
+        const epoch = sessionEpochRef.current;
+        let successCount = 0;
+        let failedCount = 0;
+        let firstError = '';
+        try {
+            for (const propId of initialPendingIds) {
+                if (sessionEpochRef.current !== epoch) break;
+                const currentProp = latestProposals.find(p => p.id === propId && isActionablePending(p));
+                if (!currentProp) continue;
+
+                setActingProposalKey(`${messageId}:${propId}`);
+                let res;
+                try {
+                    res =
+                        action === 'apply'
+                            ? await api.applyAgentProposal(messageId, propId)
+                            : await api.rejectAgentProposal(messageId, propId);
+                } catch (err) {
+                    if (sessionEpochRef.current !== epoch) break;
+                    failedCount += 1;
+                    const errText = getErrorText(err);
+                    if (!firstError && errText) {
+                        firstError = errText;
+                    }
+                    continue;
+                }
+                if (res?.success && res.data) {
+                    successCount += 1;
+                    if (sessionEpochRef.current !== epoch) break;
+                    if (Array.isArray(res.data.proposals)) {
+                        latestProposals = res.data.proposals.filter(
+                            item => item && typeof item === 'object',
+                        );
+                    }
+                    setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
+                } else {
+                    if (sessionEpochRef.current !== epoch) break;
+                    failedCount += 1;
+                    if (!firstError && res?.message) {
+                        firstError = toDisplayText(res.message);
+                    }
+                }
+            }
+
+            if (sessionEpochRef.current !== epoch) {
+                if (action === 'apply' && successCount > 0) {
+                    try {
+                        void Promise.resolve(onOverviewChanged?.()).catch(() => {});
+                    } catch {
+                        // ignore
+                    }
+                }
+                return;
+            }
+
+            let refreshFailed = false;
+            if (action === 'apply' && successCount > 0) {
+                try {
+                    const refreshRes = await onOverviewChanged?.();
+                    if (refreshRes?.refreshFailed) refreshFailed = true;
+                } catch {
+                    refreshFailed = true;
+                }
+                if (sessionEpochRef.current !== epoch) return;
+            }
+
+            if (failedCount > 0) {
+                const detail = firstError ? `（${firstError}）` : '';
+                const refreshSuffix = refreshFailed ? '；且部分页面数据刷新失败' : '';
+                onNotify?.(
+                    `${action === 'apply' ? '应用' : '跳过'}完成：成功 ${successCount} 项，失败 ${failedCount} 项${detail}${refreshSuffix}`,
+                    'error',
+                );
+            } else if (successCount > 0 && refreshFailed) {
+                onNotify?.(
+                    `已批量确认写入 ${successCount} 项提案，但部分页面数据刷新失败`,
+                    'error',
+                );
+            } else if (successCount > 0) {
+                onNotify?.(
+                    action === 'apply'
+                        ? `已批量确认写入 ${successCount} 项提案`
+                        : `已跳过 ${successCount} 项待确认提案`,
+                );
+            }
+        } finally {
+            if (sessionEpochRef.current === epoch) {
+                proposalBusyRef.current = false;
+                if (!unmountedRef.current) {
+                    setActingProposalKey(null);
+                }
+            }
         }
     };
 
@@ -885,13 +1388,17 @@ const AgentView = ({
         (memorySnapshot?.userEntries?.length || 0) + (memorySnapshot?.memoryEntries?.length || 0);
 
     const latestCompaction = contextStatus?.latestCompaction || null;
+    const safeMessages = useMemo(
+        () => (Array.isArray(messages) ? messages.filter(m => m && typeof m === 'object') : []),
+        [messages],
+    );
     const { archivedMessages, activeMessages } = useMemo(() => {
         if (!latestCompaction?.firstKeptMessageId) {
-            return { archivedMessages: [], activeMessages: messages };
+            return { archivedMessages: [], activeMessages: safeMessages };
         }
         const archived = [];
         const active = [];
-        for (const m of messages) {
+        for (const m of safeMessages) {
             if (typeof m.id === 'number' && m.id < latestCompaction.firstKeptMessageId) {
                 archived.push(m);
             } else {
@@ -899,29 +1406,30 @@ const AgentView = ({
             }
         }
         return { archivedMessages: archived, activeMessages: active };
-    }, [messages, latestCompaction]);
+    }, [safeMessages, latestCompaction]);
 
     const contextPct = Math.min(100, Math.round(Number(contextStatus?.usagePercent || 0)));
 
-    const renderMessageItem = (msg) => {
+    const renderMessageItem = (msg, msgIdx) => {
         const isUser = msg.role === 'user';
+        const contentText = toDisplayText(msg.content);
         const trace = traceByMsgId[msg.id];
         const inlineSplit = isUser
-            ? { thinking: '', answer: msg.content }
-            : splitInlineThink(msg.content);
+            ? { thinking: '', answer: contentText }
+            : splitInlineThink(contentText);
         const combinedThinking = [trace?.reasoning, inlineSplit.thinking]
             .filter(Boolean)
             .join('\n\n');
-        const answerText = inlineSplit.answer || msg.content;
+        const answerText = inlineSplit.answer || contentText;
 
         return (
             <div
-                key={msg.id}
+                key={msg.id ?? `msg-${msgIdx}`}
                 className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} gap-2`}
             >
                 {isUser ? (
-                    <div className="max-w-[85%] rounded-xl px-4 py-2.5 text-xs leading-relaxed whitespace-pre-wrap bg-[var(--primary)] text-white shadow-sm">
-                        {msg.content}
+                    <div className="max-w-[85%] rounded-xl px-4 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-all bg-[var(--primary)] text-white shadow-sm">
+                        {contentText}
                     </div>
                 ) : (
                     <div className="w-full max-w-[92%] space-y-2">
@@ -967,102 +1475,154 @@ const AgentView = ({
                     </div>
                 )}
 
-                {Array.isArray(msg.proposals) &&
-                    msg.proposals.map(prop => {
-                        const st =
-                            PROPOSAL_STATUS_STYLE[prop.status] ||
-                            PROPOSAL_STATUS_STYLE.pending;
-                        const busy = actingProposalKey === `${msg.id}:${prop.id}`;
-                        const diffs = Array.isArray(prop.diffs) ? prop.diffs : [];
-                        return (
-                            <div
-                                key={prop.id}
-                                className="w-full max-w-xl rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-4 space-y-3 text-xs"
-                            >
-                                <div className="flex items-center justify-between gap-2">
-                                    <div className="font-semibold text-[var(--text-primary)]">
-                                        {prop.targetLabel}
-                                    </div>
-                                    <span
-                                        className="gm-badge text-[11px]"
-                                        style={{
-                                            background: st.background,
-                                            color: st.color,
-                                        }}
-                                    >
-                                        {st.label}
+                {(() => {
+                    const list = Array.isArray(msg.proposals)
+                        ? msg.proposals.filter(item => item && typeof item === 'object')
+                        : [];
+                    if (list.length === 0) return null;
+                    const pendingCount = new Set(list.filter(isActionablePending).map(p => p.id)).size;
+                    return (
+                        <div className="w-full max-w-xl space-y-2">
+                            {pendingCount >= 2 && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-[11px]">
+                                    <span className="text-[var(--text-secondary)]">
+                                        共 {pendingCount} 项待确认提案
                                     </span>
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            className="gm-btn gm-btn-ghost text-[11px] py-1 px-2"
+                                            disabled={isAnyActionBusy}
+                                            onClick={() => handleBatchProposalAction(msg.id, 'reject')}
+                                        >
+                                            <X size={12} />
+                                            <span>全部跳过</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="gm-btn gm-btn-primary text-[11px] py-1 px-2.5"
+                                            disabled={isAnyActionBusy}
+                                            onClick={() => handleBatchProposalAction(msg.id, 'apply')}
+                                        >
+                                            <Check size={12} />
+                                            <span>一键应用全部 ({pendingCount})</span>
+                                        </button>
+                                    </div>
                                 </div>
-                                {prop.reason && (
-                                    <p className="text-[var(--text-secondary)]">
-                                        原因：{prop.reason}
-                                    </p>
-                                )}
-                                {diffs.length > 0 && (
-                                    <div className="rounded-lg border border-[var(--border)] overflow-hidden">
-                                        <table className="w-full text-[11px]">
-                                            <thead>
-                                                <tr className="bg-[var(--bg-elevated)] text-left text-[var(--text-secondary)]">
-                                                    <th className="px-2.5 py-1.5">字段</th>
-                                                    <th className="px-2.5 py-1.5">变更前</th>
-                                                    <th className="px-2.5 py-1.5">变更后</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody className="divide-y divide-[var(--border-light)]">
-                                                {diffs.map((d, i) => (
-                                                    <tr key={`${d.field}-${i}`}>
-                                                        <td className="px-2.5 py-1.5 font-medium">
-                                                            {d.label || d.field}
-                                                        </td>
-                                                        <td className="px-2.5 py-1.5 font-mono text-[var(--text-muted)]">
-                                                            {formatDiffValue(d.before)}
-                                                        </td>
-                                                        <td className="px-2.5 py-1.5 font-mono text-[var(--primary)]">
-                                                            {formatDiffValue(d.after)}
-                                                        </td>
-                                                    </tr>
-                                                ))}
-                                            </tbody>
-                                        </table>
+                            )}
+                            {list.map((prop, propIdx) => {
+                                const st =
+                                    typeof prop.status === 'string' &&
+                                    Object.prototype.hasOwnProperty.call(
+                                        PROPOSAL_STATUS_STYLE,
+                                        prop.status,
+                                    )
+                                        ? PROPOSAL_STATUS_STYLE[prop.status]
+                                        : {
+                                              label: toDisplayText(prop.status, '未知状态') || '未知状态',
+                                              background: 'var(--bg-elevated)',
+                                              color: 'var(--text-secondary)',
+                                          };
+                                const reasonText = toDisplayText(prop.reason);
+                                const diffs = Array.isArray(prop.diffs)
+                                    ? prop.diffs.filter(item => item && typeof item === 'object')
+                                    : [];
+                                return (
+                                    <div
+                                        key={
+                                            isValidProposalId(prop.id)
+                                                ? `${String(prop.id)}-${propIdx}`
+                                                : `prop-${propIdx}`
+                                        }
+                                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-4 space-y-3 text-xs"
+                                    >
+                                        <div className="flex items-center justify-between gap-2">
+                                            <div className="font-semibold text-[var(--text-primary)] min-w-0 break-all whitespace-pre-wrap">
+                                                {toDisplayText(prop.targetLabel, '待确认提案')}
+                                            </div>
+                                            <span
+                                                className="gm-badge text-[11px] shrink-0"
+                                                style={{
+                                                    background: st.background,
+                                                    color: st.color,
+                                                }}
+                                            >
+                                                {st.label}
+                                            </span>
+                                        </div>
+                                        {reasonText && (
+                                            <p className="text-[var(--text-secondary)] break-all whitespace-pre-wrap">
+                                                原因：{reasonText}
+                                            </p>
+                                        )}
+                                        {diffs.length > 0 && (
+                                            <div className="rounded-lg border border-[var(--border)] overflow-x-auto">
+                                                <table className="w-full text-[11px]">
+                                                    <thead>
+                                                        <tr className="bg-[var(--bg-elevated)] text-left text-[var(--text-secondary)]">
+                                                            <th className="px-2.5 py-1.5">字段</th>
+                                                            <th className="px-2.5 py-1.5">变更前</th>
+                                                            <th className="px-2.5 py-1.5">变更后</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-[var(--border-light)]">
+                                                        {diffs.map((d, i) => (
+                                                            <tr key={`${toDisplayText(d.field, 'diff') || 'diff'}-${i}`}>
+                                                                <td className="px-2.5 py-1.5 font-medium break-all whitespace-pre-wrap">
+                                                                    {toDisplayText(d.label || d.field)}
+                                                                </td>
+                                                                <td className="px-2.5 py-1.5 font-mono text-[var(--text-muted)] break-all whitespace-pre-wrap">
+                                                                    {formatDiffValue(d.before)}
+                                                                </td>
+                                                                <td className="px-2.5 py-1.5 font-mono text-[var(--primary)] break-all whitespace-pre-wrap">
+                                                                    {formatDiffValue(d.after)}
+                                                                </td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        )}
+                                        {isActionablePending(prop) && (
+                                            <div className="flex justify-end gap-2">
+                                                <button
+                                                    type="button"
+                                                    className="gm-btn gm-btn-ghost text-xs py-1 px-2.5"
+                                                    disabled={isAnyActionBusy}
+                                                    onClick={() =>
+                                                        handleProposalAction(
+                                                            msg.id,
+                                                            prop.id,
+                                                            'reject',
+                                                        )
+                                                    }
+                                                >
+                                                    <X size={13} />
+                                                    忽略
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
+                                                    disabled={isAnyActionBusy}
+                                                    onClick={() =>
+                                                        handleProposalAction(
+                                                            msg.id,
+                                                            prop.id,
+                                                            'apply',
+                                                        )
+                                                    }
+                                                >
+                                                    <Check size={13} />
+                                                    确认写入
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
-                                )}
-                                {prop.status === 'pending' && (
-                                    <div className="flex justify-end gap-2">
-                                        <button
-                                            type="button"
-                                            className="gm-btn gm-btn-ghost text-xs py-1 px-2.5"
-                                            disabled={busy}
-                                            onClick={() =>
-                                                handleProposalAction(
-                                                    msg.id,
-                                                    prop.id,
-                                                    'reject',
-                                                )
-                                            }
-                                        >
-                                            <X size={13} />
-                                            忽略
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
-                                            disabled={busy}
-                                            onClick={() =>
-                                                handleProposalAction(
-                                                    msg.id,
-                                                    prop.id,
-                                                    'apply',
-                                                )
-                                            }
-                                        >
-                                            <Check size={13} />
-                                            确认写入
-                                        </button>
-                                    </div>
-                                )}
-                            </div>
-                        );
-                    })}
+                                );
+                            })}
+                        </div>
+                    );
+                })()}
             </div>
         );
     };
@@ -1099,7 +1659,7 @@ const AgentView = ({
                         <GlassCapsule>
                             <GlassButton
                                 onClick={handleOpenMemoryDialog}
-                                disabled={sending || compacting}
+                                disabled={isAnyActionBusy}
                             >
                                 <Brain size={14} style={{ color: 'var(--accent)' }} />
                                 <span>本地记忆 ({memoryTotalCount})</span>
@@ -1107,7 +1667,7 @@ const AgentView = ({
                             {activeMessages.length >= 2 && (
                                 <GlassButton
                                     onClick={() => handleCompact(null)}
-                                    disabled={compacting || sending}
+                                    disabled={isAnyActionBusy}
                                     title="参考 Pi-Agent 规则压缩较早对话，保留末尾完整问答"
                                 >
                                     <Minimize2 size={13} className={compacting ? 'animate-spin' : ''} />
@@ -1127,10 +1687,10 @@ const AgentView = ({
                                     {isConfigured ? `${settings.model}${maxTokensBadge ? ` · ${maxTokensBadge}` : ''}` : '配置 AI 模型'}
                                 </span>
                             </GlassButton>
-                            {messages.length > 0 && (
+                            {safeMessages.length > 0 && (
                                 <GlassButton
                                     onClick={handleClear}
-                                    disabled={sending || compacting}
+                                    disabled={isAnyActionBusy}
                                     style={{ color: 'var(--red)' }}
                                 >
                                     <Trash2 size={14} />
@@ -1188,15 +1748,15 @@ const AgentView = ({
                     <div className="py-12 text-center text-xs text-[var(--text-secondary)]">
                         正在加载历史对话...
                     </div>
-                ) : messages.length === 0 && !liveStream ? (
+                ) : safeMessages.length === 0 && !liveStream ? (
                     <div className="py-8 space-y-5 text-center">
                         <Sparkles size={28} className="mx-auto text-[var(--primary)]" />
                         <div className="space-y-1">
                             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                                直接提问资产、费用、服务器巡检，或让代理生成续费提醒提案
+                                管理账号分组、批量迁移账号、巡检服务器或生成提醒/费用变更提案
                             </h2>
                             <p className="text-xs text-[var(--text-secondary)]">
-                                支持流式推理、Pi 上下文压缩 (<span className="font-mono">/compact</span>)、Hermes 本地记忆 (<span className="font-mono">/memory</span>) 与 <span className="font-mono">/summary</span> / <span className="font-mono">/renewals</span> / <span className="font-mono">/servers</span> 快捷指令：
+                                支持流式推理、Pi 上下文压缩 (<span className="font-mono">/compact</span>)、Hermes 本地记忆 (<span className="font-mono">/memory</span>) 与 <span className="font-mono">/groups</span> / <span className="font-mono">/summary</span> / <span className="font-mono">/renewals</span> / <span className="font-mono">/servers</span> 快捷指令：
                             </p>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-w-2xl mx-auto text-left">
@@ -1206,7 +1766,7 @@ const AgentView = ({
                                     type="button"
                                     className="gm-card p-3 text-xs text-[var(--text-primary)] hover:border-[var(--primary)] transition-colors text-left cursor-pointer"
                                     onClick={() => handleSend(prompt)}
-                                    disabled={sending}
+                                    disabled={isAnyActionBusy}
                                 >
                                     {prompt}
                                 </button>
@@ -1364,7 +1924,7 @@ const AgentView = ({
                         <button
                             key={item.cmd}
                             type="button"
-                            disabled={sending || compacting}
+                            disabled={isAnyActionBusy}
                             onClick={() => handleSend(item.prompt)}
                             className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-mono transition-colors cursor-pointer"
                             title={item.prompt}
@@ -1374,7 +1934,7 @@ const AgentView = ({
                     ))}
                     <button
                         type="button"
-                        disabled={sending || compacting || activeMessages.length < 2}
+                        disabled={isAnyActionBusy || activeMessages.length < 2}
                         onClick={() => handleCompact(null)}
                         className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-mono transition-colors cursor-pointer"
                         title="压缩较早历史对话（支持 /compact [聚焦主题]）"
@@ -1383,7 +1943,7 @@ const AgentView = ({
                     </button>
                     <button
                         type="button"
-                        disabled={sending || compacting}
+                        disabled={isAnyActionBusy}
                         onClick={handleOpenMemoryDialog}
                         className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-mono transition-colors cursor-pointer"
                         title="查看或编辑 Hermes 本地长期记忆 (USER.md / MEMORY.md)"
@@ -1402,7 +1962,7 @@ const AgentView = ({
                     <textarea
                         rows={2}
                         className="gm-input flex-1 text-xs resize-none"
-                        placeholder="输入问题或让助手生成提醒/费用修改提案（Enter 发送，Shift+Enter 换行，支持 /compact /memory /summary）..."
+                        placeholder="输入问题或让助手生成提醒/分组/账号变更提案（Enter 发送，Shift+Enter 换行，支持 /groups /compact /memory /summary）..."
                         value={input}
                         onChange={e => setInput(e.target.value)}
                         onKeyDown={e => {
@@ -1411,9 +1971,9 @@ const AgentView = ({
                                 handleSend();
                             }
                         }}
-                        disabled={sending || compacting}
+                        disabled={isAnyActionBusy}
                     />
-                    {sending ? (
+                    {sending && liveStream ? (
                         <button
                             type="button"
                             onClick={handleStop}
@@ -1428,7 +1988,7 @@ const AgentView = ({
                         <button
                             type="submit"
                             className="gm-btn gm-btn-primary text-xs px-4 py-2.5 shrink-0"
-                            disabled={compacting || !input.trim()}
+                            disabled={isAnyActionBusy || !input.trim()}
                         >
                             <Send size={14} />
                             <span>发送</span>
@@ -1438,12 +1998,26 @@ const AgentView = ({
             </div>
 
             <AgentMemoryDialog
+                key={memoryDialogEpoch}
                 isOpen={memoryDialogOpen}
                 snapshot={memorySnapshot}
+                sessionEpoch={memoryDialogEpoch}
+                isSessionValid={() =>
+                    !unmountedRef.current &&
+                    !loadingRef.current &&
+                    sessionEpochRef.current === memoryDialogEpoch
+                }
                 onClose={() => setMemoryDialogOpen(false)}
-                onSnapshotChange={(nextSnap) => {
+                onSnapshotChange={(nextSnap, sourceEpoch) => {
+                    if (
+                        unmountedRef.current ||
+                        loadingRef.current ||
+                        sourceEpoch !== sessionEpochRef.current
+                    ) {
+                        return;
+                    }
                     setMemorySnapshot(nextSnap);
-                    refreshContextAndMemory();
+                    refreshContextAndMemory(sourceEpoch);
                 }}
                 onNotify={onNotify}
                 onOpenAiSettings={() => onOpenSystemSettings?.('ai')}

@@ -133,13 +133,17 @@ const AppShell = () => {
     const [homeAccountProbes, setHomeAccountProbes] = useState({});
     const activeSearchRef = useRef(debouncedSearch);
     activeSearchRef.current = debouncedSearch;
+    const groupFilterRef = useRef(groupFilter);
+    groupFilterRef.current = groupFilter;
+    const accountCategoriesRef = useRef(accountCategories);
+    accountCategoriesRef.current = accountCategories;
 
     const bumpProbeVersion = useCallback(() => {
         setProbeVersion(v => v + 1);
     }, []);
 
     const refreshHomeAccountProbes = useCallback(async () => {
-        if (typeof api?.getAccountProbes !== 'function') return;
+        if (typeof api?.getAccountProbes !== 'function') return true;
         try {
             const res = await api.getAccountProbes();
             if (res?.success && Array.isArray(res.data)) {
@@ -148,9 +152,12 @@ const AppShell = () => {
                     if (item && item.accountId != null) map[item.accountId] = item;
                 }
                 setHomeAccountProbes(map);
+                return true;
             }
+            return res ? res.success !== false : true;
         } catch {
             // 测试 mock 未提供探针接口时静默跳过
+            return false;
         }
     }, []);
 
@@ -159,26 +166,33 @@ const AppShell = () => {
     }, [refreshHomeAccountProbes, probeVersion, accounts.length]);
 
     const refreshOverview = useCallback(async () => {
-        if (typeof api?.getWorkspaceOverview !== 'function') return;
+        if (typeof api?.getWorkspaceOverview !== 'function') return true;
         try {
             const res = await api.getWorkspaceOverview();
             if (res?.success && res.data) {
                 setWorkspaceOverview(res.data);
+                return true;
             }
+            return res ? res.success !== false : true;
         } catch {
             // 测试 mock 未提供扩展接口时静默跳过
+            return false;
         }
     }, []);
 
     const refreshAccountCategories = useCallback(async () => {
-        if (typeof api?.getAccountCategories !== 'function') return;
+        if (typeof api?.getAccountCategories !== 'function') return [];
         try {
             const res = await api.getAccountCategories();
             if (res?.success && Array.isArray(res.data)) {
+                accountCategoriesRef.current = res.data;
                 setAccountCategories(res.data);
+                return res.data;
             }
+            return null;
         } catch {
             // 测试 mock 未提供分类接口时静默跳过
+            return null;
         }
     }, []);
 
@@ -399,7 +413,7 @@ const AppShell = () => {
         try {
             setLoading(true);
             const data = await api.getAccounts(searchValue);
-            if (requestId !== latestLoadRequestIdRef.current) return;
+            if (requestId !== latestLoadRequestIdRef.current) return undefined;
             setAccounts(data);
             const list = Array.isArray(data) ? data : [];
             const hasSearch = Boolean(String(searchValue ?? '').trim());
@@ -417,10 +431,12 @@ const AppShell = () => {
                 }
                 return next;
             });
+            return list;
         } catch (error) {
-            if (requestId !== latestLoadRequestIdRef.current) return;
+            if (requestId !== latestLoadRequestIdRef.current) return undefined;
             console.error('加载账号失败:', error);
             showNotification('加载账号失败', 'error');
+            return null;
         } finally {
             if (requestId !== latestLoadRequestIdRef.current) return;
             setLoading(false);
@@ -733,6 +749,167 @@ const AppShell = () => {
         }
         return res;
     }, [accountCategories, groupFilter, loadAccounts, refreshAccountCategories, showNotification]);
+
+    const handleAgentDataChanged = useCallback(async () => {
+        let refreshFailed = false;
+        let latestCategories = null;
+        let latestAccounts = null;
+        const prevCategories = Array.isArray(accountCategoriesRef.current)
+            ? accountCategoriesRef.current
+            : [];
+        const searchSnapshot = activeSearchRef.current;
+        const hasActiveSearch = Boolean(String(searchSnapshot || '').trim());
+
+        const tasks = [
+            (async () => {
+                try {
+                    const ok = await refreshOverview();
+                    if (ok === false) refreshFailed = true;
+                } catch {
+                    refreshFailed = true;
+                }
+            })(),
+            (async () => {
+                try {
+                    const ok = await refreshHomeAccountProbes();
+                    if (ok === false) refreshFailed = true;
+                } catch {
+                    refreshFailed = true;
+                }
+            })(),
+            (async () => {
+                try {
+                    const categories = await refreshAccountCategories();
+                    if (categories === null) {
+                        refreshFailed = true;
+                    } else {
+                        latestCategories = categories;
+                    }
+                } catch {
+                    refreshFailed = true;
+                }
+            })(),
+            (async () => {
+                try {
+                    const list = await loadAccounts(searchSnapshot);
+                    if (list === null) {
+                        refreshFailed = true;
+                    } else if (Array.isArray(list)) {
+                        latestAccounts = list;
+                    }
+                } catch {
+                    refreshFailed = true;
+                }
+            })(),
+        ];
+        if (typeof api?.getServers === 'function') {
+            tasks.push(
+                api.getServers().then(res => {
+                    if (res?.success && Array.isArray(res.data)) {
+                        setServersCache(res.data);
+                    } else if (res && res.success === false) {
+                        refreshFailed = true;
+                    }
+                }).catch(() => {
+                    refreshFailed = true;
+                }),
+            );
+        }
+        if (typeof api?.getPaymentCards === 'function') {
+            tasks.push(
+                api.getPaymentCards().then(res => {
+                    if (res?.success && Array.isArray(res.data)) {
+                        setPaymentCardsCache(res.data);
+                    } else if (res && res.success === false) {
+                        refreshFailed = true;
+                    }
+                }).catch(() => {
+                    refreshFailed = true;
+                }),
+            );
+        }
+
+        await Promise.allSettled(tasks);
+        bumpProbeVersion();
+
+        const curGroup = groupFilterRef.current;
+        if (
+            curGroup &&
+            curGroup !== UNCATEGORIZED_FILTER_KEY &&
+            Array.isArray(latestCategories)
+        ) {
+            const curGroupLower = String(curGroup).toLowerCase();
+            const latestCategoryNames = latestCategories
+                .map(cat => cat?.name)
+                .filter(Boolean);
+            const matchedFormalName = latestCategoryNames.find(
+                name => String(name).toLowerCase() === curGroupLower,
+            );
+            const prevFormal = matchedFormalName
+                ? null
+                : prevCategories.find(
+                      cat => cat?.name && String(cat.name).toLowerCase() === curGroupLower,
+                  );
+            const renamedFormal =
+                prevFormal && prevFormal.id != null
+                    ? latestCategories.find(cat => cat?.id === prevFormal.id && cat?.name)
+                    : null;
+            if (matchedFormalName) {
+                if (matchedFormalName !== curGroup) {
+                    setGroupFilter(matchedFormalName);
+                }
+            } else if (renamedFormal) {
+                setGroupFilter(renamedFormal.name);
+            } else {
+                // 与 allGroups 胶囊首见大小写规则 1:1 对齐：返回账号列表中首个大小写不敏感命中的自由标签
+                const findViewPillFreeTag = (accountList, targetGroup) => {
+                    const targetLower = String(targetGroup).toLowerCase();
+                    for (const acc of accountList) {
+                        const tags = splitGroupNameValues(acc?.groupName, latestCategoryNames);
+                        for (const tag of tags) {
+                            if (String(tag).toLowerCase() === targetLower) {
+                                return tag;
+                            }
+                        }
+                    }
+                    return null;
+                };
+
+                if (Array.isArray(latestAccounts)) {
+                    const viewPillTag = findViewPillFreeTag(latestAccounts, curGroup);
+                    if (viewPillTag) {
+                        if (viewPillTag !== curGroup) {
+                            setGroupFilter(viewPillTag);
+                        }
+                    } else if (!hasActiveSearch) {
+                        setGroupFilter(null);
+                    } else if (typeof api?.getAccounts === 'function') {
+                        try {
+                            const fullAccounts = await api.getAccounts('');
+                            if (Array.isArray(fullAccounts)) {
+                                if (groupFilterRef.current === curGroup) {
+                                    const fullPillTag = findViewPillFreeTag(fullAccounts, curGroup);
+                                    if (fullPillTag) {
+                                        if (fullPillTag !== curGroup) {
+                                            setGroupFilter(fullPillTag);
+                                        }
+                                    } else {
+                                        setGroupFilter(null);
+                                    }
+                                }
+                            } else {
+                                refreshFailed = true;
+                            }
+                        } catch {
+                            refreshFailed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return { refreshFailed };
+    }, [bumpProbeVersion, loadAccounts, refreshAccountCategories, refreshHomeAccountProbes, refreshOverview]);
 
     const handleDeleteAccountCategory = useCallback(async (id, categoryName) => {
         if (typeof api?.deleteAccountCategory !== 'function') {
@@ -1158,7 +1335,7 @@ const AppShell = () => {
                             <AgentView
                                 onNotify={showNotification}
                                 onOpenSystemSettings={(tab = 'ai') => setSystemSettingsDialog({ isOpen: true, tab })}
-                                onOverviewChanged={refreshOverview}
+                                onOverviewChanged={handleAgentDataChanged}
                                 settingsVersion={agentSettingsVersion}
                                 reloadVersion={agentReloadVersion}
                             />

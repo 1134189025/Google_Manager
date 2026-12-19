@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
     Brain,
     X,
@@ -14,6 +14,24 @@ import {
 import api from '../services/api';
 import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
+
+function toSafeMemoryText(val) {
+    if (val === null || val === undefined) return '';
+    if (typeof val === 'string') return val;
+    if (typeof val === 'object') {
+        try {
+            const serialized = JSON.stringify(val);
+            return typeof serialized === 'string' ? serialized : '';
+        } catch {
+            return '';
+        }
+    }
+    try {
+        return String(val);
+    } catch {
+        return '';
+    }
+}
 
 const TAB_CONFIG = [
     {
@@ -35,6 +53,8 @@ const TAB_CONFIG = [
 const AgentMemoryDialog = ({
     isOpen,
     snapshot,
+    sessionEpoch = 0,
+    isSessionValid,
     onClose,
     onSnapshotChange,
     onNotify,
@@ -49,12 +69,30 @@ const AgentMemoryDialog = ({
     const [busyId, setBusyId] = useState(null);
     const [clearing, setClearing] = useState(false);
 
+    const mountedRef = useRef(true);
+    const openRef = useRef(isOpen);
+    openRef.current = isOpen;
+    const openSeqRef = useRef(0);
+    const mutationBusyRef = useRef(false);
+
     useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        openSeqRef.current += 1;
+        mutationBusyRef.current = false;
+        setSubmitting(false);
+        setClearing(false);
+        setBusyId(null);
         if (!isOpen) return;
         setNewContent('');
         setEditingId(null);
         setEditingText('');
-    }, [isOpen]);
+    }, [isOpen, sessionEpoch]);
 
     if (!isOpen) return null;
 
@@ -74,107 +112,151 @@ const AgentMemoryDialog = ({
     const pct = Math.min(100, Math.round((usedChars / Math.max(1, budgetChars)) * 100));
     const anyMutationBusy = submitting || clearing || busyId !== null;
 
+    const createStaleGuard = () => {
+        const seq = openSeqRef.current;
+        const epoch = sessionEpoch;
+        const isStale = () =>
+            !mountedRef.current ||
+            !openRef.current ||
+            openSeqRef.current !== seq ||
+            (typeof isSessionValid === 'function' && !isSessionValid());
+        return { seq, epoch, isStale };
+    };
+
     const handleAdd = async (e) => {
         e.preventDefault();
         const trimmed = newContent.trim();
-        if (!trimmed || anyMutationBusy) return;
+        if (!trimmed || anyMutationBusy || mutationBusyRef.current) return;
         if (typeof api?.addAgentMemoryEntry !== 'function') {
             onNotify?.('当前环境暂不支持写入本地记忆', 'error');
             return;
         }
+        const { seq, epoch, isStale } = createStaleGuard();
+        if (isStale()) return;
+        const targetFile = currentMeta.file;
+        mutationBusyRef.current = true;
         setSubmitting(true);
         try {
             const res = await api.addAgentMemoryEntry(activeTab, trimmed);
+            if (isStale()) return;
             if (!res?.success || !res.data) {
                 onNotify?.(res?.message || '写入本地记忆失败', 'error');
                 return;
             }
-            onSnapshotChange?.(res.data);
+            onSnapshotChange?.(res.data, epoch);
             setNewContent('');
-            onNotify?.(`已写入 ${currentMeta.file}`);
+            onNotify?.(`已写入 ${targetFile}`);
         } catch (err) {
+            if (isStale()) return;
             onNotify?.(err?.message || '写入本地记忆失败', 'error');
         } finally {
-            setSubmitting(false);
+            if (mountedRef.current && openSeqRef.current === seq) {
+                mutationBusyRef.current = false;
+                setSubmitting(false);
+            }
         }
     };
 
     const handleSaveEdit = async (id) => {
-        const trimmed = editingText.trim();
-        if (!trimmed || busyId !== null || clearing) return;
+        const trimmed = toSafeMemoryText(editingText).trim();
+        if (!trimmed || anyMutationBusy || mutationBusyRef.current) return;
         if (typeof api?.updateAgentMemoryEntry !== 'function') {
             onNotify?.('当前环境暂不支持更新本地记忆', 'error');
             return;
         }
+        const { seq, epoch, isStale } = createStaleGuard();
+        if (isStale()) return;
+        mutationBusyRef.current = true;
         setBusyId(id);
         try {
             const res = await api.updateAgentMemoryEntry(id, trimmed);
+            if (isStale()) return;
             if (!res?.success || !res.data) {
                 onNotify?.(res?.message || '更新记忆失败', 'error');
                 return;
             }
-            onSnapshotChange?.(res.data);
+            onSnapshotChange?.(res.data, epoch);
             setEditingId(null);
             setEditingText('');
             onNotify?.('记忆条目已更新');
         } catch (err) {
+            if (isStale()) return;
             onNotify?.(err?.message || '更新记忆失败', 'error');
         } finally {
-            setBusyId(null);
+            if (mountedRef.current && openSeqRef.current === seq) {
+                mutationBusyRef.current = false;
+                setBusyId(null);
+            }
         }
     };
 
     const handleDelete = async (id) => {
-        if (busyId !== null || clearing) return;
+        if (anyMutationBusy || mutationBusyRef.current) return;
         if (typeof api?.deleteAgentMemoryEntry !== 'function') {
             onNotify?.('当前环境暂不支持删除本地记忆', 'error');
             return;
         }
+        const { seq, epoch, isStale } = createStaleGuard();
+        if (isStale()) return;
+        mutationBusyRef.current = true;
         setBusyId(id);
         try {
             const res = await api.deleteAgentMemoryEntry(id);
+            if (isStale()) return;
             if (!res?.success || !res.data) {
                 onNotify?.(res?.message || '删除记忆失败', 'error');
                 return;
             }
-            onSnapshotChange?.(res.data);
+            onSnapshotChange?.(res.data, epoch);
             onNotify?.('已删除该记忆条目');
         } catch (err) {
+            if (isStale()) return;
             onNotify?.(err?.message || '删除记忆失败', 'error');
         } finally {
-            setBusyId(null);
+            if (mountedRef.current && openSeqRef.current === seq) {
+                mutationBusyRef.current = false;
+                setBusyId(null);
+            }
         }
     };
 
     const handleClearTab = async () => {
-        if (entries.length === 0 || clearing || busyId !== null) return;
+        if (entries.length === 0 || anyMutationBusy || mutationBusyRef.current) return;
         if (typeof api?.clearAgentMemory !== 'function') {
             onNotify?.('当前环境暂不支持清空本地记忆', 'error');
             return;
         }
+        const { seq, epoch, isStale } = createStaleGuard();
+        if (isStale()) return;
         const targetTab = activeTab;
         const targetTitle = currentMeta.title;
         const targetFile = currentMeta.file;
+        mutationBusyRef.current = true;
         setClearing(true);
         try {
             const ok = await confirmDialog(
                 `确定清空「${targetTitle} (${targetFile})」全部 ${entries.length} 条记忆吗？清空后对应 Markdown 文件也将同步更新。`,
                 { title: '清空分区记忆', okLabel: '确认清空', cancelLabel: '取消', kind: 'warning' },
             );
-            if (!ok) return;
+            if (!ok || isStale()) return;
             const res = await api.clearAgentMemory(targetTab);
+            if (isStale()) return;
             if (!res?.success || !res.data) {
                 onNotify?.(res?.message || '清空记忆失败', 'error');
                 return;
             }
-            onSnapshotChange?.(res.data);
+            onSnapshotChange?.(res.data, epoch);
             setEditingId(null);
             setEditingText('');
             onNotify?.(`已清空 ${targetFile}`);
         } catch (err) {
+            if (isStale()) return;
             onNotify?.(err?.message || '清空记忆失败', 'error');
         } finally {
-            setClearing(false);
+            if (mountedRef.current && openSeqRef.current === seq) {
+                mutationBusyRef.current = false;
+                setClearing(false);
+            }
         }
     };
 
@@ -183,12 +265,16 @@ const AgentMemoryDialog = ({
             onNotify?.('当前环境暂不支持打开记忆目录', 'error');
             return;
         }
+        const { isStale } = createStaleGuard();
+        if (isStale()) return;
         try {
             const res = await api.openAgentMemoryDir();
+            if (isStale()) return;
             if (!res?.success) {
                 onNotify?.(res?.message || '打开记忆目录失败', 'error');
             }
         } catch (err) {
+            if (isStale()) return;
             onNotify?.(err?.message || '打开记忆目录失败', 'error');
         }
     };
@@ -248,9 +334,11 @@ const AgentMemoryDialog = ({
                                     key={tab.id}
                                     type="button"
                                     onClick={() => {
+                                        if (anyMutationBusy || mutationBusyRef.current) return;
                                         setActiveTab(tab.id);
                                         setEditingId(null);
                                     }}
+                                    disabled={anyMutationBusy}
                                     className={`gm-btn text-xs ${
                                         activeTab === tab.id ? 'gm-btn-primary' : 'gm-btn-ghost'
                                     }`}
@@ -340,7 +428,7 @@ const AgentMemoryDialog = ({
                                 <ul className="space-y-2 m-0 p-0 list-none">
                                     {entries.map(entry => {
                                         const isEditing = editingId === entry.id;
-                                        const busy = busyId !== null || clearing;
+                                        const busy = anyMutationBusy;
                                         return (
                                             <li
                                                 key={entry.id}
@@ -360,14 +448,19 @@ const AgentMemoryDialog = ({
                                                                 className="gm-input flex-1 text-xs"
                                                                 value={editingText}
                                                                 onChange={e => setEditingText(e.target.value)}
+                                                                disabled={busy}
                                                                 onKeyDown={e => {
                                                                     if (e.key === 'Enter') {
                                                                         e.preventDefault();
-                                                                        handleSaveEdit(entry.id);
+                                                                        if (!busy && !mutationBusyRef.current) {
+                                                                            handleSaveEdit(entry.id);
+                                                                        }
                                                                     } else if (e.key === 'Escape') {
                                                                         e.preventDefault();
-                                                                        setEditingId(null);
-                                                                        setEditingText('');
+                                                                        if (!busy && !mutationBusyRef.current) {
+                                                                            setEditingId(null);
+                                                                            setEditingText('');
+                                                                        }
                                                                     }
                                                                 }}
                                                                 aria-label={`编辑记忆 #${entry.id}`}
@@ -376,7 +469,7 @@ const AgentMemoryDialog = ({
                                                                 type="button"
                                                                 className="gm-btn gm-btn-primary text-[11px] py-1 px-2"
                                                                 onClick={() => handleSaveEdit(entry.id)}
-                                                                disabled={busy || !editingText.trim()}
+                                                                disabled={busy || !toSafeMemoryText(editingText).trim()}
                                                                 aria-label={`保存记忆 #${entry.id}`}
                                                             >
                                                                 <Check size={12} />
@@ -385,6 +478,7 @@ const AgentMemoryDialog = ({
                                                                 type="button"
                                                                 className="gm-btn gm-btn-ghost text-[11px] py-1 px-2"
                                                                 onClick={() => {
+                                                                    if (busy || mutationBusyRef.current) return;
                                                                     setEditingId(null);
                                                                     setEditingText('');
                                                                 }}
@@ -395,7 +489,7 @@ const AgentMemoryDialog = ({
                                                         </div>
                                                     ) : (
                                                         <p className="text-[var(--text-primary)] leading-relaxed m-0 break-words">
-                                                            {entry.content}
+                                                            {toSafeMemoryText(entry.content)}
                                                         </p>
                                                     )}
                                                 </div>
@@ -407,8 +501,9 @@ const AgentMemoryDialog = ({
                                                             title="编辑条目"
                                                             aria-label={`编辑条目 #${entry.id}`}
                                                             onClick={() => {
+                                                                if (busy || mutationBusyRef.current) return;
                                                                 setEditingId(entry.id);
-                                                                setEditingText(entry.content);
+                                                                setEditingText(toSafeMemoryText(entry.content));
                                                             }}
                                                             disabled={busy}
                                                         >
@@ -447,7 +542,7 @@ const AgentMemoryDialog = ({
                                 type="button"
                                 className="gm-btn gm-btn-ghost text-[11px] text-[var(--danger)] py-1 px-2"
                                 onClick={handleClearTab}
-                                disabled={clearing || busyId !== null}
+                                disabled={anyMutationBusy}
                             >
                                 <Trash2 size={12} />
                                 {clearing ? '清空中...' : `清空 ${currentMeta.file}`}

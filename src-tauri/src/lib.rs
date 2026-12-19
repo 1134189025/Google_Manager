@@ -18,6 +18,7 @@ mod google_auto_login;
 mod membership_probe;
 mod security_rotate_password;
 mod security_rotate_totp;
+mod single_instance;
 mod sms;
 mod ssh_client;
 mod totp;
@@ -30,6 +31,12 @@ use tauri::Manager;
 
 /// 启动桌面应用（自用版：无 HTTP 服务、无登录、无加密）
 pub fn run() {
+    let data_dir = app_paths::data_dir();
+    let mut single_instance_guard = match single_instance::acquire(&data_dir) {
+        single_instance::SingleInstanceOutcome::Primary(guard) => guard,
+        single_instance::SingleInstanceOutcome::ExistingNotified => return,
+    };
+
     let conn = init_database().expect("Failed to initialize database");
     if let Err(e) = database::create_backup(&conn, Some("startup")) {
         log::warn!("启动自动备份失败: {}", e);
@@ -50,7 +57,7 @@ pub fn run() {
         .manage(ssh_client::SshSessionManager::new())
         .manage(agent::AgentStreamManager::new())
         .manage(tray::AppCloseState::new())
-        .setup(|app| {
+        .setup(move |app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -61,6 +68,55 @@ pub fn run() {
             if let Err(err) = tray::setup_tray(app.handle()) {
                 log::warn!("初始化系统托盘失败: {}", err);
             }
+            let wake_handle = app.handle().clone();
+            single_instance_guard.start_listening_with_confirm(move || {
+                let is_exiting = || {
+                    wake_handle
+                        .try_state::<tray::AppCloseState>()
+                        .is_some_and(|s| s.is_exit_allowed())
+                };
+                if is_exiting() {
+                    return false;
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                let handle = wake_handle.clone();
+                if wake_handle
+                    .run_on_main_thread(move || {
+                        let mut alive = !handle
+                            .try_state::<tray::AppCloseState>()
+                            .is_some_and(|s| s.is_exit_allowed())
+                            && handle.get_webview_window("main").is_some();
+                        if alive {
+                            tray::show_main_window(&handle);
+                            alive = !handle
+                                .try_state::<tray::AppCloseState>()
+                                .is_some_and(|s| s.is_exit_allowed());
+                        }
+                        let _ = tx.send(alive);
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+                loop {
+                    if is_exiting() {
+                        return false;
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(15))) {
+                        Ok(alive) => return alive,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                    }
+                }
+            });
+            app.manage(single_instance::SingleInstanceState::new(
+                single_instance_guard,
+            ));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -213,7 +269,16 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+        if matches!(
+            event,
+            tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+        ) {
+            if let Some(close_state) = app_handle.try_state::<tray::AppCloseState>() {
+                close_state.allow_exit();
+            }
+            if let Some(si) = app_handle.try_state::<single_instance::SingleInstanceState>() {
+                si.release();
+            }
             if let Some(mgr) = app_handle.try_state::<automation::BrowserAutomationManager>() {
                 mgr.stop_all_sync();
             }

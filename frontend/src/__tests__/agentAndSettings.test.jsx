@@ -382,6 +382,55 @@ describe('Phase 5: AgentView & SystemSettingsDialog', () => {
         expect(await screen.findByText('已忽略')).toBeInTheDocument();
     });
 
+    it('batch applies all pending proposals in order and triggers refresh', async () => {
+        const user = userEvent.setup();
+        const onOverviewChanged = vi.fn();
+
+        mockApi.getAgentMessages.mockResolvedValue({
+            success: true,
+            data: [INITIAL_ASSISTANT_MSG],
+        });
+        mockApi.applyAgentProposal
+            .mockResolvedValueOnce({
+                success: true,
+                data: {
+                    ...INITIAL_ASSISTANT_MSG,
+                    proposals: [
+                        { ...INITIAL_ASSISTANT_MSG.proposals[0], status: 'applied' },
+                        INITIAL_ASSISTANT_MSG.proposals[1],
+                    ],
+                },
+            })
+            .mockResolvedValueOnce({
+                success: true,
+                data: {
+                    ...INITIAL_ASSISTANT_MSG,
+                    proposals: [
+                        { ...INITIAL_ASSISTANT_MSG.proposals[0], status: 'applied' },
+                        { ...INITIAL_ASSISTANT_MSG.proposals[1], status: 'applied' },
+                    ],
+                },
+            });
+
+        render(
+            <AgentView
+                onNotify={vi.fn()}
+                onOpenSystemSettings={vi.fn()}
+                onOverviewChanged={onOverviewChanged}
+            />,
+        );
+
+        const batchApplyBtn = await screen.findByRole('button', { name: '一键应用全部 (2)' });
+        await user.click(batchApplyBtn);
+
+        await waitFor(() => {
+            expect(mockApi.applyAgentProposal).toHaveBeenNthCalledWith(1, 2, 'prop-1');
+            expect(mockApi.applyAgentProposal).toHaveBeenNthCalledWith(2, 2, 'prop-2');
+            expect(onOverviewChanged).toHaveBeenCalledTimes(1);
+        });
+        expect(await screen.findAllByText('已写入本地数据库')).toHaveLength(2);
+    });
+
     it('switches SystemSettingsDialog tabs to configure AI, monitor interval, and backups', async () => {
         const user = userEvent.setup();
 

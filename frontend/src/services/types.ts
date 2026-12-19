@@ -771,7 +771,20 @@ export interface AgentProposalDiffRow {
 
 export interface AgentProposal {
   id: string;
-  kind: 'create_reminder' | 'update_asset' | string;
+  kind:
+    | 'create_reminder'
+    | 'update_reminder'
+    | 'complete_reminder'
+    | 'reopen_reminder'
+    | 'delete_reminder'
+    | 'update_asset'
+    | 'create_account_category'
+    | 'update_account_category'
+    | 'delete_account_category'
+    | 'move_accounts_group'
+    | 'soft_delete_accounts'
+    | 'restore_accounts'
+    | string;
   targetLabel: string;
   reason: string;
   status: 'pending' | 'applied' | 'rejected' | string;
