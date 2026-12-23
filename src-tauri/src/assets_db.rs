@@ -205,9 +205,36 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
             family_role TEXT,
             family_member_count INTEGER,
             membership_checked_at TEXT,
+            flow_credits REAL,
+            flow_subscription_credits REAL,
+            flow_topup_credits REAL,
+            flow_paygate_tier TEXT,
+            flow_sku TEXT,
+            flow_service_tier TEXT,
+            flow_refresh_time TEXT,
+            flow_status TEXT,
+            flow_error TEXT,
+            flow_checked_at TEXT,
+            appeal_outcome TEXT,
+            appeal_mode TEXT,
+            appeal_message TEXT,
+            appeal_checked_at TEXT,
             manual_status_locked INTEGER NOT NULL DEFAULT 0,
             last_checked_at TEXT,
             last_error TEXT,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS account_cookies (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            cookies_json TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'manual_import',
+            source_path TEXT,
+            verified_email TEXT,
+            status TEXT NOT NULL DEFAULT 'unknown',
+            cookie_count INTEGER NOT NULL DEFAULT 0,
+            extracted_at TEXT,
+            last_verified_at TEXT,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -237,6 +264,20 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         ("family_role", "TEXT"),
         ("family_member_count", "INTEGER"),
         ("membership_checked_at", "TEXT"),
+        ("flow_credits", "REAL"),
+        ("flow_subscription_credits", "REAL"),
+        ("flow_topup_credits", "REAL"),
+        ("flow_paygate_tier", "TEXT"),
+        ("flow_sku", "TEXT"),
+        ("flow_service_tier", "TEXT"),
+        ("flow_refresh_time", "TEXT"),
+        ("flow_status", "TEXT"),
+        ("flow_error", "TEXT"),
+        ("flow_checked_at", "TEXT"),
+        ("appeal_outcome", "TEXT"),
+        ("appeal_mode", "TEXT"),
+        ("appeal_message", "TEXT"),
+        ("appeal_checked_at", "TEXT"),
     ] {
         if !existing_probe_cols.contains(col_name) {
             conn.execute(
@@ -253,6 +294,7 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
 const ASSET_TABLE_NAMES: &[&str] = &[
     "account_categories",
     "account_probes",
+    "account_cookies",
     "payment_cards",
     "ai_subscriptions",
     "servers",
@@ -341,8 +383,8 @@ pub fn restore_asset_tables_in_tx(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = if *table == "account_probes" {
-            // 过滤旧备份中可能残留的孤儿探针记录，避免触发外键约束导致整体恢复失败
+        let sql = if *table == "account_probes" || *table == "account_cookies" {
+            // 过滤旧备份中可能残留的孤儿探针或 Cookie 记录，避免触发外键约束导致整体恢复失败
             format!(
                 "INSERT INTO main.{table} ({cols}) SELECT {select_exprs} FROM backup_db.{table} WHERE account_id IN (SELECT id FROM main.accounts)",
                 table = table,
@@ -3181,6 +3223,28 @@ pub struct AccountProbeView {
     pub family_role: Option<String>,
     pub family_member_count: Option<i64>,
     pub membership_checked_at: Option<String>,
+    pub flow_credits: Option<f64>,
+    pub flow_subscription_credits: Option<f64>,
+    pub flow_topup_credits: Option<f64>,
+    pub flow_paygate_tier: Option<String>,
+    pub flow_sku: Option<String>,
+    pub flow_service_tier: Option<String>,
+    pub flow_refresh_time: Option<String>,
+    pub flow_status: Option<String>,
+    pub flow_error: Option<String>,
+    pub flow_checked_at: Option<String>,
+    pub appeal_outcome: Option<String>,
+    pub appeal_mode: Option<String>,
+    pub appeal_message: Option<String>,
+    pub appeal_checked_at: Option<String>,
+    pub has_cookies: bool,
+    pub cookie_count: i64,
+    pub cookie_source: Option<String>,
+    pub cookie_status: Option<String>,
+    pub cookie_verified_email: Option<String>,
+    pub cookie_source_path: Option<String>,
+    pub cookie_updated_at: Option<String>,
+    pub cookie_verified_at: Option<String>,
     pub manual_status_locked: bool,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
@@ -3220,6 +3284,28 @@ impl AccountProbeView {
             family_role: None,
             family_member_count: None,
             membership_checked_at: None,
+            flow_credits: None,
+            flow_subscription_credits: None,
+            flow_topup_credits: None,
+            flow_paygate_tier: None,
+            flow_sku: None,
+            flow_service_tier: None,
+            flow_refresh_time: None,
+            flow_status: None,
+            flow_error: None,
+            flow_checked_at: None,
+            appeal_outcome: None,
+            appeal_mode: None,
+            appeal_message: None,
+            appeal_checked_at: None,
+            has_cookies: false,
+            cookie_count: 0,
+            cookie_source: None,
+            cookie_status: None,
+            cookie_verified_email: None,
+            cookie_source_path: None,
+            cookie_updated_at: None,
+            cookie_verified_at: None,
             manual_status_locked: false,
             last_checked_at: None,
             last_error: None,
@@ -3286,6 +3372,231 @@ pub struct AccountMembershipPatch {
     pub detected_status_fallback: Option<String>,
     pub entitlement_source: Option<String>,
     pub checked_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct AccountFlowPatch {
+    pub flow_credits: Option<f64>,
+    pub flow_subscription_credits: Option<f64>,
+    pub flow_topup_credits: Option<f64>,
+    pub flow_paygate_tier: Option<String>,
+    pub flow_sku: Option<String>,
+    pub flow_service_tier: Option<String>,
+    pub flow_refresh_time: Option<String>,
+    pub flow_status: Option<String>,
+    pub flow_error: Option<String>,
+    pub flow_checked_at: String,
+    pub clear_credits_on_error: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct AccountAppealPatch {
+    pub appeal_outcome: Option<String>,
+    pub appeal_mode: Option<String>,
+    pub appeal_message: Option<String>,
+    pub appeal_checked_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct StoredAccountCookies {
+    pub account_id: i64,
+    pub cookies_json: String,
+    pub source: String,
+    pub source_path: Option<String>,
+    pub verified_email: Option<String>,
+    pub status: String,
+    pub cookie_count: i64,
+    pub extracted_at: Option<String>,
+    pub last_verified_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AccountCookieSummary {
+    pub account_id: i64,
+    pub has_cookies: bool,
+    pub source: Option<String>,
+    pub source_path: Option<String>,
+    pub verified_email: Option<String>,
+    pub status: Option<String>,
+    pub cookie_count: i64,
+    pub extracted_at: Option<String>,
+    pub last_verified_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl AccountCookieSummary {
+    #[allow(dead_code)]
+    pub fn empty(account_id: i64) -> Self {
+        Self {
+            account_id,
+            has_cookies: false,
+            source: None,
+            source_path: None,
+            verified_email: None,
+            status: None,
+            cookie_count: 0,
+            extracted_at: None,
+            last_verified_at: None,
+            updated_at: None,
+        }
+    }
+}
+
+// ─── 协议全局设置 (app_settings: protocol.*) ──────────────────────
+
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_PROXY_URL: &str = "protocol.proxy_url";
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_ENABLED: &str = "protocol.enabled";
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_FALLBACK_TO_BROWSER: &str = "protocol.fallback_to_browser";
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_CONCURRENCY: &str = "protocol.concurrency";
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_REQUEST_TIMEOUT_SEC: &str = "protocol.request_timeout_sec";
+#[allow(dead_code)]
+pub const SETTING_PROTOCOL_FIREFOX_PROFILE_ROOT: &str = "protocol.firefox_profile_root";
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ProtocolSettings {
+    pub proxy_url: Option<String>,
+    pub enabled: bool,
+    pub fallback_to_browser: bool,
+    pub concurrency: u32,
+    pub request_timeout_sec: u64,
+    pub firefox_profile_root: Option<String>,
+}
+
+impl Default for ProtocolSettings {
+    fn default() -> Self {
+        Self {
+            proxy_url: None,
+            enabled: true,
+            fallback_to_browser: true,
+            concurrency: 6,
+            request_timeout_sec: 20,
+            firefox_profile_root: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ProtocolSettingsInput {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub fallback_to_browser: Option<bool>,
+    #[serde(default)]
+    pub concurrency: Option<u32>,
+    #[serde(default)]
+    pub request_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub firefox_profile_root: Option<String>,
+}
+
+#[allow(dead_code)]
+pub fn get_protocol_settings(conn: &Connection) -> Result<ProtocolSettings, String> {
+    let defaults = ProtocolSettings::default();
+    let proxy_url = crate::database::get_setting(conn, SETTING_PROTOCOL_PROXY_URL)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let enabled = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_PROTOCOL_ENABLED)?,
+        defaults.enabled,
+    );
+    let fallback_to_browser = parse_bool_setting(
+        crate::database::get_setting(conn, SETTING_PROTOCOL_FALLBACK_TO_BROWSER)?,
+        defaults.fallback_to_browser,
+    );
+    let concurrency = crate::database::get_setting(conn, SETTING_PROTOCOL_CONCURRENCY)?
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 20))
+        .unwrap_or(defaults.concurrency);
+    let request_timeout_sec =
+        crate::database::get_setting(conn, SETTING_PROTOCOL_REQUEST_TIMEOUT_SEC)?
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(5, 60))
+            .unwrap_or(defaults.request_timeout_sec);
+    let firefox_profile_root =
+        crate::database::get_setting(conn, SETTING_PROTOCOL_FIREFOX_PROFILE_ROOT)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+    Ok(ProtocolSettings {
+        proxy_url,
+        enabled,
+        fallback_to_browser,
+        concurrency,
+        request_timeout_sec,
+        firefox_profile_root,
+    })
+}
+
+#[allow(dead_code)]
+pub fn save_protocol_settings(
+    conn: &Connection,
+    input: &ProtocolSettingsInput,
+) -> Result<ProtocolSettings, String> {
+    if let Some(ref raw) = input.proxy_url {
+        let trimmed = raw.trim();
+        let val = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        crate::database::set_setting(conn, SETTING_PROTOCOL_PROXY_URL, val)?;
+    }
+    if let Some(v) = input.enabled {
+        crate::database::set_setting(
+            conn,
+            SETTING_PROTOCOL_ENABLED,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.fallback_to_browser {
+        crate::database::set_setting(
+            conn,
+            SETTING_PROTOCOL_FALLBACK_TO_BROWSER,
+            Some(if v { "true" } else { "false" }),
+        )?;
+    }
+    if let Some(v) = input.concurrency {
+        let clamped = v.clamp(1, 20);
+        crate::database::set_setting(
+            conn,
+            SETTING_PROTOCOL_CONCURRENCY,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(v) = input.request_timeout_sec {
+        let clamped = v.clamp(5, 60);
+        crate::database::set_setting(
+            conn,
+            SETTING_PROTOCOL_REQUEST_TIMEOUT_SEC,
+            Some(&clamped.to_string()),
+        )?;
+    }
+    if let Some(ref raw) = input.firefox_profile_root {
+        let trimmed = raw.trim();
+        let val = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        crate::database::set_setting(conn, SETTING_PROTOCOL_FIREFOX_PROFILE_ROOT, val)?;
+    }
+    get_protocol_settings(conn)
 }
 
 // ─── 自动化全局设置 (app_settings: automation.*) ──────────────────
@@ -3700,6 +4011,28 @@ fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, Strin
         family_role: row.get("family_role")?,
         family_member_count: row.get("family_member_count")?,
         membership_checked_at: row.get("membership_checked_at")?,
+        flow_credits: row.get("flow_credits")?,
+        flow_subscription_credits: row.get("flow_subscription_credits")?,
+        flow_topup_credits: row.get("flow_topup_credits")?,
+        flow_paygate_tier: row.get("flow_paygate_tier")?,
+        flow_sku: row.get("flow_sku")?,
+        flow_service_tier: row.get("flow_service_tier")?,
+        flow_refresh_time: row.get("flow_refresh_time")?,
+        flow_status: row.get("flow_status")?,
+        flow_error: row.get("flow_error")?,
+        flow_checked_at: row.get("flow_checked_at")?,
+        appeal_outcome: row.get("appeal_outcome")?,
+        appeal_mode: row.get("appeal_mode")?,
+        appeal_message: row.get("appeal_message")?,
+        appeal_checked_at: row.get("appeal_checked_at")?,
+        has_cookies: row.get::<_, Option<i64>>("has_cookies")?.unwrap_or(0) != 0,
+        cookie_count: row.get::<_, Option<i64>>("cookie_count")?.unwrap_or(0),
+        cookie_source: row.get("cookie_source")?,
+        cookie_status: row.get("cookie_status")?,
+        cookie_verified_email: row.get("cookie_verified_email")?,
+        cookie_source_path: row.get("cookie_source_path")?,
+        cookie_updated_at: row.get("cookie_updated_at")?,
+        cookie_verified_at: row.get("cookie_verified_at")?,
         manual_status_locked: row.get::<_, Option<i64>>("manual_status_locked")?.unwrap_or(0) != 0,
         last_checked_at: row.get("last_checked_at")?,
         last_error: row.get("last_error")?,
@@ -3735,9 +4068,22 @@ pub fn query_account_probes(
                p.colab_source, p.colab_error, p.colab_checked_at,
                p.browser_login_status, p.browser_login_checked_at,
                p.membership_plan, p.family_role, p.family_member_count, p.membership_checked_at,
+               p.flow_credits, p.flow_subscription_credits, p.flow_topup_credits,
+               p.flow_paygate_tier, p.flow_sku, p.flow_service_tier, p.flow_refresh_time,
+               p.flow_status, p.flow_error, p.flow_checked_at,
+               p.appeal_outcome, p.appeal_mode, p.appeal_message, p.appeal_checked_at,
+               CASE WHEN c.account_id IS NOT NULL AND TRIM(COALESCE(c.cookies_json, '')) != '' THEN 1 ELSE 0 END AS has_cookies,
+               COALESCE(c.cookie_count, 0) AS cookie_count,
+               c.source AS cookie_source,
+               c.status AS cookie_status,
+               c.verified_email AS cookie_verified_email,
+               c.source_path AS cookie_source_path,
+               c.updated_at AS cookie_updated_at,
+               c.last_verified_at AS cookie_verified_at,
                p.manual_status_locked, p.last_checked_at, p.last_error, p.updated_at
         FROM accounts a
         LEFT JOIN account_probes p ON p.account_id = a.id
+        LEFT JOIN account_cookies c ON c.account_id = a.id
         WHERE a.deleted_at IS NULL
     ";
 
@@ -4220,6 +4566,317 @@ pub fn save_account_colab_result(
         .map_err(|e| e.to_string())?;
     }
     get_account_probe_by_id(conn, account_id)
+}
+
+#[allow(dead_code)]
+pub fn save_account_flow_result(
+    conn: &Connection,
+    account_id: i64,
+    patch: &AccountFlowPatch,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    let has_error = patch
+        .flow_error
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if has_error && !patch.clear_credits_on_error {
+        conn.execute(
+            "UPDATE account_probes
+             SET flow_status = ?1,
+                 flow_error = ?2,
+                 flow_checked_at = ?3,
+                 last_checked_at = ?3,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?4",
+            params![
+                patch.flow_status,
+                patch.flow_error,
+                patch.flow_checked_at,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE account_probes
+             SET flow_credits = ?1,
+                 flow_subscription_credits = ?2,
+                 flow_topup_credits = ?3,
+                 flow_paygate_tier = ?4,
+                 flow_sku = ?5,
+                 flow_service_tier = ?6,
+                 flow_refresh_time = ?7,
+                 flow_status = ?8,
+                 flow_error = ?9,
+                 flow_checked_at = ?10,
+                 last_checked_at = ?10,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE account_id = ?11",
+            params![
+                patch.flow_credits,
+                patch.flow_subscription_credits,
+                patch.flow_topup_credits,
+                patch.flow_paygate_tier,
+                patch.flow_sku,
+                patch.flow_service_tier,
+                patch.flow_refresh_time,
+                patch.flow_status,
+                patch.flow_error,
+                patch.flow_checked_at,
+                account_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    get_account_probe_by_id(conn, account_id)
+}
+
+#[allow(dead_code)]
+pub fn save_account_appeal_result(
+    conn: &Connection,
+    account_id: i64,
+    patch: &AccountAppealPatch,
+) -> Result<AccountProbeView, String> {
+    ensure_account_probe_row(conn, account_id)?;
+    conn.execute(
+        "UPDATE account_probes
+         SET appeal_outcome = ?1,
+             appeal_mode = ?2,
+             appeal_message = ?3,
+             appeal_checked_at = ?4,
+             last_checked_at = ?4,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = ?5",
+        params![
+            patch.appeal_outcome,
+            patch.appeal_mode,
+            patch.appeal_message,
+            patch.appeal_checked_at,
+            account_id,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    get_account_probe_by_id(conn, account_id)
+}
+
+// ─── 账号会话 Cookie 存储 (account_cookies) ────────────────────────
+
+#[allow(dead_code)]
+fn ensure_active_account_exists(conn: &Connection, account_id: i64) -> Result<(), String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
+            [account_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists == 0 {
+        return Err("账号不存在或已删除".to_string());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn get_account_cookies(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Option<StoredAccountCookies>, String> {
+    conn.query_row(
+        "SELECT c.account_id, c.cookies_json, c.source, c.source_path, c.verified_email,
+                c.status, c.cookie_count, c.extracted_at, c.last_verified_at, c.updated_at
+         FROM account_cookies c
+         INNER JOIN accounts a ON a.id = c.account_id
+         WHERE c.account_id = ?1 AND a.deleted_at IS NULL",
+        [account_id],
+        |row| {
+            Ok(StoredAccountCookies {
+                account_id: row.get("account_id")?,
+                cookies_json: row.get("cookies_json")?,
+                source: row.get("source")?,
+                source_path: row.get("source_path")?,
+                verified_email: row.get("verified_email")?,
+                status: row.get("status")?,
+                cookie_count: row.get("cookie_count")?,
+                extracted_at: row.get("extracted_at")?,
+                last_verified_at: row.get("last_verified_at")?,
+                updated_at: row.get("updated_at")?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
+pub fn get_account_cookie_summary(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<AccountCookieSummary, String> {
+    ensure_active_account_exists(conn, account_id)?;
+    let row = conn
+        .query_row(
+            "SELECT account_id, cookies_json, source, source_path, verified_email,
+                    status, cookie_count, extracted_at, last_verified_at, updated_at
+             FROM account_cookies
+             WHERE account_id = ?1",
+            [account_id],
+            |r| {
+                let raw: Option<String> = r.get("cookies_json")?;
+                let has_cookies = raw
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                Ok(AccountCookieSummary {
+                    account_id: r.get("account_id")?,
+                    has_cookies,
+                    source: r.get("source")?,
+                    source_path: r.get("source_path")?,
+                    verified_email: r.get("verified_email")?,
+                    status: r.get("status")?,
+                    cookie_count: r.get("cookie_count")?,
+                    extracted_at: r.get("extracted_at")?,
+                    last_verified_at: r.get("last_verified_at")?,
+                    updated_at: r.get("updated_at")?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    Ok(row.unwrap_or_else(|| AccountCookieSummary::empty(account_id)))
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn save_account_cookies(
+    conn: &Connection,
+    account_id: i64,
+    cookies_json: &str,
+    cookie_count: i64,
+    source: &str,
+    source_path: Option<&str>,
+    verified_email: Option<&str>,
+    status: &str,
+    extracted_at: &str,
+) -> Result<AccountCookieSummary, String> {
+    ensure_active_account_exists(conn, account_id)?;
+    let clean_source = {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            "manual_import"
+        } else {
+            trimmed
+        }
+    };
+    let clean_status = {
+        let trimmed = status.trim();
+        if trimmed.is_empty() {
+            "unknown"
+        } else {
+            trimmed
+        }
+    };
+    let clean_source_path = source_path.map(str::trim).filter(|s| !s.is_empty());
+    let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
+    let clean_extracted_at = extracted_at.trim();
+
+    conn.execute(
+        "INSERT INTO account_cookies (
+             account_id, cookies_json, source, source_path, verified_email,
+             status, cookie_count, extracted_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)
+         ON CONFLICT(account_id) DO UPDATE SET
+             cookies_json = excluded.cookies_json,
+             source = excluded.source,
+             source_path = excluded.source_path,
+             verified_email = COALESCE(excluded.verified_email, account_cookies.verified_email),
+             status = excluded.status,
+             cookie_count = excluded.cookie_count,
+             extracted_at = excluded.extracted_at,
+             updated_at = CURRENT_TIMESTAMP",
+        params![
+            account_id,
+            cookies_json,
+            clean_source,
+            clean_source_path,
+            clean_verified_email,
+            clean_status,
+            cookie_count.max(0),
+            clean_extracted_at,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    get_account_cookie_summary(conn, account_id)
+}
+
+#[allow(dead_code)]
+pub fn update_account_cookie_status(
+    conn: &Connection,
+    account_id: i64,
+    status: &str,
+    verified_email: Option<&str>,
+    verified_at: &str,
+) -> Result<(), String> {
+    let clean_status = {
+        let trimmed = status.trim();
+        if trimmed.is_empty() {
+            "unknown"
+        } else {
+            trimmed
+        }
+    };
+    let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
+    let clean_verified_at = verified_at.trim();
+
+    conn.execute(
+        "UPDATE account_cookies
+         SET status = ?1,
+             verified_email = COALESCE(?2, verified_email),
+             last_verified_at = ?3,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = ?4",
+        params![
+            clean_status,
+            clean_verified_email,
+            clean_verified_at,
+            account_id,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn update_account_cookies_json_only(
+    conn: &Connection,
+    account_id: i64,
+    cookies_json: &str,
+    cookie_count: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE account_cookies
+         SET cookies_json = ?1,
+             cookie_count = ?2,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = ?3",
+        params![cookies_json, cookie_count.max(0), account_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM account_cookies WHERE account_id = ?1",
+        [account_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn set_account_manual_status_lock(
