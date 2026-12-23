@@ -1,15 +1,13 @@
 #![allow(dead_code)]
 
+pub mod appeal;
 pub mod client;
+pub mod colab;
 pub mod cookies;
+pub mod flow;
+pub mod membership;
 pub mod session;
 pub mod wiz;
-
-// Phase 1C 预留子模块：
-// pub mod appeal;
-// pub mod colab;
-// pub mod flow;
-// pub mod membership;
 
 use std::fmt;
 

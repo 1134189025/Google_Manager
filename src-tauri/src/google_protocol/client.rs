@@ -110,11 +110,26 @@ pub async fn test_proxy_connectivity(
     Ok((status, elapsed_ms))
 }
 
-/// 判断主机名是否为 `accounts.google.com`
+/// 判断主机名是否为 Google 登录域（`accounts.google.com` 及各国别域名 `accounts.google.<cc>` / `.co.<cc>` / `.com.<cc>`）
 pub fn is_accounts_google_host(host: &str) -> bool {
-    host.trim()
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case("accounts.google.com")
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "accounts.google.com" {
+        return true;
+    }
+    let Some(suffix) = lower.strip_prefix("accounts.google.") else {
+        return false;
+    };
+    let is_cc = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
+    if is_cc(suffix) {
+        return true;
+    }
+    if let Some(cc) = suffix.strip_prefix("co.") {
+        return is_cc(cc);
+    }
+    if let Some(cc) = suffix.strip_prefix("com.") {
+        return is_cc(cc);
+    }
+    false
 }
 
 /// 判断跳转后的 URL 是否属于 Google 安全重验（RAPT / challenge / interactive login）

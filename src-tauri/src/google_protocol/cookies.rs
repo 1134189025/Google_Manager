@@ -43,6 +43,25 @@ pub struct GoogleCookie {
     pub expires: Option<i64>,
 }
 
+impl From<crate::cdp::ExtractedCdpCookie> for GoogleCookie {
+    fn from(c: crate::cdp::ExtractedCdpCookie) -> Self {
+        Self {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+            expires: c.expires,
+        }
+    }
+}
+
+/// 将 CDP 抽取的 Cookie 列表转换为经清洗去重的 `GoogleCookie` 列表
+pub fn from_cdp_cookies(cookies: Vec<crate::cdp::ExtractedCdpCookie>) -> Vec<GoogleCookie> {
+    sanitize_and_dedupe_cookies(cookies.into_iter().map(GoogleCookie::from).collect())
+}
+
 /// 标准化域名：去除首尾空白、转小写、去除末尾点号，保留可选前导 `.`
 fn normalize_domain(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();

@@ -11,7 +11,7 @@ use reqwest::header::{ACCEPT, REFERER, USER_AGENT};
 
 use super::client::{build_protocol_client, is_accounts_google_host, read_body_limited};
 use super::cookies::GoogleCookieJar;
-use super::{ProtocolError, ProtocolRuntimeConfig, DEFAULT_DESKTOP_UA};
+use super::{ProtocolError, ProtocolRuntimeConfig};
 use crate::colab_probe::{parse_colab_response_text, ColabProbeResult};
 
 const COLAB_CCU_BASE_URL: &str = "https://colab.research.google.com/tun/m/ccu-info";
@@ -21,7 +21,7 @@ const COLAB_RESPONSE_LIMIT_BYTES: usize = 512 * 1024;
 /// 构造带 `authuser` 参数的 Colab CCU 探测地址
 fn build_colab_ccu_url(target_email: Option<&str>) -> Result<String, ProtocolError> {
     let mut parsed = url::Url::parse(COLAB_CCU_BASE_URL)
-        .map_err(|e| ProtocolError::Protocol(format!("构造 Colab 探测地址失败: {}", e)))?;
+        .map_err(|e| ProtocolError::Parse(format!("构造 Colab 探测地址失败: {}", e)))?;
     let authuser = target_email
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -50,11 +50,7 @@ pub async fn probe_colab_ccu(
 ) -> Result<ColabProbeResult, ProtocolError> {
     let endpoint = build_colab_ccu_url(target_email)?;
     let client = build_protocol_client(jar, config)?;
-    let ua = if config.user_agent.trim().is_empty() {
-        DEFAULT_DESKTOP_UA
-    } else {
-        config.user_agent.trim()
-    };
+    let ua = config.effective_user_agent();
 
     let resp = client
         .get(&endpoint)
@@ -67,7 +63,7 @@ pub async fn probe_colab_ccu(
         .map_err(|e| ProtocolError::Network(format!("请求 Colab CCU 接口失败: {}", e)))?;
 
     let final_url = resp.url().clone();
-    if is_accounts_google_host(final_url.host_str()) {
+    if final_url.host_str().is_some_and(is_accounts_google_host) {
         return Err(ProtocolError::Unauthenticated(
             "Google 网页登录态未生效或已过期（Colab 跳转至登录页）".to_string(),
         ));
@@ -97,9 +93,12 @@ pub async fn probe_colab_ccu(
                 ))
             }
         }
-        code => Err(ProtocolError::HttpStatus {
-            status: code,
-            message: format!("Colab CCU 接口返回异常状态码 HTTP {}", code),
-        }),
+        429 => Err(ProtocolError::RateLimited(
+            "Colab CCU 接口触发限流（HTTP 429），请稍后重试".to_string(),
+        )),
+        code => Err(ProtocolError::Network(format!(
+            "Colab CCU 接口返回异常状态码 HTTP {}",
+            code
+        ))),
     }
 }

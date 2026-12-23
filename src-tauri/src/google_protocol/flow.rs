@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::client::{build_protocol_client, build_sapisid_auth_header, read_body_limited};
 use super::cookies::GoogleCookieJar;
-use super::{ProtocolError, ProtocolRuntimeConfig, DEFAULT_DESKTOP_UA};
+use super::{ProtocolError, ProtocolRuntimeConfig};
 
 pub const DEFAULT_FLOW_FRONTEND_API_KEY: &str = "AIzaSyDSjGxWlo68HcGt6mbaIq9YbkKhFQnt3sk";
 const FLOW_CREDITS_BASE_URL: &str = "https://aisandbox-pa.clients6.google.com/v1/credits";
@@ -150,7 +150,7 @@ async fn refresh_flow_frontend_api_key(client: &reqwest::Client, ua: &str) -> Op
 
 fn build_flow_credits_url(api_key: &str) -> Result<String, ProtocolError> {
     let mut parsed = url::Url::parse(FLOW_CREDITS_BASE_URL)
-        .map_err(|e| ProtocolError::Protocol(format!("构造 Flow 积分地址失败: {}", e)))?;
+        .map_err(|e| ProtocolError::Parse(format!("构造 Flow 积分地址失败: {}", e)))?;
     parsed.query_pairs_mut().append_pair("key", api_key);
     Ok(parsed.to_string())
 }
@@ -279,11 +279,7 @@ pub async fn probe_flow_credits(
     }
 
     let client = build_protocol_client(jar, config)?;
-    let ua = if config.user_agent.trim().is_empty() {
-        DEFAULT_DESKTOP_UA
-    } else {
-        config.user_agent.trim()
-    };
+    let ua = config.effective_user_agent();
 
     let api_key = get_cached_flow_api_key();
     let (mut status, mut body) =
@@ -307,18 +303,21 @@ pub async fn probe_flow_credits(
         ));
     }
 
+    if status == 429 {
+        return Err(ProtocolError::RateLimited(
+            "Flow 积分接口触发限流（HTTP 429），请稍后重试".to_string(),
+        ));
+    }
+
     if status == 200 {
         let checked_at = Utc::now().to_rfc3339();
         return parse_flow_credits_json(&body, &checked_at);
     }
 
     let excerpt = excerpt_body(&body, 180);
-    Err(ProtocolError::HttpStatus {
-        status,
-        message: if excerpt.is_empty() {
-            format!("Flow 积分接口返回 HTTP {}", status)
-        } else {
-            format!("Flow 积分接口返回 HTTP {}: {}", status, excerpt)
-        },
-    })
+    Err(ProtocolError::Network(if excerpt.is_empty() {
+        format!("Flow 积分接口返回 HTTP {}", status)
+    } else {
+        format!("Flow 积分接口返回 HTTP {}: {}", status, excerpt)
+    }))
 }

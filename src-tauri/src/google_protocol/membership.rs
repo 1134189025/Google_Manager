@@ -18,7 +18,7 @@ use super::client::{
     build_protocol_client, is_accounts_google_host, is_reauth_url, read_body_limited,
 };
 use super::cookies::GoogleCookieJar;
-use super::{ProtocolError, ProtocolRuntimeConfig, DEFAULT_DESKTOP_UA};
+use super::{ProtocolError, ProtocolRuntimeConfig};
 use crate::browser_probe::{
     canonicalize_google_email, is_google_passive_auth_url, is_interactive_google_login_url,
 };
@@ -199,7 +199,7 @@ const SOFT_NAV_MARKERS: &[&str] = &[
 
 fn build_authuser_url(base: &str, target_email: &str) -> Result<String, ProtocolError> {
     let mut parsed = url::Url::parse(base)
-        .map_err(|e| ProtocolError::Protocol(format!("构造探测地址失败: {}", e)))?;
+        .map_err(|e| ProtocolError::Parse(format!("构造探测地址失败: {}", e)))?;
     let trimmed = target_email.trim();
     parsed.query_pairs_mut().append_pair("hl", "en");
     if !trimmed.is_empty() {
@@ -210,7 +210,7 @@ fn build_authuser_url(base: &str, target_email: &str) -> Result<String, Protocol
 
 fn check_navigation_auth(final_url: &url::Url, scene: &str) -> Result<(), ProtocolError> {
     let raw = final_url.as_str();
-    if is_reauth_url(raw) {
+    if is_reauth_url(final_url) {
         return Err(ProtocolError::ReauthRequired(format!(
             "{}触发 Google 安全重验 (RAPT/Challenge)",
             scene
@@ -218,7 +218,7 @@ fn check_navigation_auth(final_url: &url::Url, scene: &str) -> Result<(), Protoc
     }
     let interactive = is_interactive_google_login_url(raw);
     let on_accounts_non_passive =
-        is_accounts_google_host(final_url.host_str()) && !is_google_passive_auth_url(raw);
+        final_url.host_str().is_some_and(is_accounts_google_host) && !is_google_passive_auth_url(raw);
     if interactive || on_accounts_non_passive {
         return Err(ProtocolError::Unauthenticated(format!(
             "Google 网页登录态已失效，{}时跳转至登录页",
@@ -804,6 +804,8 @@ fn resolve_scoped_family_member_url(
         .find(|(k, v)| k.eq_ignore_ascii_case("authuser") && !v.trim().is_empty())
         .map(|(_, v)| v.into_owned());
 
+    let resolved_has_user_prefix = extract_user_prefix(&resolved).is_some();
+
     {
         let mut qp = resolved.query_pairs_mut();
         qp.clear();
@@ -816,7 +818,7 @@ fn resolve_scoped_family_member_url(
         if !has_authuser {
             if let Some(au) = base_authuser {
                 qp.append_pair("authuser", &au);
-            } else if extract_user_prefix(&resolved).is_none() && !target_email.trim().is_empty() {
+            } else if !resolved_has_user_prefix && !target_email.trim().is_empty() {
                 qp.append_pair("authuser", target_email.trim());
             }
         }
@@ -1494,25 +1496,26 @@ pub async fn probe_membership(
     let checked_at = Utc::now().to_rfc3339();
     let trimmed_email = target_email.trim();
     if trimmed_email.is_empty() {
-        return Err(ProtocolError::Protocol("目标账号邮箱不能为空".to_string()));
+        return Err(ProtocolError::Parse("目标账号邮箱不能为空".to_string()));
     }
 
     let client = build_protocol_client(jar, config)?;
-    let ua = if config.user_agent.trim().is_empty() {
-        DEFAULT_DESKTOP_UA
-    } else {
-        config.user_agent.trim()
-    };
+    let ua = config.effective_user_agent();
 
     // Step 1: GET https://myaccount.google.com/family/details?hl=en&authuser=<email>
     let family_url = build_authuser_url(FAMILY_DETAILS_BASE_URL, trimmed_email)?;
     let (final_family_url, status, family_html) =
         fetch_html_page(&client, ua, &family_url, "访问 Google 家庭组详情页").await?;
+    if status == 429 {
+        return Err(ProtocolError::RateLimited(
+            "Google 家庭组页面触发限流（HTTP 429），请稍后重试".to_string(),
+        ));
+    }
     if status != 200 {
-        return Err(ProtocolError::HttpStatus {
-            status,
-            message: format!("Google 家庭组页面返回异常状态码 HTTP {}", status),
-        });
+        return Err(ProtocolError::Network(format!(
+            "Google 家庭组页面返回异常状态码 HTTP {}",
+            status
+        )));
     }
 
     // Step 2: 提取 AF_initDataCallback JSON 树并收集成员

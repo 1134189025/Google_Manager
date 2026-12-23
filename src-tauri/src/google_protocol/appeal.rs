@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::client::{build_protocol_client, is_accounts_google_host, read_body_limited};
 use super::cookies::GoogleCookieJar;
-use super::wiz::{WizBatchFrame, WizSession};
-use super::{ProtocolError, ProtocolRuntimeConfig, DEFAULT_DESKTOP_UA};
+use super::wiz::WizSession;
+use super::{ProtocolError, ProtocolRuntimeConfig};
 
 pub const DEFAULT_APPEAL_PAGE_URL: &str = "https://antigravity.google.com/appeal";
 pub const DEFAULT_APPEAL_BATCH_URL: &str =
@@ -69,10 +69,6 @@ fn parse_wiz_first_int(raw: &str) -> Option<i64> {
     first.as_f64().map(|f| f as i64)
 }
 
-fn find_frame<'a>(frames: &'a [WizBatchFrame], rpc_id: &str) -> Option<&'a WizBatchFrame> {
-    frames.iter().find(|f| f.rpc_id == rpc_id)
-}
-
 /// 通路 A：执行官网申诉 Wiz RPC（`bootstrap /appeal` -> `x1XYxc` -> `UA1Goc`）
 async fn submit_appeal_rpc(
     jar: Arc<GoogleCookieJar>,
@@ -89,16 +85,17 @@ async fn submit_appeal_rpc(
     // Step 1: x1XYxc 查询申诉前置状态（失败静默忽略，继续提交 UA1Goc）
     let mut status_before = String::new();
     if let Ok(frames) = session
-        .exec_batch(
+        .exec_wiz_batch(
             DEFAULT_APPEAL_BATCH_URL,
             "/appeal",
+            "https://antigravity.google.com",
             DEFAULT_APPEAL_PAGE_URL,
             None,
             &[("x1XYxc", "[]")],
         )
         .await
     {
-        if let Some(frame) = find_frame(&frames, "x1XYxc") {
+        if let Some(frame) = frames.get("x1XYxc") {
             status_before = frame.raw_inner.trim().to_string();
         }
     }
@@ -115,16 +112,17 @@ async fn submit_appeal_rpc(
             return Err((
                 "family_restricted".to_string(),
                 msg.clone(),
-                ProtocolError::Protocol(msg),
+                ProtocolError::Parse(msg),
             ));
         }
     }
 
     // Step 2: UA1Goc 提交解封申请
     let submit_frames = session
-        .exec_batch(
+        .exec_wiz_batch(
             DEFAULT_APPEAL_BATCH_URL,
             "/appeal",
+            "https://antigravity.google.com",
             DEFAULT_APPEAL_PAGE_URL,
             None,
             &[("UA1Goc", "[1]")],
@@ -132,22 +130,20 @@ async fn submit_appeal_rpc(
         .await
         .map_err(|e| ("failed".to_string(), e.to_string(), e))?;
 
-    let Some(frame) = find_frame(&submit_frames, "UA1Goc") else {
+    let Some(frame) = submit_frames.get("UA1Goc") else {
         let msg = "官网申诉接口未返回 UA1Goc 响应帧".to_string();
         return Err(("failed".to_string(), msg.clone(), ProtocolError::Parse(msg)));
     };
 
     let submit_resp = frame.raw_inner.trim().to_string();
-    if let Some(err_detail) = frame.error_detail.as_deref() {
-        let trimmed_err = err_detail.trim();
-        if !trimmed_err.is_empty() && submit_resp.is_empty() {
-            let msg = format!("官网申诉接口返回错误: {}", trimmed_err);
-            return Err((
-                "failed".to_string(),
-                msg.clone(),
-                ProtocolError::Protocol(msg),
-            ));
-        }
+    let trimmed_err = frame.error_detail.trim();
+    if !trimmed_err.is_empty() && submit_resp.is_empty() {
+        let msg = format!("官网申诉接口返回错误: {}", trimmed_err);
+        return Err((
+            "failed".to_string(),
+            msg.clone(),
+            ProtocolError::Parse(msg),
+        ));
     }
 
     if let Some(code) = parse_wiz_first_int(&submit_resp) {
@@ -635,11 +631,7 @@ async fn submit_appeal_form(
     config: &ProtocolRuntimeConfig,
 ) -> Result<(bool, String), ProtocolError> {
     let client = build_protocol_client(jar, config)?;
-    let ua = if config.user_agent.trim().is_empty() {
-        DEFAULT_DESKTOP_UA
-    } else {
-        config.user_agent.trim()
-    };
+    let ua = config.effective_user_agent();
 
     // Step 1: GET viewform 页面
     let resp = client
@@ -660,18 +652,23 @@ async fn submit_appeal_form(
         .map_err(|e| ProtocolError::Network(format!("访问 Google 解封表单失败: {}", e)))?;
 
     let final_page_url = resp.url().clone();
-    if is_accounts_google_host(final_page_url.host_str()) {
+    if final_page_url.host_str().is_some_and(is_accounts_google_host) {
         return Err(ProtocolError::Unauthenticated(
             "网页登录态已失效，打开 Google 解封表单时跳转登录".to_string(),
         ));
     }
 
     let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(ProtocolError::RateLimited(
+            "打开 Google 解封表单触发限流（HTTP 429）".to_string(),
+        ));
+    }
     if status != 200 {
-        return Err(ProtocolError::HttpStatus {
-            status,
-            message: format!("打开 Google 解封表单返回 HTTP {}", status),
-        });
+        return Err(ProtocolError::Network(format!(
+            "打开 Google 解封表单返回 HTTP {}",
+            status
+        )));
     }
 
     let page_html = read_body_limited(resp, FORM_VIEW_LIMIT_BYTES).await?;
@@ -773,7 +770,7 @@ async fn submit_appeal_form(
         .map_err(|e| ProtocolError::Network(format!("提交 Google 解封表单网络失败: {}", e)))?;
 
     let post_final_url = post_resp.url().clone();
-    if is_accounts_google_host(post_final_url.host_str()) {
+    if post_final_url.host_str().is_some_and(is_accounts_google_host) {
         return Err(ProtocolError::Unauthenticated(
             "网页登录态已失效，提交解封表单时跳转登录".to_string(),
         ));
@@ -781,11 +778,16 @@ async fn submit_appeal_form(
 
     let post_status = post_resp.status().as_u16();
     let post_html = read_body_limited(post_resp, FORM_SUBMIT_LIMIT_BYTES).await?;
+    if post_status == 429 {
+        return Err(ProtocolError::RateLimited(
+            "提交 Google 解封表单触发限流（HTTP 429）".to_string(),
+        ));
+    }
     if post_status != 200 {
-        return Err(ProtocolError::HttpStatus {
-            status: post_status,
-            message: format!("提交 Google 解封表单返回 HTTP {}", post_status),
-        });
+        return Err(ProtocolError::Network(format!(
+            "提交 Google 解封表单返回 HTTP {}",
+            post_status
+        )));
     }
     if is_google_form_already_submitted_html(&post_html) {
         return Ok((true, "解封表单此前已提交（无需重复）".to_string()));
@@ -900,5 +902,5 @@ pub async fn submit_antigravity_appeal(
         return Ok(result);
     }
 
-    Err(first_err.unwrap_or_else(|| ProtocolError::Protocol(result.summary_outcome)))
+    Err(first_err.unwrap_or_else(|| ProtocolError::Network(result.summary_outcome)))
 }
