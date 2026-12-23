@@ -1,12 +1,12 @@
-//! 浏览器自动化并发调度中心
+//! 浏览器与纯协议自动化并发调度中心
 //!
-//! - 统一调度四种任务模式：`login_only` / `full_probe` / `probe_fast_oauth` / `rotate_security`
+//! - 统一调度六种任务模式：`login_only` / `full_probe` / `probe_fast_oauth` / `rotate_security` / `protocol_probe` / `protocol_appeal`
 //! - 严格遵循锁纪律：所有 `Database` Mutex 读写均在独立短块内完成，绝不跨 `.await` 持锁
 //! - 支持多账号并发 worker、错峰启动、项间随机抖动节流、暂停/恢复/停止、单账号跳过、窗口聚焦、人工卡点自动扫描续跑与连续风控熔断器
 //! - 实时向前端发射 `automation-job-updated` / `automation-item-updated` / `automation-human-required` 三类事件
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +23,8 @@ use crate::account_probe::{
 };
 use crate::ai_quota::{self, AiOAuthManager};
 use crate::assets_db::{
-    self, AccountColabPatch, AccountMembershipPatch, AccountProbeView,
+    self, AccountAppealPatch, AccountColabPatch, AccountFlowPatch, AccountMembershipPatch,
+    AccountProbeView,
 };
 use crate::browser;
 use crate::browser_probe::{self, BrowserProbeCoordinator, verify_google_session_on_cdp};
@@ -32,6 +33,9 @@ use crate::colab_probe;
 use crate::database::{self, Account, Database};
 use crate::google_auto_login::{
     self, GoogleLoginCredentials, HumanTakeoverInfo, LoginControl, LoginGoal,
+};
+use crate::google_protocol::{
+    self, ProtocolError, ProtocolRuntimeConfig, cookies::GoogleCookieJar,
 };
 use crate::membership_probe;
 use crate::security_rotate_password::{self, SecurityRotateStepOutcome};
@@ -49,7 +53,7 @@ pub const EVENT_AUTOMATION_HUMAN_REQUIRED: &str = "automation-human-required";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartAutomationJobRequest {
-    pub mode: String, // "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security"
+    pub mode: String, // "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security" | "protocol_probe" | "protocol_appeal"
     #[serde(default)]
     pub account_ids: Option<Vec<i64>>,
     #[serde(default)]
@@ -76,13 +80,19 @@ pub struct StartAutomationJobRequest {
     pub password_length: Option<u32>, // 12..=32，默认 16
     #[serde(default)]
     pub circuit_breaker_threshold: Option<u32>, // 连续风控熔断阈值，默认 4；0 表示关闭
+    #[serde(default)]
+    pub appeal_mode: Option<String>, // "both" | "appeal" | "form"，默认 "both"
+    #[serde(default)]
+    pub enable_flow_probe: Option<bool>, // 默认 true
+    #[serde(default)]
+    pub allow_browser_fallback: Option<bool>, // None 时读取 protocol.fallback_to_browser
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutomationItemSnapshot {
     pub account_id: i64,
     pub email: String,
-    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "oauth" | "probing_antigravity" | "probing_membership" | "probing_colab" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
+    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "oauth" | "verifying_cookie" | "probing_antigravity" | "probing_membership" | "probing_colab" | "probing_flow" | "appealing" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
     pub step: String,
     pub message: Option<String>,
     pub human_reason: Option<String>,
@@ -152,6 +162,11 @@ struct EffectiveJobConfig {
     custom_password: Option<String>,
     password_length: usize,
     circuit_breaker_threshold: usize,
+    appeal_mode: String,
+    enable_flow_probe: bool,
+    protocol_enabled: bool,
+    protocol_fallback_to_browser: bool,
+    protocol_runtime: ProtocolRuntimeConfig,
 }
 
 impl std::fmt::Debug for EffectiveJobConfig {
@@ -177,6 +192,14 @@ impl std::fmt::Debug for EffectiveJobConfig {
             )
             .field("password_length", &self.password_length)
             .field("circuit_breaker_threshold", &self.circuit_breaker_threshold)
+            .field("appeal_mode", &self.appeal_mode)
+            .field("enable_flow_probe", &self.enable_flow_probe)
+            .field("protocol_enabled", &self.protocol_enabled)
+            .field(
+                "protocol_fallback_to_browser",
+                &self.protocol_fallback_to_browser,
+            )
+            .field("protocol_runtime", &self.protocol_runtime)
             .finish()
     }
 }
@@ -238,10 +261,15 @@ impl BrowserAutomationManager {
         let mode = request.mode.trim().to_ascii_lowercase();
         if !matches!(
             mode.as_str(),
-            "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security"
+            "login_only"
+                | "full_probe"
+                | "probe_fast_oauth"
+                | "rotate_security"
+                | "protocol_probe"
+                | "protocol_appeal"
         ) {
             return Err(format!(
-                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth / rotate_security）",
+                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth / rotate_security / protocol_probe / protocol_appeal）",
                 request.mode
             ));
         }
@@ -260,13 +288,41 @@ impl BrowserAutomationManager {
             let db = app.state::<Database>();
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             let saved = assets_db::get_automation_settings(&conn)?;
+            let protocol_settings = assets_db::get_protocol_settings(&conn)?;
             let target_accounts = resolve_target_accounts(&conn, request.account_ids.as_deref())?;
             if target_accounts.is_empty() {
                 return Err("没有可执行的账号".to_string());
             }
-            if mode == "full_probe" && !ai_quota::get_gemini_oauth_config(&conn).configured {
+            let is_pure_protocol_mode = matches!(mode.as_str(), "protocol_probe" | "protocol_appeal");
+            let protocol_fallback_to_browser = request
+                .allow_browser_fallback
+                .unwrap_or(protocol_settings.fallback_to_browser);
+            if mode == "full_probe"
+                && protocol_fallback_to_browser
+                && !ai_quota::get_gemini_oauth_config(&conn).configured
+            {
                 return Err("未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试".to_string());
             }
+
+            let appeal_mode = match request
+                .appeal_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("both")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "appeal" | "rpc" | "page" => "appeal".to_string(),
+                "form" | "docs" => "form".to_string(),
+                "both" => "both".to_string(),
+                other => {
+                    return Err(format!(
+                        "不支持的申诉模式：{}（仅允许 both / appeal / form）",
+                        other
+                    ));
+                }
+            };
 
             let rotate_password = request.rotate_password.unwrap_or(true);
             let rotate_totp = request.rotate_totp.unwrap_or(true);
@@ -301,13 +357,26 @@ impl BrowserAutomationManager {
 
             let password_length = request.password_length.unwrap_or(16).clamp(12, 32) as usize;
             let circuit_breaker_threshold = request.circuit_breaker_threshold.unwrap_or(4) as usize;
+            let concurrency = if is_pure_protocol_mode {
+                request
+                    .concurrency
+                    .unwrap_or(protocol_settings.concurrency)
+                    .clamp(1, 20)
+            } else {
+                request
+                    .concurrency
+                    .unwrap_or(saved.concurrency)
+                    .clamp(1, 8)
+            };
+            let protocol_runtime = ProtocolRuntimeConfig {
+                proxy_url: protocol_settings.proxy_url.clone(),
+                timeout_secs: protocol_settings.request_timeout_sec.clamp(5, 60),
+                user_agent: None,
+            };
 
             let effective = EffectiveJobConfig {
                 mode: mode.clone(),
-                concurrency: request
-                    .concurrency
-                    .unwrap_or(saved.concurrency)
-                    .clamp(1, 8),
+                concurrency,
                 stagger_ms: saved.stagger_ms,
                 item_delay_ms: saved.item_delay_ms,
                 human_timeout_sec: saved.human_timeout_sec,
@@ -331,6 +400,11 @@ impl BrowserAutomationManager {
                 custom_password: validated_custom_password,
                 password_length,
                 circuit_breaker_threshold,
+                appeal_mode,
+                enable_flow_probe: request.enable_flow_probe.unwrap_or(true),
+                protocol_enabled: protocol_settings.enabled,
+                protocol_fallback_to_browser,
+                protocol_runtime,
             };
             Ok((effective, target_accounts))
         })();
@@ -639,12 +713,19 @@ fn is_running_item_status(status: &str) -> bool {
             | "logging_in"
             | "resuming"
             | "oauth"
+            | "verifying_cookie"
             | "probing_antigravity"
             | "probing_membership"
             | "probing_colab"
+            | "probing_flow"
+            | "appealing"
             | "rotating_password"
             | "rotating_totp"
     )
+}
+
+fn is_non_browser_mode(mode: &str) -> bool {
+    matches!(mode, "probe_fast_oauth" | "protocol_probe" | "protocol_appeal")
 }
 
 fn current_breaker_epoch(inner: &AutomationInner) -> usize {
@@ -961,8 +1042,8 @@ async fn run_scheduler_loop(
                     break;
                 }
 
-                // 人工待处理上限门控（仅浏览器模式生效）
-                if config_w.mode != "probe_fast_oauth" {
+                // 人工待处理上限门控（仅浏览器模式生效，纯协议/纯 OAuth 模式不受限制）
+                if !is_non_browser_mode(&config_w.mode) {
                     let mut paused_during_wait = false;
                     while current_waiting_human_count(&inner_w, &job_id_w)
                         >= config_w.max_waiting_human as usize
@@ -1005,7 +1086,7 @@ async fn run_scheduler_loop(
                 if inner_w.paused.load(Ordering::SeqCst) {
                     continue;
                 }
-                if config_w.mode != "probe_fast_oauth"
+                if !is_non_browser_mode(&config_w.mode)
                     && current_waiting_human_count(&inner_w, &job_id_w)
                         >= config_w.max_waiting_human as usize
                 {
@@ -1157,6 +1238,244 @@ fn save_login_status_short_lock(
             let _ = assets_db::save_account_browser_login_status(&conn, account_id, status, &now);
         }
     }
+}
+
+/// 短锁更新账号 Cookie 状态（核对邮箱未变，不跨 await 持锁）
+fn update_cookie_status_short_lock(
+    db: &Database,
+    account_id: i64,
+    expected_email: &str,
+    status: &str,
+    verified_email: Option<&str>,
+) {
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = db.0.lock() {
+        if assets_db::verify_account_email_unchanged(&conn, account_id, expected_email)
+            .unwrap_or(false)
+        {
+            let _ = assets_db::update_account_cookie_status(
+                &conn,
+                account_id,
+                status,
+                verified_email,
+                &now,
+            );
+        }
+    }
+}
+
+/// 将 `ProtocolError` 映射为 `account_cookies.status`、人工原因与浏览器登录态同步值
+fn classify_protocol_session_error(
+    err: &ProtocolError,
+) -> (Option<&'static str>, Option<&'static str>, Option<&'static str>) {
+    match err {
+        ProtocolError::Unauthenticated(_) => (
+            Some("expired"),
+            Some("cookie_expired"),
+            Some("not_logged_in"),
+        ),
+        ProtocolError::AccountMismatch(_) => {
+            (Some("mismatch"), Some("cookie_mismatch"), Some("mismatch"))
+        }
+        ProtocolError::ReauthRequired(_) => (
+            Some("reauth_required"),
+            Some("reauth_required"),
+            Some("needs_human"),
+        ),
+        ProtocolError::NoCookies(_) => (Some("expired"), Some("cookie_missing"), None),
+        ProtocolError::RateLimited(_) | ProtocolError::Network(_) | ProtocolError::Parse(_) => {
+            (None, None, None)
+        }
+    }
+}
+
+/// 从打开的 CDP 会话中抽取 Google 域 Cookie 并自动沉淀到本地 `account_cookies` 表
+///
+/// 若抽取结果不含有效关键认证 Cookie，直接返回提示错误且不覆盖已有有效 Cookie。
+async fn extract_and_save_cookies_from_cdp(
+    cdp: &CdpClient,
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    verified_email: Option<&str>,
+) -> Result<usize, String> {
+    let raw_cdp_cookies = cdp.get_google_cookies().await?;
+    let cookies = google_protocol::cookies::from_cdp_cookies(raw_cdp_cookies);
+    if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
+        return Err("浏览器中未检测到有效的 Google 登录认证 Cookie，已保留原有记录".to_string());
+    }
+    let count = cookies.len();
+    let json = serde_json::to_string(&cookies)
+        .map_err(|e| format!("序列化 Google Cookie 失败：{}", e))?;
+    let now = Utc::now().to_rfc3339();
+    let verified = verified_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some(email));
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
+        return Err("沉淀 Cookie 时该账号邮箱已变更或已删除，已跳过写入".to_string());
+    }
+    assets_db::save_account_cookies(
+        &conn,
+        account_id,
+        &json,
+        count as i64,
+        "cdp_extract",
+        None,
+        verified,
+        "valid",
+        &now,
+    )?;
+    Ok(count)
+}
+
+/// 在自动化任务成功节点尝试沉淀浏览器 Cookie：仅写条目日志，绝不让主流程失败
+async fn try_extract_cookies_with_log(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    cdp: &CdpClient,
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    verified_email: Option<&str>,
+    stage_label: &str,
+) {
+    let log_line = match extract_and_save_cookies_from_cdp(
+        cdp,
+        db,
+        account_id,
+        email,
+        verified_email,
+    )
+    .await
+    {
+        Ok(count) => format!("{}：已自动沉淀 {} 条 Google 会话 Cookie", stage_label, count),
+        Err(err) => format!("{}：自动沉淀 Cookie 未写入（{}）", stage_label, err),
+    };
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        false,
+        |it| {
+            push_item_log(it, &log_line);
+        },
+    );
+}
+
+/// 短锁读取账号已沉淀 Cookie（若 JSON 为空但存在 `source_path` 则尝试读取 Firefox `cookies.sqlite`），
+/// 校验包含有效 Google 认证 Cookie 后构造 `Arc<GoogleCookieJar>`。
+fn load_protocol_jar_for_account(db: &Database, account_id: i64) -> Option<Arc<GoogleCookieJar>> {
+    let stored = {
+        let conn = db.0.lock().ok()?;
+        assets_db::get_account_cookies(&conn, account_id).ok()?
+    }?;
+
+    let mut cookies: Vec<google_protocol::cookies::GoogleCookie> =
+        if !stored.cookies_json.trim().is_empty() {
+            serde_json::from_str(&stored.cookies_json).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+    if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
+        if let Some(ref src_path) = stored.source_path {
+            let trimmed = src_path.trim();
+            if !trimmed.is_empty() {
+                if let Ok(ff_cookies) =
+                    google_protocol::cookies::read_firefox_profile_cookies(Path::new(trimmed))
+                {
+                    if google_protocol::cookies::has_valid_google_auth_cookies(&ff_cookies) {
+                        cookies = ff_cookies;
+                    }
+                }
+            }
+        }
+    }
+
+    if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
+        return None;
+    }
+
+    Some(Arc::new(GoogleCookieJar::new(cookies)))
+}
+
+/// 若协议请求期间通过 `Set-Cookie` 更新了 CookieJar，短锁核对邮箱未变后回写 JSON
+fn persist_dirty_protocol_jar(
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    jar: &GoogleCookieJar,
+) {
+    if !jar.is_dirty() {
+        return;
+    }
+    let snapshot = jar.snapshot();
+    if !google_protocol::cookies::has_valid_google_auth_cookies(&snapshot) {
+        return;
+    }
+    let Ok(json) = serde_json::to_string(&snapshot) else {
+        return;
+    };
+    if let Ok(conn) = db.0.lock() {
+        if assets_db::verify_account_email_unchanged(&conn, account_id, email).unwrap_or(false) {
+            let _ = assets_db::update_account_cookies_json_only(
+                &conn,
+                account_id,
+                &json,
+                snapshot.len() as i64,
+            );
+        }
+    }
+}
+
+/// 短锁将纯协议 Flow 积分探测结果写入 `account_probes`（核对邮箱未变）
+fn persist_flow_probe_short_lock(
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    patch: &AccountFlowPatch,
+) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
+        return Err("检测期间该账号邮箱已变更或已删除".to_string());
+    }
+    assets_db::save_account_flow_result(&conn, account_id, patch).map(|_| ())
+}
+
+/// 短锁将纯协议会员/家庭组探测结果写入 `account_probes`（核对邮箱未变）
+fn persist_membership_probe_short_lock(
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    patch: &AccountMembershipPatch,
+) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
+        return Err("检测期间该账号邮箱已变更或已删除".to_string());
+    }
+    assets_db::save_account_membership_result(&conn, account_id, patch).map(|_| ())
+}
+
+/// 短锁将纯协议申诉结果写入 `account_probes`（核对邮箱未变）
+fn persist_appeal_result_short_lock(
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    patch: &AccountAppealPatch,
+) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
+        return Err("申诉期间该账号邮箱已变更或已删除".to_string());
+    }
+    assets_db::save_account_appeal_result(&conn, account_id, patch).map(|_| ())
 }
 
 async fn execute_automation_item(
@@ -1434,6 +1753,41 @@ async fn execute_automation_item(
                 &creds,
                 effective_browser.as_deref(),
                 &profiles_root,
+                &control,
+                &skip_requested,
+            )
+            .await;
+        }
+        "protocol_probe" => {
+            execute_protocol_probe(
+                app,
+                inner,
+                job_id,
+                config,
+                &db,
+                account_id,
+                &email,
+                &old_status,
+                prev_antigravity_status.as_deref(),
+                gemini_tokens_opt,
+                gemini_override.as_ref(),
+                colab_tokens_opt,
+                colab_override.as_ref(),
+                &control,
+                &skip_requested,
+            )
+            .await;
+        }
+        "protocol_appeal" => {
+            execute_protocol_appeal(
+                app,
+                inner,
+                job_id,
+                config,
+                &db,
+                account_id,
+                &email,
+                &old_status,
                 &control,
                 &skip_requested,
             )
@@ -1910,6 +2264,118 @@ async fn execute_login_only(
         return;
     }
 
+    // ─── 纯协议验活短路：已开启协议加速且勾选跳过已登录时，优先免开浏览器验活 ────
+    if config.protocol_enabled && config.skip_already_logged_in {
+        if let Some(jar) = load_protocol_jar_for_account(db, account_id) {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "verifying_cookie".to_string();
+                    it.step = "verifying_cookie".to_string();
+                    it.message = Some("正在通过纯协议校验已保存的 Google 会话 Cookie...".to_string());
+                    push_item_log(it, "已命中本地 Cookie，开始纯协议验活");
+                },
+            );
+
+            match google_protocol::session::verify_google_session(
+                Arc::clone(&jar),
+                email,
+                &config.protocol_runtime,
+            )
+            .await
+            {
+                Ok(res) => {
+                    let verified = res.verified_email.as_deref().or(Some(email));
+                    update_cookie_status_short_lock(db, account_id, email, "valid", verified);
+                    save_login_status_short_lock(db, account_id, email, "logged_in");
+                    persist_dirty_protocol_jar(db, account_id, email, &jar);
+                    let (probe, account, status_synced) =
+                        read_final_account_and_probe(db, account_id, old_status);
+                    let finished_at = Utc::now().to_rfc3339();
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        probe,
+                        account,
+                        status_synced,
+                        false,
+                        |it| {
+                            it.status = "skipped".to_string();
+                            it.step = "already_logged_in_protocol".to_string();
+                            it.human_reason = None;
+                            it.message = Some(
+                                "纯协议验活通过（会话有效），跳过启动浏览器".to_string(),
+                            );
+                            it.finished_at = Some(finished_at);
+                            it.window_open = false;
+                            push_item_log(it, "纯协议验活通过（会话有效），跳过启动浏览器");
+                        },
+                    );
+                    return;
+                }
+                Err(err) => {
+                    let (cookie_st, _, login_st) = classify_protocol_session_error(&err);
+                    if let Some(st) = cookie_st {
+                        update_cookie_status_short_lock(db, account_id, email, st, None);
+                    }
+                    if let Some(lst) = login_st {
+                        save_login_status_short_lock(db, account_id, email, lst);
+                    }
+                    persist_dirty_protocol_jar(db, account_id, email, &jar);
+                    let log_msg = format!(
+                        "纯协议验活未通过（{}），回退至独立浏览器登录并刷新 Cookie",
+                        err.to_user_message()
+                    );
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, &log_msg);
+                        },
+                    );
+                }
+            }
+
+            if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+                let now = Utc::now().to_rfc3339();
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        it.status = status.to_string();
+                        it.step = status.to_string();
+                        it.message = Some(msg.to_string());
+                        it.finished_at = Some(now);
+                        it.window_open = false;
+                        push_item_log(it, msg);
+                    },
+                );
+                return;
+            }
+        }
+    }
+
     update_item_state(
         app,
         inner,
@@ -2174,6 +2640,18 @@ async fn execute_login_only(
             Ok(outcome) => match outcome.status.as_str() {
                 "already_logged_in" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
+                    try_extract_cookies_with_log(
+                        app,
+                        inner,
+                        job_id,
+                        &cdp_client,
+                        db,
+                        account_id,
+                        email,
+                        Some(email),
+                        "登录确认",
+                    )
+                    .await;
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -2198,6 +2676,18 @@ async fn execute_login_only(
                 }
                 "done" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
+                    try_extract_cookies_with_log(
+                        app,
+                        inner,
+                        job_id,
+                        &cdp_client,
+                        db,
+                        account_id,
+                        email,
+                        Some(email),
+                        "登录完成",
+                    )
+                    .await;
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -2306,6 +2796,7 @@ async fn execute_full_probe(
 ) {
     let mut agy_done = false;
     let mut colab_done = false;
+    let mut membership_done = false;
     let mut notes: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -2488,8 +2979,402 @@ async fn execute_full_probe(
         }
     }
 
-    // 若全部已通过纯 HTTP 完成且无需会员扫描，免开浏览器直接收尾
-    if agy_done && colab_done && !config.enable_membership_scan {
+    // ─── Step C1.5：纯协议 Cookie 直连快检（Colab / Flow / 家庭组与 Google One）─
+    if config.protocol_enabled
+        && !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
+        if let Some(jar) = load_protocol_jar_for_account(db, account_id) {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "verifying_cookie".to_string();
+                    it.step = "verifying_cookie".to_string();
+                    it.message = Some("已有本地 Cookie，正在纯协议核验 Google 会话...".to_string());
+                    push_item_log(it, "命中本地 Cookie，开始纯协议会话核验与免开窗探测");
+                },
+            );
+
+            match google_protocol::session::verify_google_session(
+                Arc::clone(&jar),
+                email,
+                &config.protocol_runtime,
+            )
+            .await
+            {
+                Ok(res) => {
+                    let verified_email = res.verified_email.as_deref().unwrap_or(email);
+                    update_cookie_status_short_lock(
+                        db,
+                        account_id,
+                        email,
+                        "valid",
+                        Some(verified_email),
+                    );
+                    save_login_status_short_lock(db, account_id, email, "logged_in");
+
+                    // 1) 未完成 Colab 时走纯协议探测 Colab CCU
+                    if !colab_done
+                        && !inner.stopping.load(Ordering::SeqCst)
+                        && !skip_requested.load(Ordering::SeqCst)
+                        && !control.is_cancelled()
+                    {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                it.status = "probing_colab".to_string();
+                                it.step = "probing_colab".to_string();
+                                it.message = Some("正在通过纯协议探测 Colab 剩余计算单元...".to_string());
+                                push_item_log(it, "纯协议探测 Colab 计算单元...");
+                            },
+                        );
+
+                        let checked_at = Utc::now().to_rfc3339();
+                        match google_protocol::colab::probe_colab_ccu(
+                            Arc::clone(&jar),
+                            Some(verified_email),
+                            &config.protocol_runtime,
+                        )
+                        .await
+                        {
+                            Ok(r) => {
+                                colab_done = true;
+                                notes.push(match r.compute_units {
+                                    Some(cu) => format!("Colab {:.2} CU（协议）", cu),
+                                    None => "Colab 已探测（协议）".to_string(),
+                                });
+                                let patch = AccountColabPatch {
+                                    colab_compute_units: r.compute_units,
+                                    colab_consumption_rate: r.consumption_rate,
+                                    colab_tier: r.subscription_tier,
+                                    colab_source: Some("protocol_cookie".to_string()),
+                                    colab_error: None,
+                                    colab_checked_at: r.checked_at,
+                                    clear_balance_on_error: false,
+                                };
+                                let persist_res = {
+                                    let conn = db.0.lock().map_err(|e| e.to_string());
+                                    match conn {
+                                        Ok(conn) => persist_colab_probe_if_consistent(
+                                            &conn,
+                                            account_id,
+                                            email,
+                                            None,
+                                            &patch,
+                                        ),
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                if let Err(err) = persist_res {
+                                    errors.push(err);
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg = err.to_user_message();
+                                let log_msg = format!("纯协议 Colab 探测失败：{}", err_msg);
+                                update_item_state(
+                                    app,
+                                    inner,
+                                    job_id,
+                                    account_id,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    |it| {
+                                        push_item_log(it, &log_msg);
+                                    },
+                                );
+                                let patch = AccountColabPatch {
+                                    colab_compute_units: None,
+                                    colab_consumption_rate: None,
+                                    colab_tier: None,
+                                    colab_source: Some("protocol_cookie".to_string()),
+                                    colab_error: Some(err_msg),
+                                    colab_checked_at: checked_at,
+                                    clear_balance_on_error: false,
+                                };
+                                if let Ok(conn) = db.0.lock() {
+                                    let _ = persist_colab_probe_if_consistent(
+                                        &conn,
+                                        account_id,
+                                        email,
+                                        None,
+                                        &patch,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) 开启 Flow 探测时走纯协议查询 Flow 积分
+                    if config.enable_flow_probe
+                        && !inner.stopping.load(Ordering::SeqCst)
+                        && !skip_requested.load(Ordering::SeqCst)
+                        && !control.is_cancelled()
+                    {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                it.status = "probing_flow".to_string();
+                                it.step = "probing_flow".to_string();
+                                it.message = Some("正在通过纯协议探测 Google Flow 积分...".to_string());
+                                push_item_log(it, "纯协议探测 Google Flow 积分...");
+                            },
+                        );
+
+                        let checked_at = Utc::now().to_rfc3339();
+                        match google_protocol::flow::probe_flow_credits(
+                            Arc::clone(&jar),
+                            &config.protocol_runtime,
+                        )
+                        .await
+                        {
+                            Ok(flow) => {
+                                let note_str = match flow.credits {
+                                    Some(cr) => format!("Flow {:.0} 积分", cr),
+                                    None => "Flow 已探测".to_string(),
+                                };
+                                notes.push(note_str);
+                                let patch = AccountFlowPatch {
+                                    flow_credits: flow.credits,
+                                    flow_subscription_credits: flow.subscription_credits,
+                                    flow_topup_credits: flow.top_up_credits,
+                                    flow_paygate_tier: flow.user_paygate_tier,
+                                    flow_sku: flow.sku,
+                                    flow_service_tier: flow.service_tier,
+                                    flow_refresh_time: flow.refresh_time,
+                                    flow_status: Some(flow.state),
+                                    flow_error: flow.error,
+                                    flow_checked_at: flow.checked_at,
+                                    clear_credits_on_error: false,
+                                };
+                                if let Err(err) =
+                                    persist_flow_probe_short_lock(db, account_id, email, &patch)
+                                {
+                                    errors.push(err);
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg = err.to_user_message();
+                                let log_msg = format!("纯协议 Flow 积分探测失败：{}", err_msg);
+                                update_item_state(
+                                    app,
+                                    inner,
+                                    job_id,
+                                    account_id,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    |it| {
+                                        push_item_log(it, &log_msg);
+                                    },
+                                );
+                                let flow_status = if err.is_login_error() {
+                                    "unauthenticated"
+                                } else {
+                                    "error"
+                                };
+                                let patch = AccountFlowPatch {
+                                    flow_credits: None,
+                                    flow_subscription_credits: None,
+                                    flow_topup_credits: None,
+                                    flow_paygate_tier: None,
+                                    flow_sku: None,
+                                    flow_service_tier: None,
+                                    flow_refresh_time: None,
+                                    flow_status: Some(flow_status.to_string()),
+                                    flow_error: Some(err_msg),
+                                    flow_checked_at: checked_at,
+                                    clear_credits_on_error: false,
+                                };
+                                let _ =
+                                    persist_flow_probe_short_lock(db, account_id, email, &patch);
+                            }
+                        }
+                    }
+
+                    // 3) 开启会员扫描时走纯协议探测家庭组与 Google One 套餐
+                    if config.enable_membership_scan
+                        && !inner.stopping.load(Ordering::SeqCst)
+                        && !skip_requested.load(Ordering::SeqCst)
+                        && !control.is_cancelled()
+                    {
+                        update_item_state(
+                            app,
+                            inner,
+                            job_id,
+                            account_id,
+                            None,
+                            None,
+                            false,
+                            false,
+                            |it| {
+                                it.status = "probing_membership".to_string();
+                                it.step = "probing_membership".to_string();
+                                it.message = Some("正在通过纯协议探测家庭组与 Google One 会员方案...".to_string());
+                                push_item_log(it, "纯协议探测家庭组与 Google One 会员...");
+                            },
+                        );
+
+                        match google_protocol::membership::probe_membership(
+                            Arc::clone(&jar),
+                            verified_email,
+                            &config.protocol_runtime,
+                        )
+                        .await
+                        {
+                            Ok(mem) => {
+                                if mem.family_status == "not_logged_in"
+                                    || mem.family_status == "error"
+                                {
+                                    let reason = mem
+                                        .error
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("未能解析家庭组页面");
+                                    let log_msg = format!("纯协议家庭组/会员探测未完成：{}", reason);
+                                    update_item_state(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        account_id,
+                                        None,
+                                        None,
+                                        false,
+                                        false,
+                                        |it| {
+                                            push_item_log(it, &log_msg);
+                                        },
+                                    );
+                                } else {
+                                    let patch = AccountMembershipPatch {
+                                        membership_plan: mem.membership_plan.clone(),
+                                        family_role: mem.family_role.clone(),
+                                        family_member_count: mem.family_member_count,
+                                        detected_status_fallback: mem.membership_plan.clone(),
+                                        entitlement_source: Some(
+                                            "protocol_membership".to_string(),
+                                        ),
+                                        checked_at: mem.checked_at.clone(),
+                                    };
+                                    match persist_membership_probe_short_lock(
+                                        db, account_id, email, &patch,
+                                    ) {
+                                        Ok(()) => {
+                                            membership_done = true;
+                                            let role_raw = mem
+                                                .family_role
+                                                .as_deref()
+                                                .unwrap_or(mem.family_status.as_str());
+                                            let role_label = format_family_role_label(role_raw);
+                                            let plan_label = format_membership_plan_label(
+                                                mem.membership_plan.as_deref(),
+                                            );
+                                            if let Some(warn_msg) = mem
+                                                .error
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                notes.push(format!(
+                                                    "会员：{} / 家庭：{}（协议；补充提示：{}）",
+                                                    plan_label, role_label, warn_msg
+                                                ));
+                                            } else {
+                                                notes.push(format!(
+                                                    "会员：{} / 家庭：{}（协议）",
+                                                    plan_label, role_label
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => errors.push(err),
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let log_msg = format!(
+                                    "纯协议家庭组/会员探测失败：{}",
+                                    err.to_user_message()
+                                );
+                                update_item_state(
+                                    app,
+                                    inner,
+                                    job_id,
+                                    account_id,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    |it| {
+                                        push_item_log(it, &log_msg);
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    persist_dirty_protocol_jar(db, account_id, email, &jar);
+                }
+                Err(err) => {
+                    let (cookie_st, _, login_st) = classify_protocol_session_error(&err);
+                    if let Some(st) = cookie_st {
+                        update_cookie_status_short_lock(db, account_id, email, st, None);
+                    }
+                    if let Some(lst) = login_st {
+                        save_login_status_short_lock(db, account_id, email, lst);
+                    }
+                    persist_dirty_protocol_jar(db, account_id, email, &jar);
+                    let log_msg = format!(
+                        "纯协议会话核验未通过（{}），将视配置决定是否回退浏览器",
+                        err.to_user_message()
+                    );
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, &log_msg);
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 决策是否跳过浏览器：若所有目标项均已由纯 HTTP/纯协议完成，免开浏览器直接收尾
+    let all_done_without_browser =
+        agy_done && colab_done && (!config.enable_membership_scan || membership_done);
+    if all_done_without_browser {
         let (probe, account, status_synced) =
             read_final_account_and_probe(db, account_id, old_status);
         let finished_at = Utc::now().to_rfc3339();
@@ -2517,6 +3402,54 @@ async fn execute_full_probe(
             |it| {
                 it.status = final_status.to_string();
                 it.step = final_status.to_string();
+                it.message = Some(final_msg.clone());
+                it.finished_at = Some(finished_at);
+                it.window_open = false;
+                push_item_log(it, &final_msg);
+            },
+        );
+        return;
+    }
+
+    // 若禁止浏览器回退且仍有缺失项，不启动浏览器，直接给出缺失提示收尾
+    if !config.protocol_fallback_to_browser {
+        let mut missing_items: Vec<&str> = Vec::new();
+        if !agy_done {
+            missing_items.push("Gemini OAuth/反重力");
+        }
+        if !colab_done {
+            missing_items.push("Colab");
+        }
+        if config.enable_membership_scan && !membership_done {
+            missing_items.push("家庭组/会员");
+        }
+        let missing_hint = format!(
+            "已关闭浏览器回退，尚有未完成项（{}），请先登录账号补种 Cookie/OAuth 后重试",
+            missing_items.join("、")
+        );
+        let final_msg = if !notes.is_empty() {
+            format!("已完成：{}；{}", notes.join(" · "), missing_hint)
+        } else if !errors.is_empty() {
+            format!("{}；{}", errors.join("；"), missing_hint)
+        } else {
+            missing_hint
+        };
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let finished_at = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = "failed".to_string();
+                it.step = "browser_fallback_disabled".to_string();
+                it.human_reason = None;
                 it.message = Some(final_msg.clone());
                 it.finished_at = Some(finished_at);
                 it.window_open = false;
@@ -2885,6 +3818,20 @@ async fn execute_full_probe(
     };
 
     if let Some(verified_email) = verified_email_opt.as_deref() {
+        // 登录确认完成后立即沉淀一次浏览器 Cookie（供后续纯协议探测/申诉复用）
+        try_extract_cookies_with_log(
+            app,
+            inner,
+            job_id,
+            &cdp_client,
+            db,
+            account_id,
+            email,
+            Some(verified_email),
+            "登录确认",
+        )
+        .await;
+
         // ─── 阶段 2：若 !agy_done，自动完成 Gemini OAuth + 反重力 1-Token 验封 ──
         if !agy_done && !control.is_cancelled() && !inner.stopping.load(Ordering::SeqCst) {
             update_item_state(
@@ -3142,6 +4089,7 @@ async fn execute_full_probe(
         // ─── 阶段 3：Google One / 家庭组会员探测 ─────────────────────
         if aborted_status.is_none()
             && config.enable_membership_scan
+            && !membership_done
             && !control.is_cancelled()
             && !inner.stopping.load(Ordering::SeqCst)
             && !skip_requested.load(Ordering::SeqCst)
@@ -3336,6 +4284,25 @@ async fn execute_full_probe(
             if let Err(err) = persist_res {
                 errors.push(err);
             }
+        }
+        // ─── 阶段 4.5：关闭浏览器前再次沉淀最新 Cookie（含 OAuth/探测阶段刷新的会话） ──
+        if aborted_status.is_none()
+            && !control.is_cancelled()
+            && !inner.stopping.load(Ordering::SeqCst)
+            && !skip_requested.load(Ordering::SeqCst)
+        {
+            try_extract_cookies_with_log(
+                app,
+                inner,
+                job_id,
+                &cdp_client,
+                db,
+                account_id,
+                email,
+                Some(verified_email),
+                "探测收尾",
+            )
+            .await;
         }
     }
 
@@ -3842,6 +4809,20 @@ async fn execute_rotate_security(
         && !inner.stopping.load(Ordering::SeqCst)
         && !skip_requested.load(Ordering::SeqCst)
     {
+        // 登录/重验完成后沉淀一次浏览器 Cookie
+        try_extract_cookies_with_log(
+            app,
+            inner,
+            job_id,
+            &cdp_client,
+            db,
+            account_id,
+            email,
+            verified_email_opt.as_deref(),
+            "安全轮换登录确认",
+        )
+        .await;
+
         // 可变凭据副本：阶段 2 改密成功后立即热更新密码，确保阶段 3 换 2FA 触发 Reauth 时自动使用新密码
         let mut active_creds = creds.clone();
         let mut continue_to_totp = true;
@@ -4013,6 +4994,19 @@ async fn execute_rotate_security(
                                             );
                                         },
                                     );
+                                    // 改密 Confirmed 且写库成功后立即刷入新会话 Cookie 替代旧 SID
+                                    try_extract_cookies_with_log(
+                                        app,
+                                        inner,
+                                        job_id,
+                                        &cdp_client,
+                                        db,
+                                        account_id,
+                                        email,
+                                        verified_email_opt.as_deref(),
+                                        "改密后刷新 Cookie",
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     // 写库失败时将新密码落盘到恢复日志，防止新密码丢失
@@ -4507,6 +5501,26 @@ async fn execute_rotate_security(
         reset_risk_streak(inner, item_breaker_epoch);
     }
 
+    if verified_email_opt.is_some()
+        && final_status == "succeeded"
+        && !skip_now
+        && !stopping_now
+    {
+        // 轮换收尾关闭浏览器前再刷新一次最新 Cookie（覆盖改密/换 2FA 后的新会话）
+        try_extract_cookies_with_log(
+            app,
+            inner,
+            job_id,
+            &cdp_client,
+            db,
+            account_id,
+            email,
+            verified_email_opt.as_deref(),
+            "安全轮换收尾",
+        )
+        .await;
+    }
+
     let should_keep_by_config = !keep_window_open_for_human
         && !config.close_browser_after_login
         && final_status == "succeeded"
@@ -4544,6 +5558,928 @@ async fn execute_rotate_security(
             it.window_open = final_window_open;
             if should_keep_by_config {
                 push_item_log(it, "按设置保留已登录浏览器窗口");
+            }
+            push_item_log(it, &final_msg);
+        },
+    );
+}
+
+/// 纯协议批量探测（绝不启动浏览器）：
+/// 1) 如有 Gemini OAuth -> 纯 HTTP 测反重力与 1-Token 预检并落库
+/// 2) 如有 Colab OAuth -> 纯 HTTP 测 Colab 并落库
+/// 3) 加载本地 `account_cookies` -> `verify_google_session` 核验归属后依次测未完成 Colab / Flow / 家庭组与 Google One
+/// 4) 回写 dirty cookie 并广播最终 `automation-item-updated`
+#[allow(clippy::too_many_arguments)]
+async fn execute_protocol_probe(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    config: &EffectiveJobConfig,
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    old_status: &str,
+    prev_antigravity_status: Option<&str>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
+    gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
+    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_override: Option<&ai_quota::GeminiOAuthOverride>,
+    control: &LoginControl,
+    skip_requested: &AtomicBool,
+) {
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
+    let mut oauth_any_success = false;
+    let mut colab_done = false;
+    let mut notes: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut final_human_reason: Option<String> = None;
+    let mut override_step: Option<String> = None;
+
+    // 1. 如有 Gemini OAuth -> 纯 HTTP 测反重力与 1-Token 预检并落库
+    if !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
+        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+            if tokens.email.is_none() {
+                tokens.email = Some(email.to_string());
+            }
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "probing_antigravity".to_string();
+                    it.step = "probing_antigravity".to_string();
+                    it.message = Some("正在通过 Gemini OAuth 探测反重力与四档权益...".to_string());
+                    push_item_log(it, "纯协议探测：开始通过 Gemini OAuth 探测反重力与权益");
+                },
+            );
+
+            let force_refresh = should_force_refresh_antigravity_token(
+                config.force_recheck,
+                prev_antigravity_status,
+            );
+            let (updated_tokens, outcome) = ai_quota::fetch_gemini_cloud_code_with_options(
+                tokens,
+                gemini_override,
+                force_refresh,
+                config.enable_preflight,
+            )
+            .await;
+
+            let persist_res = {
+                let conn = db.0.lock().map_err(|e| e.to_string());
+                match conn {
+                    Ok(conn) => persist_antigravity_probe_if_consistent(
+                        &conn,
+                        account_id,
+                        email,
+                        inherited_sub_id,
+                        &updated_tokens,
+                        &outcome,
+                    ),
+                    Err(e) => Err(e),
+                }
+            };
+
+            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        push_item_log(it, &detail_log);
+                    },
+                );
+            }
+
+            match persist_res {
+                Ok(Some(warn)) => {
+                    oauth_any_success = true;
+                    notes.push(warn);
+                }
+                Ok(None) => {
+                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                        errors.push(fail_msg);
+                    } else {
+                        oauth_any_success = true;
+                        notes.push(format_antigravity_probe_note(&outcome));
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+    }
+
+    // 2. 如有 Colab OAuth -> 纯 HTTP 测 Colab 并落库
+    if !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
+        if let Some(tokens) = colab_tokens_opt {
+            update_item_state(
+                app,
+                inner,
+                job_id,
+                account_id,
+                None,
+                None,
+                false,
+                false,
+                |it| {
+                    it.status = "probing_colab".to_string();
+                    it.step = "probing_colab".to_string();
+                    it.message = Some("正在通过 Colab OAuth 查询计算单元...".to_string());
+                    push_item_log(it, "纯协议探测：开始通过 Colab OAuth 查询计算单元");
+                },
+            );
+
+            let checked_at = Utc::now().to_rfc3339();
+            let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
+                tokens,
+                colab_override,
+                config.force_recheck,
+            )
+            .await;
+
+            let patch = match res {
+                Ok(r) => {
+                    colab_done = true;
+                    oauth_any_success = true;
+                    notes.push(match r.compute_units {
+                        Some(cu) => format!("Colab {:.2} CU", cu),
+                        None => "Colab 已探测".to_string(),
+                    });
+                    AccountColabPatch {
+                        colab_compute_units: r.compute_units,
+                        colab_consumption_rate: r.consumption_rate,
+                        colab_tier: r.subscription_tier,
+                        colab_source: Some(r.source),
+                        colab_error: None,
+                        colab_checked_at: r.checked_at,
+                        clear_balance_on_error: false,
+                    }
+                }
+                Err(err) => {
+                    let log_msg = format!("Colab OAuth 查询失败（将尝试使用 Cookie 探测）：{}", err);
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(it, &log_msg);
+                        },
+                    );
+                    AccountColabPatch {
+                        colab_compute_units: None,
+                        colab_consumption_rate: None,
+                        colab_tier: None,
+                        colab_source: Some("colab_oauth".to_string()),
+                        colab_error: Some(err),
+                        colab_checked_at: checked_at,
+                        clear_balance_on_error: false,
+                    }
+                }
+            };
+
+            let persist_res = {
+                let conn = db.0.lock().map_err(|e| e.to_string());
+                match conn {
+                    Ok(conn) => persist_colab_probe_if_consistent(
+                        &conn,
+                        account_id,
+                        email,
+                        Some(&updated_tokens),
+                        &patch,
+                    ),
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(err) = persist_res {
+                errors.push(err);
+            }
+        }
+    }
+
+    // 3. 加载本地 account_cookies 并执行纯协议会话核验与探测
+    if !inner.stopping.load(Ordering::SeqCst)
+        && !skip_requested.load(Ordering::SeqCst)
+        && !control.is_cancelled()
+    {
+        match load_protocol_jar_for_account(db, account_id) {
+            None => {
+                if oauth_any_success {
+                    notes.push("缺少本地 Cookie（已跳过 Colab/Flow/家庭组协议探测）".to_string());
+                    update_item_state(
+                        app,
+                        inner,
+                        job_id,
+                        account_id,
+                        None,
+                        None,
+                        false,
+                        false,
+                        |it| {
+                            push_item_log(
+                                it,
+                                "未找到本地有效 Google Cookie（cookie_missing），仅保留 OAuth 探测结果",
+                            );
+                        },
+                    );
+                } else {
+                    override_step = Some("cookie_missing".to_string());
+                    final_human_reason = Some("cookie_missing".to_string());
+                    errors.push(
+                        "缺少有效的 Google 登录 Cookie，且无可用 OAuth 凭据，请先导入 Cookie 或运行一次自动登录"
+                            .to_string(),
+                    );
+                }
+            }
+            Some(jar) => {
+                update_item_state(
+                    app,
+                    inner,
+                    job_id,
+                    account_id,
+                    None,
+                    None,
+                    false,
+                    false,
+                    |it| {
+                        it.status = "verifying_cookie".to_string();
+                        it.step = "verifying_cookie".to_string();
+                        it.message = Some("正在核验 Google 会话 Cookie 有效性...".to_string());
+                        push_item_log(it, "纯协议探测：开始核验 Google 会话 Cookie");
+                    },
+                );
+
+                match google_protocol::session::verify_google_session(
+                    Arc::clone(&jar),
+                    email,
+                    &config.protocol_runtime,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        let verified_email = res.verified_email.as_deref().unwrap_or(email);
+                        update_cookie_status_short_lock(
+                            db,
+                            account_id,
+                            email,
+                            "valid",
+                            Some(verified_email),
+                        );
+                        save_login_status_short_lock(db, account_id, email, "logged_in");
+
+                        // 3a) 未完成的 Colab
+                        if !colab_done
+                            && !inner.stopping.load(Ordering::SeqCst)
+                            && !skip_requested.load(Ordering::SeqCst)
+                            && !control.is_cancelled()
+                        {
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    it.status = "probing_colab".to_string();
+                                    it.step = "probing_colab".to_string();
+                                    it.message = Some("正在纯协议探测 Colab 计算单元...".to_string());
+                                    push_item_log(it, "纯协议探测 Colab 计算单元...");
+                                },
+                            );
+
+                            let checked_at = Utc::now().to_rfc3339();
+                            match google_protocol::colab::probe_colab_ccu(
+                                Arc::clone(&jar),
+                                Some(verified_email),
+                                &config.protocol_runtime,
+                            )
+                            .await
+                            {
+                                Ok(r) => {
+                                    notes.push(match r.compute_units {
+                                        Some(cu) => format!("Colab {:.2} CU", cu),
+                                        None => "Colab 已探测".to_string(),
+                                    });
+                                    let patch = AccountColabPatch {
+                                        colab_compute_units: r.compute_units,
+                                        colab_consumption_rate: r.consumption_rate,
+                                        colab_tier: r.subscription_tier,
+                                        colab_source: Some("protocol_cookie".to_string()),
+                                        colab_error: None,
+                                        colab_checked_at: r.checked_at,
+                                        clear_balance_on_error: false,
+                                    };
+                                    let persist_res = {
+                                        let conn = db.0.lock().map_err(|e| e.to_string());
+                                        match conn {
+                                            Ok(conn) => persist_colab_probe_if_consistent(
+                                                &conn,
+                                                account_id,
+                                                email,
+                                                None,
+                                                &patch,
+                                            ),
+                                            Err(e) => Err(e),
+                                        }
+                                    };
+                                    if let Err(err) = persist_res {
+                                        errors.push(err);
+                                    }
+                                }
+                                Err(err) => {
+                                    let err_msg = err.to_user_message();
+                                    errors.push(format!("Colab 探测失败：{}", err_msg));
+                                    let patch = AccountColabPatch {
+                                        colab_compute_units: None,
+                                        colab_consumption_rate: None,
+                                        colab_tier: None,
+                                        colab_source: Some("protocol_cookie".to_string()),
+                                        colab_error: Some(err_msg),
+                                        colab_checked_at: checked_at,
+                                        clear_balance_on_error: false,
+                                    };
+                                    if let Ok(conn) = db.0.lock() {
+                                        let _ = persist_colab_probe_if_consistent(
+                                            &conn,
+                                            account_id,
+                                            email,
+                                            None,
+                                            &patch,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3b) Flow 积分
+                        if config.enable_flow_probe
+                            && !inner.stopping.load(Ordering::SeqCst)
+                            && !skip_requested.load(Ordering::SeqCst)
+                            && !control.is_cancelled()
+                        {
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    it.status = "probing_flow".to_string();
+                                    it.step = "probing_flow".to_string();
+                                    it.message = Some("正在纯协议探测 Google Flow 积分...".to_string());
+                                    push_item_log(it, "纯协议探测 Google Flow 积分...");
+                                },
+                            );
+
+                            let checked_at = Utc::now().to_rfc3339();
+                            match google_protocol::flow::probe_flow_credits(
+                                Arc::clone(&jar),
+                                &config.protocol_runtime,
+                            )
+                            .await
+                            {
+                                Ok(flow) => {
+                                    notes.push(match flow.credits {
+                                        Some(cr) => format!("Flow {:.0} 积分", cr),
+                                        None => "Flow 已探测".to_string(),
+                                    });
+                                    let patch = AccountFlowPatch {
+                                        flow_credits: flow.credits,
+                                        flow_subscription_credits: flow.subscription_credits,
+                                        flow_topup_credits: flow.top_up_credits,
+                                        flow_paygate_tier: flow.user_paygate_tier,
+                                        flow_sku: flow.sku,
+                                        flow_service_tier: flow.service_tier,
+                                        flow_refresh_time: flow.refresh_time,
+                                        flow_status: Some(flow.state),
+                                        flow_error: flow.error,
+                                        flow_checked_at: flow.checked_at,
+                                        clear_credits_on_error: false,
+                                    };
+                                    if let Err(err) = persist_flow_probe_short_lock(
+                                        db, account_id, email, &patch,
+                                    ) {
+                                        errors.push(err);
+                                    }
+                                }
+                                Err(err) => {
+                                    let err_msg = err.to_user_message();
+                                    errors.push(format!("Flow 积分探测失败：{}", err_msg));
+                                    let flow_status = if err.is_login_error() {
+                                        "unauthenticated"
+                                    } else {
+                                        "error"
+                                    };
+                                    let patch = AccountFlowPatch {
+                                        flow_credits: None,
+                                        flow_subscription_credits: None,
+                                        flow_topup_credits: None,
+                                        flow_paygate_tier: None,
+                                        flow_sku: None,
+                                        flow_service_tier: None,
+                                        flow_refresh_time: None,
+                                        flow_status: Some(flow_status.to_string()),
+                                        flow_error: Some(err_msg),
+                                        flow_checked_at: checked_at,
+                                        clear_credits_on_error: false,
+                                    };
+                                    let _ = persist_flow_probe_short_lock(
+                                        db, account_id, email, &patch,
+                                    );
+                                }
+                            }
+                        }
+
+                        // 3c) 家庭组与 Google One 会员
+                        if config.enable_membership_scan
+                            && !inner.stopping.load(Ordering::SeqCst)
+                            && !skip_requested.load(Ordering::SeqCst)
+                            && !control.is_cancelled()
+                        {
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    it.status = "probing_membership".to_string();
+                                    it.step = "probing_membership".to_string();
+                                    it.message =
+                                        Some("正在纯协议探测家庭组与 Google One 会员...".to_string());
+                                    push_item_log(it, "纯协议探测家庭组与 Google One 会员...");
+                                },
+                            );
+
+                            match google_protocol::membership::probe_membership(
+                                Arc::clone(&jar),
+                                verified_email,
+                                &config.protocol_runtime,
+                            )
+                            .await
+                            {
+                                Ok(mem) => {
+                                    if mem.family_status == "not_logged_in" {
+                                        errors.push("家庭组探测提示未登录".to_string());
+                                    } else if mem.family_status == "error" {
+                                        errors.push(format!(
+                                            "家庭组/会员探测失败：{}",
+                                            mem.error
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or("未能解析家庭组页面")
+                                        ));
+                                    } else {
+                                        let patch = AccountMembershipPatch {
+                                            membership_plan: mem.membership_plan.clone(),
+                                            family_role: mem.family_role.clone(),
+                                            family_member_count: mem.family_member_count,
+                                            detected_status_fallback: mem.membership_plan.clone(),
+                                            entitlement_source: Some(
+                                                "protocol_membership".to_string(),
+                                            ),
+                                            checked_at: mem.checked_at.clone(),
+                                        };
+                                        match persist_membership_probe_short_lock(
+                                            db, account_id, email, &patch,
+                                        ) {
+                                            Ok(()) => {
+                                                let role_raw = mem
+                                                    .family_role
+                                                    .as_deref()
+                                                    .unwrap_or(mem.family_status.as_str());
+                                                let role_label = format_family_role_label(role_raw);
+                                                let plan_label = format_membership_plan_label(
+                                                    mem.membership_plan.as_deref(),
+                                                );
+                                                if let Some(warn_msg) = mem
+                                                    .error
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    notes.push(format!(
+                                                        "会员：{} / 家庭：{}（补充提示：{}）",
+                                                        plan_label, role_label, warn_msg
+                                                    ));
+                                                } else {
+                                                    notes.push(format!(
+                                                        "会员：{} / 家庭：{}",
+                                                        plan_label, role_label
+                                                    ));
+                                                }
+                                            }
+                                            Err(err) => errors.push(err),
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "家庭组/会员探测失败：{}",
+                                        err.to_user_message()
+                                    ));
+                                }
+                            }
+                        }
+
+                        persist_dirty_protocol_jar(db, account_id, email, &jar);
+                    }
+                    Err(err) => {
+                        let (cookie_st, human_reason_opt, login_st) =
+                            classify_protocol_session_error(&err);
+                        if let Some(st) = cookie_st {
+                            update_cookie_status_short_lock(db, account_id, email, st, None);
+                        }
+                        if let Some(lst) = login_st {
+                            save_login_status_short_lock(db, account_id, email, lst);
+                        }
+                        persist_dirty_protocol_jar(db, account_id, email, &jar);
+
+                        let err_msg = err.to_user_message();
+                        if oauth_any_success {
+                            notes.push(format!(
+                                "Cookie 核验未通过（{}），已保留 OAuth 探测结果",
+                                err_msg
+                            ));
+                            update_item_state(
+                                app,
+                                inner,
+                                job_id,
+                                account_id,
+                                None,
+                                None,
+                                false,
+                                false,
+                                |it| {
+                                    push_item_log(
+                                        it,
+                                        &format!(
+                                            "Cookie 会话核验未通过（{}），保留已有 OAuth 探测结果",
+                                            err_msg
+                                        ),
+                                    );
+                                },
+                            );
+                        } else {
+                            if let Some(hr) = human_reason_opt {
+                                override_step = Some(hr.to_string());
+                                final_human_reason = Some(hr.to_string());
+                            }
+                            errors.push(err_msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 终态广播（绝不打开浏览器窗口）
+    let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
+    let finished_at = Utc::now().to_rfc3339();
+    let skip_now = skip_requested.load(Ordering::SeqCst);
+    let stopping_now = inner.stopping.load(Ordering::SeqCst);
+
+    let (final_status, final_step, final_msg) = if skip_now {
+        (
+            "skipped".to_string(),
+            "skipped".to_string(),
+            "用户已跳过该账号".to_string(),
+        )
+    } else if stopping_now || control.is_cancelled() {
+        (
+            "cancelled".to_string(),
+            "cancelled".to_string(),
+            "任务已停止".to_string(),
+        )
+    } else if errors.is_empty() {
+        let msg = if notes.is_empty() {
+            "纯协议探测完成".to_string()
+        } else {
+            notes.join(" · ")
+        };
+        ("succeeded".to_string(), "succeeded".to_string(), msg)
+    } else {
+        let step = override_step.unwrap_or_else(|| "protocol_probe_error".to_string());
+        let msg = if notes.is_empty() {
+            errors.join("；")
+        } else {
+            format!("{}（异常：{}）", notes.join(" · "), errors.join("；"))
+        };
+        ("failed".to_string(), step, msg)
+    };
+
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        probe,
+        account,
+        status_synced,
+        false,
+        |it| {
+            it.status = final_status;
+            it.step = final_step;
+            it.human_reason = final_human_reason;
+            it.message = Some(final_msg.clone());
+            it.finished_at = Some(finished_at);
+            it.window_open = false;
+            push_item_log(it, &final_msg);
+        },
+    );
+}
+
+/// 纯协议批量执行 Antigravity 解封申诉（绝不启动浏览器）
+#[allow(clippy::too_many_arguments)]
+async fn execute_protocol_appeal(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    config: &EffectiveJobConfig,
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    old_status: &str,
+    control: &LoginControl,
+    skip_requested: &AtomicBool,
+) {
+    // 1. 检查取消 / 跳过
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let now = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(now);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
+    // 2. 加载本地 Cookie
+    let Some(jar) = load_protocol_jar_for_account(db, account_id) else {
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let finished_at = Utc::now().to_rfc3339();
+        let msg = "缺少有效的 Google 登录 Cookie，无法发起纯协议解封申诉，请先导入 Cookie 或运行一次自动登录".to_string();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = "failed".to_string();
+                it.step = "cookie_missing".to_string();
+                it.human_reason = Some("cookie_missing".to_string());
+                it.message = Some(msg.clone());
+                it.finished_at = Some(finished_at);
+                it.window_open = false;
+                push_item_log(it, &msg);
+            },
+        );
+        return;
+    };
+
+    // 3. 发起纯协议双通路申诉
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        false,
+        |it| {
+            it.status = "appealing".to_string();
+            it.step = "appealing".to_string();
+            it.message = Some(format!(
+                "正在执行 Antigravity 纯协议解封申诉（模式：{}）...",
+                config.appeal_mode
+            ));
+            push_item_log(
+                it,
+                &format!("开始执行 Antigravity 纯协议解封申诉（模式：{}）", config.appeal_mode),
+            );
+        },
+    );
+
+    let appeal_res = google_protocol::appeal::submit_antigravity_appeal(
+        Arc::clone(&jar),
+        email,
+        &config.appeal_mode,
+        &config.protocol_runtime,
+    )
+    .await;
+
+    persist_dirty_protocol_jar(db, account_id, email, &jar);
+
+    if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
+        let (probe, account, status_synced) =
+            read_final_account_and_probe(db, account_id, old_status);
+        let finished_at = Utc::now().to_rfc3339();
+        update_item_state(
+            app,
+            inner,
+            job_id,
+            account_id,
+            probe,
+            account,
+            status_synced,
+            false,
+            |it| {
+                it.status = status.to_string();
+                it.step = status.to_string();
+                it.message = Some(msg.to_string());
+                it.finished_at = Some(finished_at);
+                it.window_open = false;
+                push_item_log(it, msg);
+            },
+        );
+        return;
+    }
+
+    let mut extra_logs: Vec<String> = Vec::new();
+    let mut final_human_reason: Option<String> = None;
+
+    let (final_status, final_step, final_msg) = match appeal_res {
+        Ok(result) => {
+            if !result.appeal_page_message.trim().is_empty() {
+                extra_logs.push(format!("官网 RPC 回执：{}", result.appeal_page_message.trim()));
+            }
+            if !result.form_message.trim().is_empty() {
+                extra_logs.push(format!("解封表单回执：{}", result.form_message.trim()));
+            }
+
+            if result.needs_login {
+                update_cookie_status_short_lock(db, account_id, email, "expired", None);
+                final_human_reason = Some("cookie_expired".to_string());
+            }
+
+            let outcome_code = if !result.appeal_page_outcome.trim().is_empty() {
+                result.appeal_page_outcome.clone()
+            } else if result.ok {
+                if result.form_already_submitted {
+                    "already_submitted".to_string()
+                } else {
+                    "submitted".to_string()
+                }
+            } else if result.needs_login {
+                "needs_login".to_string()
+            } else {
+                "failed".to_string()
+            };
+
+            let summary_msg = if !result.summary_outcome.trim().is_empty() {
+                result.summary_outcome.clone()
+            } else if result.ok {
+                "解封申诉已提交".to_string()
+            } else {
+                "解封申诉未完全成功".to_string()
+            };
+
+            let patch = AccountAppealPatch {
+                appeal_outcome: Some(outcome_code.clone()),
+                appeal_mode: Some(result.mode.clone()),
+                appeal_message: Some(summary_msg.clone()),
+                appeal_checked_at: result.checked_at.clone(),
+            };
+            if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch) {
+                extra_logs.push(format!("写入申诉结果失败：{}", db_err));
+            }
+
+            if result.ok {
+                ("succeeded".to_string(), outcome_code, summary_msg)
+            } else {
+                ("failed".to_string(), outcome_code, summary_msg)
+            }
+        }
+        Err(err) => {
+            let err_msg = err.to_user_message();
+            let (cookie_st, human_reason_opt, login_st) = classify_protocol_session_error(&err);
+            if let Some(st) = cookie_st {
+                update_cookie_status_short_lock(db, account_id, email, st, None);
+            }
+            if let Some(lst) = login_st {
+                save_login_status_short_lock(db, account_id, email, lst);
+            }
+            if let Some(hr) = human_reason_opt {
+                final_human_reason = Some(hr.to_string());
+            }
+
+            let outcome_code = if err.is_login_error() {
+                "needs_login".to_string()
+            } else {
+                "failed".to_string()
+            };
+            let patch = AccountAppealPatch {
+                appeal_outcome: Some(outcome_code.clone()),
+                appeal_mode: Some(config.appeal_mode.clone()),
+                appeal_message: Some(err_msg.clone()),
+                appeal_checked_at: Utc::now().to_rfc3339(),
+            };
+            if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch) {
+                extra_logs.push(format!("写入申诉结果失败：{}", db_err));
+            }
+
+            let step = human_reason_opt
+                .map(ToString::to_string)
+                .unwrap_or(outcome_code);
+            ("failed".to_string(), step, err_msg)
+        }
+    };
+
+    let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
+    let finished_at = Utc::now().to_rfc3339();
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        probe,
+        account,
+        status_synced,
+        false,
+        |it| {
+            it.status = final_status;
+            it.step = final_step;
+            it.human_reason = final_human_reason;
+            it.message = Some(final_msg.clone());
+            it.finished_at = Some(finished_at);
+            it.window_open = false;
+            for line in &extra_logs {
+                push_item_log(it, line);
             }
             push_item_log(it, &final_msg);
         },
