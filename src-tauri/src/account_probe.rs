@@ -215,20 +215,30 @@ pub(crate) fn persist_colab_probe_if_consistent(
     Ok(None)
 }
 
+/// 读取账号 Cookie 容器的详细结果：
+/// - `jar`：可用 Google CookieJar（若已标记为 `mismatch` 则强制为 `None`，防止串号请求）
+/// - `source_path`：Cookie 来源目录（如 Firefox/Camoufox 配置目录）
+/// - `runtime_config`：协议运行配置（代理/超时）
+/// - `protocol_enabled`：全局 `protocol.enabled` 开关
+/// - `is_mismatch`：本地 `account_cookies.status` 是否为 `mismatch`
+/// - `is_previously_verified`：本地 `account_cookies` 是否曾通过核验（`status == "valid"` 且 `verified_email` 经 canonicalize 匹配目标邮箱）
+pub(crate) struct LoadedAccountCookieContext {
+    pub jar: Option<Arc<GoogleCookieJar>>,
+    pub source_path: Option<String>,
+    pub runtime_config: ProtocolRuntimeConfig,
+    pub protocol_enabled: bool,
+    pub is_mismatch: bool,
+    pub is_previously_verified: bool,
+}
+
 /// 读取账号 Cookie 容器、来源路径、协议运行配置及全局 `protocol.enabled` 开关。
 /// 若库中 `cookies_json` 为空或无效但记录了 Firefox/Camoufox `source_path`，会自动尝试只读提取。
+/// 若本地状态已为 `mismatch`，绝不加载 CookieJar，防止误拿串号 Cookie 发请求。
 pub(crate) fn load_account_cookie_jar_and_config(
     conn: &Connection,
     account_id: i64,
-) -> Result<
-    (
-        Option<Arc<GoogleCookieJar>>,
-        Option<String>,
-        ProtocolRuntimeConfig,
-        bool,
-    ),
-    String,
-> {
+    expected_email: &str,
+) -> Result<LoadedAccountCookieContext, String> {
     let settings = assets_db::get_protocol_settings(conn)?;
     let runtime_config = ProtocolRuntimeConfig {
         proxy_url: settings.proxy_url,
@@ -238,7 +248,14 @@ pub(crate) fn load_account_cookie_jar_and_config(
 
     let stored_opt = assets_db::get_account_cookies(conn, account_id)?;
     let Some(stored) = stored_opt else {
-        return Ok((None, None, runtime_config, settings.enabled));
+        return Ok(LoadedAccountCookieContext {
+            jar: None,
+            source_path: None,
+            runtime_config,
+            protocol_enabled: settings.enabled,
+            is_mismatch: false,
+            is_previously_verified: false,
+        });
     };
 
     let source_path = stored
@@ -247,6 +264,26 @@ pub(crate) fn load_account_cookie_jar_and_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    if stored.status.eq_ignore_ascii_case("mismatch") {
+        return Ok(LoadedAccountCookieContext {
+            jar: None,
+            source_path,
+            runtime_config,
+            protocol_enabled: settings.enabled,
+            is_mismatch: true,
+            is_previously_verified: false,
+        });
+    }
+
+    let expected_canon = browser_probe::canonicalize_google_email(expected_email);
+    let is_previously_verified = stored.status.eq_ignore_ascii_case("valid")
+        && !expected_canon.is_empty()
+        && stored
+            .verified_email
+            .as_deref()
+            .map(browser_probe::canonicalize_google_email)
+            .is_some_and(|v| !v.is_empty() && v == expected_canon);
 
     let mut cookies: Vec<GoogleCookie> = if !stored.cookies_json.trim().is_empty() {
         serde_json::from_str::<Vec<GoogleCookie>>(&stored.cookies_json).unwrap_or_default()
@@ -269,7 +306,14 @@ pub(crate) fn load_account_cookie_jar_and_config(
         None
     };
 
-    Ok((jar_opt, source_path, runtime_config, settings.enabled))
+    Ok(LoadedAccountCookieContext {
+        jar: jar_opt,
+        source_path,
+        runtime_config,
+        protocol_enabled: settings.enabled,
+        is_mismatch: false,
+        is_previously_verified,
+    })
 }
 
 /// 若协议请求期间 `Set-Cookie` 刷新了 Cookie 且账号邮箱未变更，写回 `account_cookies.cookies_json`。
@@ -379,10 +423,7 @@ pub async fn probe_single_account(
         effective_run_preflight,
         prev_agy_status,
         prev_colab_has_error,
-        cookie_jar_opt,
-        _cookie_source_path,
-        proto_config,
-        protocol_enabled,
+        cookie_ctx,
     ) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let acc = database::get_account_by_id(&conn, account_id)?;
@@ -423,8 +464,8 @@ pub async fn probe_single_account(
                 .map(|s| s.enable_preflight)
                 .unwrap_or(true),
         };
-        let (jar_opt, src_path_opt, proto_cfg, proto_en) =
-            load_account_cookie_jar_and_config(&conn, account_id)?;
+        let loaded_cookie_ctx =
+            load_account_cookie_jar_and_config(&conn, account_id, &acc.email)?;
         (
             acc,
             gem_tok,
@@ -435,12 +476,17 @@ pub async fn probe_single_account(
             run_pf,
             prev_status,
             prev_col_err,
-            jar_opt,
-            src_path_opt,
-            proto_cfg,
-            proto_en,
+            loaded_cookie_ctx,
         )
     };
+    let LoadedAccountCookieContext {
+        jar: cookie_jar_opt,
+        source_path: _cookie_source_path,
+        runtime_config: proto_config,
+        protocol_enabled,
+        is_mismatch: stored_cookie_is_mismatch,
+        is_previously_verified: stored_cookie_is_previously_verified,
+    } = cookie_ctx;
 
     // 解耦 Antigravity 与 Colab 的强刷策略：各自仅按自身历史异常态触发强刷，避免互相牵连导致无谓刷新或漏刷
     let agy_force_refresh = options.force_refresh
@@ -492,9 +538,16 @@ pub async fn probe_single_account(
         (run_colab && colab_tokens_opt.is_none()) || run_flow || run_membership;
     let mut protocol_session_valid = false;
     let mut protocol_session_reason: Option<String> = None;
+    let mut protocol_session_poisoned = false;
 
     if effective_allow_protocol && need_protocol_session {
-        if let Some(ref jar) = cookie_jar_opt {
+        if stored_cookie_is_mismatch {
+            protocol_session_valid = false;
+            protocol_session_poisoned = true;
+            let detail = "本地协议 Cookie 已标记为账号不匹配（mismatch），已拒绝加载以防串号，请重新导入对应账号的 Cookie 或使用独立浏览器重新登录".to_string();
+            protocol_session_reason = Some(detail.clone());
+            warnings.push(detail);
+        } else if let Some(ref jar) = cookie_jar_opt {
             let verify_res = google_protocol::session::verify_google_session(
                 jar.clone(),
                 &account_before.email,
@@ -529,6 +582,7 @@ pub async fn probe_single_account(
                 }
                 Err(ProtocolError::AccountMismatch(msg)) => {
                     protocol_session_valid = false;
+                    protocol_session_poisoned = true;
                     let detail = format!("协议 Cookie 账号不匹配（已中止协议探测以防串号）：{}", msg);
                     protocol_session_reason = Some(detail.clone());
                     warnings.push(detail);
@@ -549,6 +603,7 @@ pub async fn probe_single_account(
                 }
                 Err(ProtocolError::ReauthRequired(msg)) => {
                     protocol_session_valid = false;
+                    protocol_session_poisoned = true;
                     let detail = format!("Google 要求重新验证身份（RAPT）：{}", msg);
                     protocol_session_reason = Some(detail.clone());
                     warnings.push(detail);
@@ -569,6 +624,7 @@ pub async fn probe_single_account(
                 }
                 Err(ProtocolError::Unauthenticated(msg)) | Err(ProtocolError::NoCookies(msg)) => {
                     protocol_session_valid = false;
+                    protocol_session_poisoned = true;
                     let detail = format!("Google 协议会话未登录或 Cookie 已失效：{}", msg);
                     protocol_session_reason = Some(detail.clone());
                     warnings.push(detail);
@@ -588,12 +644,24 @@ pub async fn probe_single_account(
                     }
                 }
                 Err(err) => {
-                    // 网络抖动、限流或解析异常：不强行将 Cookie 标为 expired，保留后续单项尝试能力
-                    protocol_session_valid = true;
-                    warnings.push(format!(
-                        "Google 协议会话预校验异常（未标记 Cookie 失效，将继续尝试单项探测）：{}",
-                        err
-                    ));
+                    // 网络抖动、限流或解析异常：
+                    // 仅当本地 Cookie 曾通过归属核验（status == "valid" 且 verified_email 匹配当前邮箱）才容错继续；
+                    // 否则 fail-closed，绝不拿未验过归属的 Cookie 去打 Colab/Flow/Membership
+                    if stored_cookie_is_previously_verified {
+                        protocol_session_valid = true;
+                        warnings.push(format!(
+                            "Google 协议会话预校验异常（本地 Cookie 曾验证归属，继续容错尝试单项探测）：{}",
+                            err
+                        ));
+                    } else {
+                        protocol_session_valid = false;
+                        let detail = format!(
+                            "Google 协议会话预校验异常，且本地 Cookie 尚未验证归属（已按安全策略中止协议探测）：{}",
+                            err
+                        );
+                        protocol_session_reason = Some(detail.clone());
+                        warnings.push(detail);
+                    }
                 }
             }
         }
@@ -681,7 +749,13 @@ pub async fn probe_single_account(
                             colab_completed = true;
                         }
                         Err(err) if err.is_login_error() => {
+                            protocol_session_poisoned = true;
                             let err_msg = err.to_user_message();
+                            let status_str = match &err {
+                                ProtocolError::AccountMismatch(_) => "mismatch",
+                                ProtocolError::ReauthRequired(_) => "reauth_required",
+                                _ => "expired",
+                            };
                             {
                                 let conn = db.0.lock().map_err(|e| e.to_string())?;
                                 if assets_db::verify_account_email_unchanged(
@@ -692,7 +766,7 @@ pub async fn probe_single_account(
                                     let _ = assets_db::update_account_cookie_status(
                                         &conn,
                                         account_id,
-                                        "expired",
+                                        status_str,
                                         None,
                                         &proto_checked_at,
                                     );
@@ -834,11 +908,22 @@ pub async fn probe_single_account(
                     Err(err) => {
                         let is_unauth = matches!(
                             err,
-                            ProtocolError::Unauthenticated(_) | ProtocolError::NoCookies(_)
+                            ProtocolError::Unauthenticated(_)
+                                | ProtocolError::NoCookies(_)
+                                | ProtocolError::ReauthRequired(_)
+                                | ProtocolError::AccountMismatch(_)
                         );
+                        if is_unauth {
+                            protocol_session_poisoned = true;
+                        }
                         let err_msg = err.to_user_message();
                         warnings.push(format!("Google Flow 积分探测失败：{}", err_msg));
                         if is_unauth {
+                            let status_str = match &err {
+                                ProtocolError::AccountMismatch(_) => "mismatch",
+                                ProtocolError::ReauthRequired(_) => "reauth_required",
+                                _ => "expired",
+                            };
                             let conn = db.0.lock().map_err(|e| e.to_string())?;
                             if assets_db::verify_account_email_unchanged(
                                 &conn,
@@ -848,7 +933,7 @@ pub async fn probe_single_account(
                                 let _ = assets_db::update_account_cookie_status(
                                     &conn,
                                     account_id,
-                                    "expired",
+                                    status_str,
                                     None,
                                     &checked_at,
                                 );
@@ -960,6 +1045,7 @@ pub async fn probe_single_account(
                         };
                         warnings.push(format!("家庭组/会员纯协议探测失败：{}", err));
                         if let Some(status_str) = status_to_mark {
+                            protocol_session_poisoned = true;
                             let conn = db.0.lock().map_err(|e| e.to_string())?;
                             if assets_db::verify_account_email_unchanged(
                                 &conn,
@@ -991,13 +1077,15 @@ pub async fn probe_single_account(
         }
     }
 
-    // 阶段 F：短锁回写被 Set-Cookie 刷新的 Cookie 快照
-    if let Some(ref jar) = cookie_jar_opt {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        if let Err(err) =
-            persist_dirty_cookies_if_consistent(&conn, account_id, &account_before.email, jar)
-        {
-            warnings.push(format!("回写刷新后的 Cookie 失败：{}", err));
+    // 阶段 F：仅当会话有效且未触发串号/登录失效时，短锁回写被 Set-Cookie 刷新的 Cookie 快照
+    if protocol_session_valid && !protocol_session_poisoned {
+        if let Some(ref jar) = cookie_jar_opt {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            if let Err(err) =
+                persist_dirty_cookies_if_consistent(&conn, account_id, &account_before.email, jar)
+            {
+                warnings.push(format!("回写刷新后的 Cookie 失败：{}", err));
+            }
         }
     }
 
