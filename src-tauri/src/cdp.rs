@@ -8,6 +8,7 @@
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -116,6 +117,18 @@ impl Drop for ProfileLaunchGuard {
 pub struct CdpEvent {
     pub method: String,
     pub params: serde_json::Value,
+}
+
+/// 从 CDP 抽取的 Google Cookie 轻量结构体
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedCdpCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub expires: Option<i64>,
 }
 
 /// 并发安全、可跨协程共享的多路复用 CDP 客户端
@@ -876,6 +889,89 @@ impl CdpClient {
             .await;
 
         Ok(())
+    }
+
+    /// 通过 CDP 抽取当前浏览器上下文中归属 Google 域的 Cookie（优先 `Storage.getCookies`，失败回退 `Network.getAllCookies`）
+    #[allow(dead_code)]
+    pub async fn get_google_cookies(&self) -> Result<Vec<ExtractedCdpCookie>, String> {
+        let resp = match self.send("Storage.getCookies", serde_json::json!({})).await {
+            Ok(val) => val,
+            Err(_) => self
+                .send("Network.getAllCookies", serde_json::json!({}))
+                .await?,
+        };
+
+        let mut cookies = Vec::new();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+        if let Some(arr) = resp.get("cookies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+
+                let domain = item
+                    .get("domain")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_google_domain =
+                    domain == "google.com" || domain == ".google.com" || domain.ends_with(".google.com");
+                if !is_google_domain {
+                    continue;
+                }
+
+                let path = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+                    .to_string();
+
+                let dedup_key = (name.clone(), domain.clone(), path.clone());
+                if !seen.insert(dedup_key) {
+                    continue;
+                }
+
+                let value = item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let secure = item
+                    .get("secure")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let http_only = item
+                    .get("httpOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let expires = item
+                    .get("expires")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.floor() as i64);
+
+                cookies.push(ExtractedCdpCookie {
+                    name,
+                    value,
+                    domain,
+                    path,
+                    secure,
+                    http_only,
+                    expires,
+                });
+            }
+        }
+
+        Ok(cookies)
     }
 }
 

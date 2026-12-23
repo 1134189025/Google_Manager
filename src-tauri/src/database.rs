@@ -592,14 +592,29 @@ pub(crate) fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, acco
     );
 }
 
+fn has_account_cookies_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='account_cookies'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
 fn clear_account_probe_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
-    if !has_account_probes_table(tx) {
-        return;
+    if has_account_probes_table(tx) {
+        let _ = tx.execute(
+            "DELETE FROM account_probes WHERE account_id = ?1",
+            [account_id],
+        );
     }
-    let _ = tx.execute(
-        "DELETE FROM account_probes WHERE account_id = ?1",
-        [account_id],
-    );
+    if has_account_cookies_table(tx) {
+        let _ = tx.execute(
+            "DELETE FROM account_cookies WHERE account_id = ?1",
+            [account_id],
+        );
+    }
 }
 
 /// 内部切换或直接设置账号 status，可控制是否记录手动状态锁
