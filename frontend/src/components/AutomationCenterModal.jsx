@@ -34,6 +34,7 @@ import api from '../services/api';
 import { DEFAULT_AUTOMATION_SETTINGS } from '../hooks/useBrowserAutomation';
 import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
+import { isTauriRuntime } from '../utils/tauriRuntime';
 import { computeLocalTotp } from '../utils/totpUtils';
 import { CountdownBar } from './glass';
 import {
@@ -244,6 +245,59 @@ const RUNNING_STATUS_SET = new Set([
 const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24];
 
 const ROTATE_META_STORAGE_KEY = 'gm.automation.rotateMetaByJobId';
+const JOB_OPTIONS_STORAGE_KEY = 'gm.automation.jobOptionsByJobId';
+const VALID_APPEAL_MODES = new Set(['both', 'appeal', 'form']);
+
+function readStoredJobOptions(jobId) {
+    if (!jobId || typeof sessionStorage === 'undefined') return null;
+    try {
+        const raw = sessionStorage.getItem(JOB_OPTIONS_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        const entry = parsed[String(jobId)];
+        if (!entry || typeof entry !== 'object') return null;
+        const appealMode = VALID_APPEAL_MODES.has(entry.appealMode) ? entry.appealMode : null;
+        return {
+            appealMode,
+            enableFlowProbe: typeof entry.enableFlowProbe === 'boolean' ? entry.enableFlowProbe : null,
+            allowBrowserFallback: typeof entry.allowBrowserFallback === 'boolean' ? entry.allowBrowserFallback : null,
+        };
+    } catch {
+        return null;
+    }
+}
+
+function writeStoredJobOptions(jobId, opts) {
+    if (!jobId || !opts || typeof sessionStorage === 'undefined') return;
+    try {
+        let map = {};
+        try {
+            const raw = sessionStorage.getItem(JOB_OPTIONS_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') map = parsed;
+            }
+        } catch {
+            map = {};
+        }
+        // 严格只存非敏感协议/探测参数快照，绝不持久化任何凭据或密码
+        map[String(jobId)] = {
+            appealMode: VALID_APPEAL_MODES.has(opts.appealMode) ? opts.appealMode : 'both',
+            enableFlowProbe: Boolean(opts.enableFlowProbe),
+            allowBrowserFallback: typeof opts.allowBrowserFallback === 'boolean' ? opts.allowBrowserFallback : null,
+        };
+        const keys = Object.keys(map);
+        if (keys.length > 10) {
+            for (const oldKey of keys.slice(0, keys.length - 10)) {
+                delete map[oldKey];
+            }
+        }
+        sessionStorage.setItem(JOB_OPTIONS_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+        // 忽略受限存储环境
+    }
+}
 
 function readStoredRotateMeta(jobId) {
     if (!jobId || typeof sessionStorage === 'undefined') return null;
@@ -474,7 +528,6 @@ const AutomationCenterModal = ({
     const [lockedRerunIds, setLockedRerunIds] = useState(null);
     const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
     const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
-    const [protocolDefaultConcurrency, setProtocolDefaultConcurrency] = useState(DEFAULT_PROTOCOL_CONCURRENCY);
     const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
         settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
     );
@@ -510,6 +563,9 @@ const AutomationCenterModal = ({
     const lastRotateMetaByJobIdRef = useRef({});
     // 仅在内存保存最近一次任务（protocol_probe / protocol_appeal / full_probe）的可选参数元数据，供重跑异常项复用
     const lastJobOptionsByJobIdRef = useRef({});
+    const protocolDefaultConcurrencyRef = useRef(DEFAULT_PROTOCOL_CONCURRENCY);
+    const modeRef = useRef(mode);
+    modeRef.current = mode;
     const confirmingStopRef = useRef(false);
     const fetchingAccountIdsRef = useRef(new Set());
     const prevExternalSmsSigRef = useRef({});
@@ -547,7 +603,7 @@ const AutomationCenterModal = ({
         userEditedConfigRef.current = true;
     }, []);
 
-    // 弹窗打开时加载协议引擎默认并发数（api.getProtocolSettings），回退 6
+    // 弹窗打开时加载协议引擎默认并发数（api.getProtocolSettings），回退 6（不随模式切换重复发 IPC）
     useEffect(() => {
         if (!isOpen || typeof api?.getProtocolSettings !== 'function') return undefined;
         let cancelled = false;
@@ -557,8 +613,8 @@ const AutomationCenterModal = ({
                 const loaded = res?.success && res.data ? res.data : null;
                 if (!loaded) return;
                 const nextProtoConc = clampProtocolConcurrency(loaded.concurrency);
-                setProtocolDefaultConcurrency(nextProtoConc);
-                if (!userEditedConcurrencyRef.current && isProtocolOnlyJobMode(mode)) {
+                protocolDefaultConcurrencyRef.current = nextProtoConc;
+                if (!userEditedConcurrencyRef.current && isProtocolOnlyJobMode(modeRef.current)) {
                     setConcurrency(nextProtoConc);
                 }
             })
@@ -568,7 +624,7 @@ const AutomationCenterModal = ({
         return () => {
             cancelled = true;
         };
-    }, [isOpen, mode, clampProtocolConcurrency]);
+    }, [isOpen, clampProtocolConcurrency]);
 
     // 在弹窗关闭沿清空敏感明文密码输入；在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
     useEffect(() => {
@@ -603,7 +659,7 @@ const AutomationCenterModal = ({
         }
         setConcurrency(
             isProtocolOnlyJobMode(nextMode)
-                ? clampProtocolConcurrency(protocolDefaultConcurrency)
+                ? clampProtocolConcurrency(protocolDefaultConcurrencyRef.current)
                 : clampBrowserConcurrency(settings?.concurrency),
         );
         setCloseBrowserAfterLogin(settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
@@ -628,7 +684,6 @@ const AutomationCenterModal = ({
         singleTargetAccountId,
         selectedIds.length,
         settings,
-        protocolDefaultConcurrency,
         clampBrowserConcurrency,
         clampProtocolConcurrency,
         clearSensitiveRotateInputs,
@@ -1038,8 +1093,29 @@ const AutomationCenterModal = ({
         writeStoredRotateMeta(jobId, meta);
     }, []);
 
+    const persistJobOptionsForJob = useCallback((jobId, opts) => {
+        if (!jobId || !opts) return;
+        const jobIdKey = String(jobId);
+        lastJobOptionsByJobIdRef.current[jobIdKey] = {
+            enablePreflight: Boolean(opts.enablePreflight),
+            enableMembershipScan: Boolean(opts.enableMembershipScan),
+            enableFlowProbe: Boolean(opts.enableFlowProbe),
+            appealMode: VALID_APPEAL_MODES.has(opts.appealMode) ? opts.appealMode : 'both',
+            allowBrowserFallback: typeof opts.allowBrowserFallback === 'boolean' ? opts.allowBrowserFallback : null,
+        };
+        writeStoredJobOptions(jobIdKey, {
+            appealMode: opts.appealMode,
+            enableFlowProbe: opts.enableFlowProbe,
+            allowBrowserFallback: opts.allowBrowserFallback,
+        });
+    }, []);
+
     const handleStart = async () => {
         if (submitting || effectiveTargetIds.length === 0 || Boolean(rotateValidationError)) return;
+        if (!isTauriRuntime()) {
+            onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
+            return;
+        }
         setSubmitting(true);
         try {
             const protocolMode = isProtocolOnlyJobMode(mode);
@@ -1075,14 +1151,13 @@ const AutomationCenterModal = ({
             const res = await startJob?.(payload);
             if (res?.success) {
                 if (res.data?.jobId) {
-                    const jobIdKey = String(res.data.jobId);
-                    lastJobOptionsByJobIdRef.current[jobIdKey] = {
+                    persistJobOptionsForJob(res.data.jobId, {
                         enablePreflight: Boolean(enablePreflight),
                         enableMembershipScan: Boolean(enableMembershipScan),
                         enableFlowProbe: Boolean(enableFlowProbe),
                         appealMode,
                         allowBrowserFallback: payload.allowBrowserFallback ?? null,
-                    };
+                    });
                     if (mode === 'rotate_security' && rotateCfg) {
                         persistRotateMetaForJob(res.data.jobId, rotateCfg);
                     }
@@ -1099,9 +1174,15 @@ const AutomationCenterModal = ({
 
     const handleRerunFailed = async () => {
         if (submitting || failedOrCancelledIds.length === 0 || !job) return;
+        if (!isTauriRuntime()) {
+            onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
+            return;
+        }
         const rerunMode = job.mode || 'full_probe';
         const rerunIsProtocol = isProtocolOnlyJobMode(rerunMode);
-        const prevJobOpts = (job.jobId && lastJobOptionsByJobIdRef.current[String(job.jobId)]) || null;
+        const memJobOpts = (job.jobId && lastJobOptionsByJobIdRef.current[String(job.jobId)]) || null;
+        const storedJobOpts = job.jobId ? readStoredJobOptions(job.jobId) : null;
+        const prevJobOpts = memJobOpts || storedJobOpts;
 
         let rotateCfg = null;
         if (rerunMode === 'rotate_security') {
@@ -1169,12 +1250,16 @@ const AutomationCenterModal = ({
 
         setSubmitting(true);
         try {
-            const rerunEnablePreflight = prevJobOpts ? Boolean(prevJobOpts.enablePreflight) : Boolean(enablePreflight);
-            const rerunEnableMembership = prevJobOpts ? Boolean(prevJobOpts.enableMembershipScan) : Boolean(enableMembershipScan);
-            const rerunEnableFlow = prevJobOpts ? Boolean(prevJobOpts.enableFlowProbe) : Boolean(enableFlowProbe);
-            const rerunAppealMode = prevJobOpts?.appealMode || appealMode || 'both';
-            const rerunAllowBrowserFallback = prevJobOpts && prevJobOpts.allowBrowserFallback !== null
-                ? Boolean(prevJobOpts.allowBrowserFallback)
+            const rerunEnablePreflight = memJobOpts ? Boolean(memJobOpts.enablePreflight) : Boolean(enablePreflight);
+            const rerunEnableMembership = memJobOpts ? Boolean(memJobOpts.enableMembershipScan) : Boolean(enableMembershipScan);
+            const rerunEnableFlow = prevJobOpts && typeof prevJobOpts.enableFlowProbe === 'boolean'
+                ? prevJobOpts.enableFlowProbe
+                : Boolean(enableFlowProbe);
+            const rerunAppealMode = (prevJobOpts?.appealMode && VALID_APPEAL_MODES.has(prevJobOpts.appealMode))
+                ? prevJobOpts.appealMode
+                : (appealMode || 'both');
+            const rerunAllowBrowserFallback = prevJobOpts && typeof prevJobOpts.allowBrowserFallback === 'boolean'
+                ? prevJobOpts.allowBrowserFallback
                 : (rerunIsProtocol ? false : (rerunMode === 'full_probe' ? true : undefined));
             const rerunConcurrency = rerunIsProtocol
                 ? clampProtocolConcurrency(job.concurrency || concurrency)
@@ -1204,13 +1289,13 @@ const AutomationCenterModal = ({
             const res = await startJob?.(payload);
             if (res?.success) {
                 if (res.data?.jobId) {
-                    lastJobOptionsByJobIdRef.current[String(res.data.jobId)] = {
+                    persistJobOptionsForJob(res.data.jobId, {
                         enablePreflight: rerunEnablePreflight,
                         enableMembershipScan: rerunEnableMembership,
                         enableFlowProbe: rerunEnableFlow,
                         appealMode: rerunAppealMode,
                         allowBrowserFallback: rerunAllowBrowserFallback ?? null,
-                    };
+                    });
                     if (rotateCfg) {
                         persistRotateMetaForJob(res.data.jobId, rotateCfg);
                     }
@@ -1329,7 +1414,7 @@ const AutomationCenterModal = ({
                                                         userEditedConcurrencyRef.current = false;
                                                         setConcurrency(
                                                             nextIsProtocol
-                                                                ? clampProtocolConcurrency(protocolDefaultConcurrency)
+                                                                ? clampProtocolConcurrency(protocolDefaultConcurrencyRef.current)
                                                                 : clampBrowserConcurrency(settings?.concurrency),
                                                         );
                                                     }

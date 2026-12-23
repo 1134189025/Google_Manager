@@ -597,6 +597,8 @@ const AccountListView = ({
             closeBrowserAfterLogin: Boolean(automation.settings?.closeBrowserAfterLogin),
             enablePreflight: automation.settings?.enablePreflight !== false,
             enableMembershipScan: automation.settings?.enableMembershipScan !== false,
+            enableFlowProbe: true,
+            allowBrowserFallback: true,
             skipAlreadyLoggedIn: false,
             forceRecheck: true,
         });
@@ -2281,6 +2283,10 @@ const AccountListView = ({
                     accountProbes.upsertProbe(updated);
                     onProbeStateChanged?.();
                 }}
+                onRefreshProbe={() => {
+                    accountProbes.refreshProbes?.();
+                    onProbeStateChanged?.();
+                }}
                 onAccountSynced={handleProbeAccountSynced}
                 onOpenSettings={() => {
                     setProbeDialogAccountId(null);
@@ -2302,14 +2308,22 @@ const AccountListView = ({
             <AccountProbeSettingsDialog
                 isOpen={probeSettingsOpen}
                 onSaved={(saved) => {
-                    const nextProbeSettings = saved && typeof saved === 'object' && 'probeSettings' in saved
-                        ? saved.probeSettings
-                        : saved;
-                    if (nextProbeSettings) {
+                    if (saved && typeof saved === 'object' && 'cookiesSynced' in saved) {
+                        accountProbes.refreshProbes?.();
+                        onProbeStateChanged?.();
+                        return;
+                    }
+                    const nextProbeSettings = saved && typeof saved === 'object'
+                        ? ('probeSettings' in saved
+                            ? saved.probeSettings
+                            : ('autoSyncStatus' in saved ? saved : null))
+                        : null;
+                    if (nextProbeSettings && typeof nextProbeSettings === 'object') {
                         accountProbes.setSettings(nextProbeSettings);
                     }
                     if (saved && typeof saved === 'object' && saved.automationSettings) {
                         automation.applyLocalSettings?.(saved.automationSettings);
+                        automation.setSettings?.(saved.automationSettings);
                     }
                     automation.refreshSettings?.();
                     onProbeStateChanged?.();

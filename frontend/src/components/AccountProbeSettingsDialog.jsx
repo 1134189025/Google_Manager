@@ -13,6 +13,30 @@ const DEFAULT_PROTOCOL_SETTINGS = {
     firefoxProfileRoot: '',
 };
 
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+
+const validateProtocolProxyUrl = (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    if (/[\s\u0000-\u001F\u007F]/.test(text)) {
+        return '协议代理地址格式无效：不能包含空白或控制字符';
+    }
+    const normalized = text.includes('://') ? text : `http://${text}`;
+    let parsed;
+    try {
+        parsed = new URL(normalized);
+    } catch {
+        return '协议代理地址格式无效，请输入合法的 http / https / socks5 / socks5h 地址';
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+        return '协议代理地址仅支持 http://、https://、socks5:// 或 socks5h://';
+    }
+    if (!parsed.hostname) {
+        return '协议代理地址缺少有效主机名（host）';
+    }
+    return '';
+};
+
 const parseClampedInt = (raw, fallback, min, max) => {
     const text = String(raw ?? '').trim();
     if (text === '') return fallback;
@@ -166,43 +190,79 @@ const AccountProbeSettingsDialog = ({
 
     const handleSaveSettings = async (e) => {
         e.preventDefault();
-        setSaving(true);
         setError('');
+        const trimmedProxyUrl = String(protocolForm.proxyUrl ?? '').trim();
+        const proxyValidationError = validateProtocolProxyUrl(trimmedProxyUrl);
+        if (proxyValidationError) {
+            setError(proxyValidationError);
+            onNotify?.(proxyValidationError, 'error');
+            return;
+        }
+        const payload = {
+            autoSyncStatus: Boolean(form.autoSyncStatus),
+            respectManualStatus: Boolean(form.respectManualStatus),
+            openOauthInAccountBrowser: Boolean(form.openOauthInAccountBrowser),
+            batchDelayMs: parseClampedInt(form.batchDelayMs, 2000, 500, 10000),
+            autoRefreshHours: Number(form.autoRefreshHours) || 0,
+        };
+        const autoPayload = {
+            concurrency: parseClampedInt(autoForm.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
+            staggerMs: parseClampedInt(autoForm.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
+            itemDelayMs: parseClampedInt(autoForm.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
+            humanTimeoutSec: parseClampedInt(autoForm.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
+            maxWaitingHuman: parseClampedInt(autoForm.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
+            closeBrowserAfterLogin: Boolean(autoForm.closeBrowserAfterLogin),
+            enablePreflight: Boolean(autoForm.enablePreflight),
+            enableMembershipScan: Boolean(autoForm.enableMembershipScan),
+            skipAlreadyLoggedIn: Boolean(autoForm.skipAlreadyLoggedIn),
+        };
+        const protocolPayload = {
+            // 清空后显式传 '' 以清除旧代理 / 旧目录配置
+            proxyUrl: trimmedProxyUrl,
+            enabled: Boolean(protocolForm.enabled),
+            fallbackToBrowser: Boolean(protocolForm.fallbackToBrowser),
+            concurrency: parseClampedInt(protocolForm.concurrency, DEFAULT_PROTOCOL_SETTINGS.concurrency, 1, 20),
+            requestTimeoutSec: parseClampedInt(protocolForm.requestTimeoutSec, DEFAULT_PROTOCOL_SETTINGS.requestTimeoutSec, 5, 60),
+            firefoxProfileRoot: String(protocolForm.firefoxProfileRoot ?? '').trim(),
+        };
+        // 将夹紧后的合法数值同步回显到表单再提交
+        setForm(prev => ({
+            ...prev,
+            batchDelayMs: payload.batchDelayMs,
+            autoRefreshHours: payload.autoRefreshHours,
+        }));
+        setAutoForm(prev => ({
+            ...prev,
+            concurrency: autoPayload.concurrency,
+            staggerMs: autoPayload.staggerMs,
+            itemDelayMs: autoPayload.itemDelayMs,
+            humanTimeoutSec: autoPayload.humanTimeoutSec,
+            maxWaitingHuman: autoPayload.maxWaitingHuman,
+        }));
+        setProtocolForm(prev => ({
+            ...prev,
+            proxyUrl: protocolPayload.proxyUrl,
+            concurrency: protocolPayload.concurrency,
+            requestTimeoutSec: protocolPayload.requestTimeoutSec,
+            firefoxProfileRoot: protocolPayload.firefoxProfileRoot,
+        }));
+
+        setSaving(true);
         try {
-            const payload = {
-                autoSyncStatus: Boolean(form.autoSyncStatus),
-                respectManualStatus: Boolean(form.respectManualStatus),
-                openOauthInAccountBrowser: Boolean(form.openOauthInAccountBrowser),
-                batchDelayMs: parseClampedInt(form.batchDelayMs, 2000, 500, 10000),
-                autoRefreshHours: Number(form.autoRefreshHours) || 0,
-            };
-            const autoPayload = {
-                concurrency: parseClampedInt(autoForm.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
-                staggerMs: parseClampedInt(autoForm.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
-                itemDelayMs: parseClampedInt(autoForm.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
-                humanTimeoutSec: parseClampedInt(autoForm.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
-                maxWaitingHuman: parseClampedInt(autoForm.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
-                closeBrowserAfterLogin: Boolean(autoForm.closeBrowserAfterLogin),
-                enablePreflight: Boolean(autoForm.enablePreflight),
-                enableMembershipScan: Boolean(autoForm.enableMembershipScan),
-                skipAlreadyLoggedIn: Boolean(autoForm.skipAlreadyLoggedIn),
-            };
-            const protocolPayload = {
-                // 清空后显式传 '' 以清除旧代理 / 旧目录配置
-                proxyUrl: String(protocolForm.proxyUrl ?? '').trim(),
-                enabled: Boolean(protocolForm.enabled),
-                fallbackToBrowser: Boolean(protocolForm.fallbackToBrowser),
-                concurrency: parseClampedInt(protocolForm.concurrency, DEFAULT_PROTOCOL_SETTINGS.concurrency, 1, 20),
-                requestTimeoutSec: parseClampedInt(protocolForm.requestTimeoutSec, DEFAULT_PROTOCOL_SETTINGS.requestTimeoutSec, 5, 60),
-                firefoxProfileRoot: String(protocolForm.firefoxProfileRoot ?? '').trim(),
-            };
-            const [res, autoRes, protoRes] = await Promise.all([
+            // 先串行校验并保存协议与代理设置，失败时立即中止，杜绝代理报错导致其他两组脏写入
+            const protoRes = typeof api.saveProtocolSettings === 'function'
+                ? await api.saveProtocolSettings(protocolPayload)
+                : { success: true };
+            if (protoRes?.success === false) {
+                const msg = `保存失败 — 协议与代理设置：${protoRes?.message || '未知错误'}`;
+                setError(msg);
+                onNotify?.(msg, 'error');
+                return;
+            }
+            const [res, autoRes] = await Promise.all([
                 api.saveAccountProbeSettings(payload),
                 typeof api.saveAutomationSettings === 'function'
                     ? api.saveAutomationSettings(autoPayload)
-                    : Promise.resolve({ success: true }),
-                typeof api.saveProtocolSettings === 'function'
-                    ? api.saveProtocolSettings(protocolPayload)
                     : Promise.resolve({ success: true }),
             ]);
             const probeSaved = Boolean(res?.success && res.data);
@@ -403,6 +463,7 @@ const AccountProbeSettingsDialog = ({
                                 {/* 同步与防风控设置（独立表单，避免与下方内联 OAuth 凭据输入互相串扰回车提交） */}
                                 <form
                                     id="account-probe-settings-form"
+                                    noValidate
                                     onSubmit={handleSaveSettings}
                                     className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3"
                                 >

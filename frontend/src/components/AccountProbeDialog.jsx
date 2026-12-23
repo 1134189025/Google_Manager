@@ -50,6 +50,8 @@ import {
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
 
+const MAX_RAW_COOKIES_LENGTH = 2 * 1024 * 1024;
+
 const APPEAL_MODE_OPTIONS = [
     { value: 'both', label: '双通路（官网 RPC + 表单）' },
     { value: 'appeal', label: '仅官网 RPC' },
@@ -979,6 +981,12 @@ const AccountProbeDialog = ({
         }
     };
 
+    const closeCookieImportPanel = () => {
+        setShowCookieImport(false);
+        setRawCookiesInput('');
+        setFirefoxPathInput('');
+    };
+
     const handleImportCookiesSubmit = async (e) => {
         e.preventDefault();
         if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
@@ -986,6 +994,12 @@ const AccountProbeDialog = ({
         const firefoxPath = firefoxPathInput.trim();
         if (cookieImportTab === 'paste' && !rawText) {
             showInlineError('请粘贴 Cookie 内容（支持 Cookie 头 / JSON / Netscape cookies.txt）');
+            return;
+        }
+        if (cookieImportTab === 'paste' && rawCookiesInput.length > MAX_RAW_COOKIES_LENGTH) {
+            const msg = 'Cookie 文本过大（上限 2MB），请仅粘贴 Google 域名相关 Cookie';
+            showInlineError(msg);
+            onNotifyRef.current?.(msg, 'error');
             return;
         }
         if (cookieImportTab === 'firefox' && !firefoxPath) {
@@ -1476,7 +1490,13 @@ const AccountProbeDialog = ({
                                 <button
                                     type="button"
                                     disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
-                                    onClick={() => setShowCookieImport(prev => !prev)}
+                                    onClick={() => {
+                                        if (showCookieImport) {
+                                            closeCookieImportPanel();
+                                        } else {
+                                            setShowCookieImport(true);
+                                        }
+                                    }}
                                     className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                     title={accountAutomating ? '该账号正在自动化任务中' : '粘贴 Cookie 或从 Camoufox / Firefox 目录导入'}
                                 >
@@ -1594,7 +1614,7 @@ const AccountProbeDialog = ({
                                     <div className="flex items-center gap-1.5">
                                         <button
                                             type="button"
-                                            onClick={() => setShowCookieImport(false)}
+                                            onClick={closeCookieImportPanel}
                                             className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
                                         >
                                             取消
@@ -1602,7 +1622,10 @@ const AccountProbeDialog = ({
                                         <button
                                             type="submit"
                                             disabled={
-                                                busyAction === 'cookie-import'
+                                                busyAction !== ''
+                                                || probing
+                                                || isOauthBusy
+                                                || accountAutomating
                                                 || (cookieImportTab === 'paste' ? !rawCookiesInput.trim() : !firefoxPathInput.trim())
                                             }
                                             className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
