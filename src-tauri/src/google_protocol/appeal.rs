@@ -44,6 +44,29 @@ pub struct AntigravityAppealResult {
     pub checked_at: String,
 }
 
+/// 将纯协议解封申诉的结构化结果统一映射为落库 `appeal_outcome` 枚举值：
+/// - `result.ok == true`：按 `appeal_page_outcome` 映射 `"approved"` / `"not_banned"` / `"submitted"`，其余统一 `"submitted"`
+/// - `result.ok == false`：仅 `"family_restricted"` 保留专属枚举，其余统一 `"failed"`
+pub fn resolve_appeal_db_outcome_from_result(result: &AntigravityAppealResult) -> &'static str {
+    if result.ok {
+        match result.appeal_page_outcome.trim() {
+            "approved" => "approved",
+            "not_banned" => "not_banned",
+            "submitted" => "submitted",
+            _ => "submitted",
+        }
+    } else if result.appeal_page_outcome.trim() == "family_restricted" {
+        "family_restricted"
+    } else {
+        "failed"
+    }
+}
+
+/// 将纯协议解封申诉错误统一映射为落库 `appeal_outcome` 枚举值（登录态失效由 `account_cookies.status` 与 `appeal_message` 表达）
+pub fn resolve_appeal_db_outcome_from_error(_err: &ProtocolError) -> &'static str {
+    "failed"
+}
+
 fn normalize_appeal_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "appeal" | "rpc" | "page" => "appeal",

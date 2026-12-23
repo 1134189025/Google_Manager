@@ -74,14 +74,30 @@ pub async fn verify_google_session(
         )));
     }
 
+    let first_active_email = extract_first_active_list_account_email(&body);
+
     match crate::browser_probe::verify_list_accounts_payload(&body, target_email) {
-        Ok(matched) => Ok(ProtocolSessionVerifyResult {
-            ok: true,
-            status: "valid".to_string(),
-            verified_email: Some(matched),
-            message: None,
-            checked_at,
-        }),
+        Ok(matched) => {
+            if let Some(primary_email) = first_active_email {
+                let target_canonical =
+                    crate::browser_probe::canonicalize_google_email(target_email);
+                let primary_canonical =
+                    crate::browser_probe::canonicalize_google_email(&primary_email);
+                if primary_canonical != target_canonical {
+                    return Err(ProtocolError::AccountMismatch(format!(
+                        "当前 Cookie 会话同时登录了多个 Google 账号，默认主账号并非 {}，为防串号已拒绝纯协议操作",
+                        target_email
+                    )));
+                }
+            }
+            Ok(ProtocolSessionVerifyResult {
+                ok: true,
+                status: "valid".to_string(),
+                verified_email: Some(matched),
+                message: None,
+                checked_at,
+            })
+        }
         Err(err) => {
             if let Some(detail) = err.strip_prefix("BROWSER_ACCOUNT_MISMATCH:") {
                 Err(ProtocolError::AccountMismatch(detail.trim().to_string()))
@@ -96,4 +112,52 @@ pub async fn verify_google_session(
             }
         }
     }
+}
+
+fn parse_gaia_flag_local(val: Option<&serde_json::Value>) -> Option<bool> {
+    let v = val?;
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => {
+            if n.as_i64() == Some(1) || n.as_f64() == Some(1.0) {
+                Some(true)
+            } else if n.as_i64() == Some(0) || n.as_f64() == Some(0.0) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 从 `ListAccounts` JSON 载荷中提取索引最小的活跃账号邮箱（即默认主账号 `authuser=0` 槽位）
+fn extract_first_active_list_account_email(raw_text: &str) -> Option<String> {
+    let cleaned = crate::colab_probe::strip_xssi_prefix(raw_text);
+    let parsed: serde_json::Value = serde_json::from_str(cleaned).ok()?;
+    let accounts = parsed.as_array()?.get(1)?.as_array()?;
+    for entry in accounts {
+        let Some(row) = entry.as_array() else {
+            continue;
+        };
+        let is_active = parse_gaia_flag_local(row.get(9)) == Some(true)
+            && parse_gaia_flag_local(row.get(14)) != Some(true);
+        if !is_active {
+            continue;
+        }
+        let email = row
+            .get(3)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !email.is_empty() {
+            return Some(email.to_string());
+        }
+    }
+    None
 }

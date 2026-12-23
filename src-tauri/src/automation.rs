@@ -6704,22 +6704,9 @@ async fn execute_protocol_appeal(
                 persist_dirty_protocol_jar(db, account_id, email, &jar);
             }
 
-            // 统一落库口径：
-            // - result.ok == true：按官网 RPC 结果或表单提交状态落 approved / not_banned / submitted / already_submitted
-            // - result.ok == false：仅 family_restricted 保留专属码，其余一律落 "failed"（绝不把表单失败的 both 结果标为 approved/submitted）
-            let outcome_code = if result.ok {
-                if !result.appeal_page_outcome.trim().is_empty() {
-                    result.appeal_page_outcome.clone()
-                } else if result.form_already_submitted {
-                    "already_submitted".to_string()
-                } else {
-                    "submitted".to_string()
-                }
-            } else if result.appeal_page_outcome == "family_restricted" {
-                "family_restricted".to_string()
-            } else {
-                "failed".to_string()
-            };
+            // 统一调用共用纯函数解析落库口径，避免与单账号命令分叉
+            let outcome_code =
+                google_protocol::appeal::resolve_appeal_db_outcome_from_result(&result).to_string();
 
             let mut detail_parts: Vec<String> = Vec::new();
             if !result.appeal_page_message.trim().is_empty() {
@@ -6771,11 +6758,8 @@ async fn execute_protocol_appeal(
                 final_human_reason = Some(hr.to_string());
             }
 
-            let outcome_code = if err.is_login_error() {
-                "needs_login".to_string()
-            } else {
-                "failed".to_string()
-            };
+            let outcome_code =
+                google_protocol::appeal::resolve_appeal_db_outcome_from_error(&err).to_string();
             let patch = AccountAppealPatch {
                 appeal_outcome: Some(outcome_code.clone()),
                 appeal_mode: Some(config.appeal_mode.clone()),

@@ -916,12 +916,14 @@ impl CdpClient {
                     continue;
                 }
 
-                let domain = item
+                let raw_domain = item
                     .get("domain")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .trim()
-                    .trim_end_matches('.')
+                    .trim();
+                let domain = raw_domain
+                    .strip_suffix('.')
+                    .unwrap_or(raw_domain)
                     .to_ascii_lowercase();
                 if !crate::google_protocol::cookies::is_google_domain(&domain) {
                     continue;

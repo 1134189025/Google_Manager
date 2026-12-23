@@ -62,10 +62,10 @@ pub fn from_cdp_cookies(cookies: Vec<crate::cdp::ExtractedCdpCookie>) -> Vec<Goo
     sanitize_and_dedupe_cookies(cookies.into_iter().map(GoogleCookie::from).collect())
 }
 
-/// 标准化域名：去除首尾空白、转小写、去除末尾点号，保留可选前导 `.`
+/// 标准化域名：去除首尾空白、转小写、去除至多一个标准 FQDN 尾点，保留可选前导 `.`
 fn normalize_domain(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    let trimmed = trimmed.trim_end_matches('.');
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(&trimmed);
     trimmed.to_string()
 }
 
@@ -124,7 +124,8 @@ pub fn is_google_domain(domain: &str) -> bool {
     if trimmed.starts_with("..") {
         return false;
     }
-    let without_trailing_dot = trimmed.trim_end_matches('.');
+    // 仅允许标准 FQDN 单个尾点，拒绝 "google.com.." 等非法形式
+    let without_trailing_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
     if without_trailing_dot.is_empty() {
         return false;
     }
