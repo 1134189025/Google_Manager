@@ -265,6 +265,17 @@ pub fn run() {
             asset_commands::focus_automation_window,
             asset_commands::scan_resume_automation_item,
             asset_commands::skip_automation_item,
+            // Google 协议直连与 Cookie 会话仓
+            asset_commands::get_protocol_settings,
+            asset_commands::save_protocol_settings,
+            asset_commands::test_protocol_proxy,
+            asset_commands::get_account_cookie_summary,
+            asset_commands::import_account_cookies,
+            asset_commands::sync_firefox_profile_cookies,
+            asset_commands::verify_account_cookie_session,
+            asset_commands::clear_account_cookies,
+            asset_commands::submit_antigravity_appeal,
+            asset_commands::probe_account_flow,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
