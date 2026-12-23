@@ -11,11 +11,13 @@ use crate::ai_quota::{
     OAuthStartInfo, OAuthStatusInfo,
 };
 use crate::assets_db::{
-    self, AccountCategory, AccountCategoryInput, AccountProbeSettings, AccountProbeSettingsInput,
-    AccountProbeView, AiSubscription, AiSubscriptionInput, AppMonitorSettings, AutomationSettings,
+    self, AccountAppealPatch, AccountCategory, AccountCategoryInput, AccountCookieSummary,
+    AccountFlowPatch, AccountProbeSettings, AccountProbeSettingsInput, AccountProbeView,
+    AiSubscription, AiSubscriptionInput, AppMonitorSettings, AutomationSettings,
     AutomationSettingsInput, CloudflareConnectionInput, CloudflareConnectionView, DomainInput,
-    DomainItem, PaymentCard, PaymentCardInput, Reminder, ReminderInput, RenewalsSummary,
-    ServerInput, ServerItem, ServerProbeUpdate, WorkspaceOverview,
+    DomainItem, PaymentCard, PaymentCardInput, ProtocolSettings, ProtocolSettingsInput, Reminder,
+    ReminderInput, RenewalsSummary, ServerInput, ServerItem, ServerProbeUpdate,
+    StoredAccountCookies, WorkspaceOverview,
 };
 use crate::automation::{
     AutomationJobSnapshot, BrowserAutomationManager, StartAutomationJobRequest,
@@ -26,9 +28,18 @@ use crate::cloudflare::{CloudflareDnsRecord, CloudflareZone, DnsRecordInput};
 use crate::colab_probe::{self, ColabOAuthConfigInput, ColabOAuthConfigView};
 use crate::database::{self, Account, Database};
 use crate::fx::{self, ExchangeRateInfo};
+use crate::google_protocol::{
+    self,
+    cookies::{GoogleCookie, GoogleCookieJar},
+    ProtocolError, ProtocolRuntimeConfig,
+};
 use crate::ssh_client::{self, SftpDirListing, SshSessionInfo, SshSessionManager};
 use crate::tray::{self, WindowCloseSettings};
-use std::path::Path;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 const MAX_TEXT_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -1572,6 +1583,1053 @@ pub fn skip_automation_item(
     account_id: i64,
 ) -> Result<bool, String> {
     mgr.skip_item(account_id)
+}
+
+// ─── Google 协议直连与 Cookie 会话仓 ────────────────────────────────
+
+const MAX_FIREFOX_SYNC_DETAILS: usize = 30;
+const FIREFOX_LIST_ACCOUNTS_URL: &str =
+    "https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&mo=1&origin=https://accounts.google.com";
+const MAX_LIST_ACCOUNTS_DISCOVERY_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProtocolProxyTestResult {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub elapsed_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ImportAccountCookiesInput {
+    #[serde(default)]
+    pub raw_cookies: Option<String>,
+    #[serde(default)]
+    pub firefox_profile_path: Option<String>,
+    #[serde(default)]
+    pub verify_now: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SyncFirefoxCookiesResult {
+    pub scanned: usize,
+    pub matched: usize,
+    pub imported: usize,
+    pub failed: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProtocolSessionVerifyCommandResult {
+    pub ok: bool,
+    pub status: String,
+    pub verified_email: Option<String>,
+    pub message: Option<String>,
+    pub checked_at: String,
+    pub summary: AccountCookieSummary,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AntigravityAppealCommandResult {
+    pub mode: String,
+    pub ok: bool,
+    pub needs_login: bool,
+    pub appeal_page_ok: bool,
+    pub appeal_page_outcome: String,
+    pub appeal_page_message: String,
+    pub form_ok: bool,
+    pub form_already_submitted: bool,
+    pub form_message: String,
+    pub summary_outcome: String,
+    pub checked_at: String,
+    pub probe: AccountProbeView,
+}
+
+fn protocol_runtime_config_from_settings(settings: &ProtocolSettings) -> ProtocolRuntimeConfig {
+    ProtocolRuntimeConfig {
+        proxy_url: settings.proxy_url.clone(),
+        timeout_secs: settings.request_timeout_sec,
+        user_agent: None,
+    }
+}
+
+fn parse_stored_cookies_or_reload_firefox(
+    stored: Option<&StoredAccountCookies>,
+) -> Result<(Vec<GoogleCookie>, bool, Option<String>), String> {
+    if let Some(record) = stored {
+        let raw_json = record.cookies_json.trim();
+        if !raw_json.is_empty() {
+            if let Ok(parsed) = serde_json::from_str::<Vec<GoogleCookie>>(raw_json) {
+                let cleaned = google_protocol::cookies::sanitize_and_dedupe_cookies(parsed);
+                if google_protocol::cookies::has_valid_google_auth_cookies(&cleaned) {
+                    return Ok((cleaned, false, record.source_path.clone()));
+                }
+            }
+        }
+        if let Some(ref src_path) = record.source_path {
+            let trimmed = src_path.trim();
+            if !trimmed.is_empty() {
+                if let Ok(reloaded) =
+                    google_protocol::cookies::read_firefox_profile_cookies(Path::new(trimmed))
+                {
+                    if google_protocol::cookies::has_valid_google_auth_cookies(&reloaded) {
+                        return Ok((reloaded, true, Some(trimmed.to_string())));
+                    }
+                }
+            }
+        }
+    }
+    Err("该账号尚未保存 Google Cookie，请先导入 Cookie 或运行自动登录".to_string())
+}
+
+fn persist_dirty_cookies_if_changed(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    jar: &GoogleCookieJar,
+) {
+    if !jar.is_dirty() {
+        return;
+    }
+    let snapshot = jar.snapshot();
+    if snapshot.is_empty() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        let _ = assets_db::update_account_cookies_json_only(
+            conn,
+            account_id,
+            &json,
+            snapshot.len() as i64,
+        );
+    }
+}
+
+fn map_protocol_err_to_cookie_status(err: &ProtocolError) -> Option<&'static str> {
+    match err {
+        ProtocolError::Unauthenticated(_) | ProtocolError::NoCookies(_) => Some("expired"),
+        ProtocolError::ReauthRequired(_) => Some("reauth_required"),
+        ProtocolError::AccountMismatch(_) => Some("mismatch"),
+        ProtocolError::RateLimited(_) | ProtocolError::Network(_) | ProtocolError::Parse(_) => None,
+    }
+}
+
+fn canonicalize_google_email_local(email: &str) -> String {
+    let lower = email.trim().to_ascii_lowercase();
+    if let Some((local, domain)) = lower.split_once('@') {
+        if domain == "gmail.com" || domain == "googlemail.com" {
+            let clean_local: String = local.chars().filter(|&c| c != '.').collect();
+            return format!("{}@gmail.com", clean_local);
+        }
+    }
+    lower
+}
+
+fn parse_gaia_flag_local(val: Option<&serde_json::Value>) -> Option<bool> {
+    let v = val?;
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => {
+            if n.as_i64() == Some(1) || n.as_f64() == Some(1.0) {
+                Some(true)
+            } else if n.as_i64() == Some(0) || n.as_f64() == Some(0.0) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn discover_active_google_emails_from_cookies(
+    jar: Arc<GoogleCookieJar>,
+    config: &ProtocolRuntimeConfig,
+) -> Result<Vec<String>, ProtocolError> {
+    let client = google_protocol::client::build_protocol_client(jar, config)?;
+    let resp = client
+        .post(FIREFOX_LIST_ACCOUNTS_URL)
+        .header("User-Agent", config.effective_user_agent())
+        .header("Origin", "https://accounts.google.com")
+        .header("Referer", "https://accounts.google.com/")
+        .header("Accept", "*/*")
+        .header("X-Same-Domain", "1")
+        .header(
+            "Content-Type",
+            "application/x-www-form-urlencoded;charset=utf-8",
+        )
+        .body("")
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network(format!("反查 Google 账号列表失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(ProtocolError::Network(format!(
+            "反查 Google 账号列表返回 HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+
+    let body =
+        google_protocol::client::read_body_limited(resp, MAX_LIST_ACCOUNTS_DISCOVERY_BYTES).await?;
+    let cleaned = colab_probe::strip_xssi_prefix(&body);
+    let parsed: serde_json::Value = serde_json::from_str(cleaned)
+        .map_err(|_| ProtocolError::Parse("ListAccounts 响应格式无法解析".to_string()))?;
+    let Some(arr) = parsed.as_array() else {
+        return Ok(Vec::new());
+    };
+    if arr.first().and_then(|v| v.as_str()) != Some("gaia.l.a.r") {
+        return Ok(Vec::new());
+    }
+    let Some(accounts) = arr.get(1).and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut emails = Vec::new();
+    for entry in accounts {
+        let Some(row) = entry.as_array() else {
+            continue;
+        };
+        let is_active = parse_gaia_flag_local(row.get(9)) == Some(true)
+            && parse_gaia_flag_local(row.get(14)) != Some(true);
+        if !is_active {
+            continue;
+        }
+        if let Some(email) = row
+            .get(3)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            emails.push(email.to_ascii_lowercase());
+        }
+    }
+    Ok(emails)
+}
+
+fn push_sync_detail(details: &mut Vec<String>, msg: String) {
+    if details.len() < MAX_FIREFOX_SYNC_DETAILS {
+        details.push(msg);
+    }
+}
+
+#[tauri::command]
+pub fn get_protocol_settings(db: State<Database>) -> Result<ProtocolSettings, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::get_protocol_settings(&conn)
+}
+
+#[tauri::command]
+pub fn save_protocol_settings(
+    db: State<Database>,
+    settings: ProtocolSettingsInput,
+) -> Result<ProtocolSettings, String> {
+    let mut normalized_input = settings;
+    if let Some(ref raw) = normalized_input.proxy_url {
+        if !raw.trim().is_empty() {
+            let normalized = google_protocol::client::normalize_proxy_url(raw)?;
+            normalized_input.proxy_url = Some(normalized.unwrap_or_default());
+        }
+    }
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::save_protocol_settings(&conn, &normalized_input)
+}
+
+#[tauri::command]
+pub async fn test_protocol_proxy(
+    db: State<'_, Database>,
+    proxy_url: Option<String>,
+) -> Result<ProtocolProxyTestResult, String> {
+    let (saved_proxy, timeout_secs) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        (settings.proxy_url, settings.request_timeout_sec)
+    };
+
+    let effective_raw: Option<String> = match proxy_url {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => saved_proxy,
+    };
+
+    let effective_proxy = match effective_raw.as_deref() {
+        Some(raw) => match google_protocol::client::normalize_proxy_url(raw) {
+            Ok(norm) => norm,
+            Err(err) => {
+                return Ok(ProtocolProxyTestResult {
+                    ok: false,
+                    status_code: None,
+                    elapsed_ms: 0,
+                    message: err,
+                });
+            }
+        },
+        None => None,
+    };
+
+    match google_protocol::client::test_proxy_connectivity(effective_proxy.as_deref(), timeout_secs)
+        .await
+    {
+        Ok((status_code, elapsed_ms)) => {
+            let mode_label = if effective_proxy.is_some() {
+                "代理"
+            } else {
+                "直连"
+            };
+            let ok = (200..400).contains(&status_code);
+            let message = if ok {
+                format!(
+                    "{}连通正常（HTTP {}，耗时 {} ms）",
+                    mode_label, status_code, elapsed_ms
+                )
+            } else {
+                format!(
+                    "{}返回异常状态码 HTTP {}（耗时 {} ms）",
+                    mode_label, status_code, elapsed_ms
+                )
+            };
+            Ok(ProtocolProxyTestResult {
+                ok,
+                status_code: Some(status_code),
+                elapsed_ms,
+                message,
+            })
+        }
+        Err(err) => Ok(ProtocolProxyTestResult {
+            ok: false,
+            status_code: None,
+            elapsed_ms: 0,
+            message: err,
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn get_account_cookie_summary(
+    db: State<Database>,
+    account_id: i64,
+) -> Result<AccountCookieSummary, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::get_account_cookie_summary(&conn, account_id)
+}
+
+#[tauri::command]
+pub async fn import_account_cookies(
+    db: State<'_, Database>,
+    account_id: i64,
+    input: ImportAccountCookiesInput,
+) -> Result<AccountCookieSummary, String> {
+    let raw_cookies_opt = input
+        .raw_cookies
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let firefox_path_opt = input
+        .firefox_profile_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (cookies, source, source_path): (Vec<GoogleCookie>, &'static str, Option<String>) =
+        if let Some(raw) = raw_cookies_opt {
+            let parsed = google_protocol::cookies::parse_manual_cookies_auto(raw)?;
+            (parsed, "manual_import", None)
+        } else if let Some(path_str) = firefox_path_opt {
+            let parsed =
+                google_protocol::cookies::read_firefox_profile_cookies(Path::new(path_str))?;
+            (parsed, "firefox_sqlite", Some(path_str.to_string()))
+        } else {
+            return Err("请提供 Cookie 文本或 Firefox 配置目录路径".to_string());
+        };
+
+    if cookies.is_empty() {
+        return Err("未解析到任何有效的未过期 Google Cookie".to_string());
+    }
+    if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
+        return Err(
+            "未检测到关键 Google 鉴权 Cookie（SID / HSID / SSID / SAPISID / __Secure-1PSID / __Secure-3PSID），请确认已登录 Google 账号后重新导出"
+                .to_string(),
+        );
+    }
+
+    let cookies_json =
+        serde_json::to_string(&cookies).map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    let (email, runtime_cfg) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        let _ = assets_db::save_account_cookies(
+            &conn,
+            account_id,
+            &cookies_json,
+            cookies.len() as i64,
+            source,
+            source_path.as_deref(),
+            None,
+            "unknown",
+            &now_rfc3339,
+        )?;
+        (
+            account.email,
+            protocol_runtime_config_from_settings(&settings),
+        )
+    };
+
+    if input.verify_now.unwrap_or(true) {
+        let jar = Arc::new(GoogleCookieJar::new(cookies));
+        let verify_res =
+            google_protocol::session::verify_google_session(Arc::clone(&jar), &email, &runtime_cfg)
+                .await;
+        let verified_at = Utc::now().to_rfc3339();
+
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        if assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+            match verify_res {
+                Ok(res) => {
+                    let _ = assets_db::update_account_cookie_status(
+                        &conn,
+                        account_id,
+                        &res.status,
+                        res.verified_email.as_deref(),
+                        &res.checked_at,
+                    );
+                    if res.status == "valid" {
+                        let _ = assets_db::save_account_browser_login_status(
+                            &conn,
+                            account_id,
+                            "logged_in",
+                            &res.checked_at,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            cookie_status,
+                            None,
+                            &verified_at,
+                        );
+                    }
+                }
+            }
+            persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+        }
+        return assets_db::get_account_cookie_summary(&conn, account_id);
+    }
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::get_account_cookie_summary(&conn, account_id)
+}
+
+#[tauri::command]
+pub async fn sync_firefox_profile_cookies(
+    db: State<'_, Database>,
+    root_dir: Option<String>,
+) -> Result<SyncFirefoxCookiesResult, String> {
+    let (settings, accounts) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        let accounts = database::query_accounts(&conn, None)?;
+        (settings, accounts)
+    };
+
+    let resolved_root = root_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| settings.firefox_profile_root.clone())
+        .ok_or_else(|| "请先指定或保存 Firefox 配置根目录路径".to_string())?;
+
+    let root_path = PathBuf::from(&resolved_root);
+    if !root_path.exists() {
+        return Err(format!(
+            "Firefox 配置根目录不存在: {}",
+            root_path.display()
+        ));
+    }
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if root_path.is_file() {
+        if root_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cookies.sqlite"))
+        {
+            if let Some(parent) = root_path.parent() {
+                candidate_dirs.push(parent.to_path_buf());
+            }
+        }
+    } else {
+        if root_path.join("cookies.sqlite").is_file() {
+            candidate_dirs.push(root_path.clone());
+        }
+        let entries = std::fs::read_dir(&root_path)
+            .map_err(|e| format!("读取 Firefox 配置目录失败 {}: {}", root_path.display(), e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("cookies.sqlite").is_file() {
+                candidate_dirs.push(p);
+            }
+        }
+    }
+    candidate_dirs.sort();
+
+    let mut by_full_email: HashMap<String, (i64, String)> = HashMap::new();
+    let mut by_canonical_email: HashMap<String, (i64, String)> = HashMap::new();
+    let mut by_profile_key: HashMap<String, (i64, String)> = HashMap::new();
+    let mut by_local_prefix: HashMap<String, Option<(i64, String)>> = HashMap::new();
+
+    for acc in &accounts {
+        let email_lower = acc.email.trim().to_ascii_lowercase();
+        if email_lower.is_empty() {
+            continue;
+        }
+        let pair = (acc.id, acc.email.clone());
+        by_full_email.insert(email_lower.clone(), pair.clone());
+        by_canonical_email.insert(canonicalize_google_email_local(&email_lower), pair.clone());
+        by_profile_key.insert(browser::profile_key(&acc.email), pair.clone());
+        if let Some((local, _)) = email_lower.split_once('@') {
+            if !local.is_empty() {
+                by_local_prefix
+                    .entry(local.to_string())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(pair));
+            }
+        }
+    }
+
+    let runtime_cfg = protocol_runtime_config_from_settings(&settings);
+    let mut result = SyncFirefoxCookiesResult {
+        scanned: candidate_dirs.len(),
+        matched: 0,
+        imported: 0,
+        failed: 0,
+        details: Vec::new(),
+    };
+
+    for dir in candidate_dirs {
+        let dir_str = dir.to_string_lossy().to_string();
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let cookies = match google_protocol::cookies::read_firefox_profile_cookies(&dir) {
+            Ok(c) => c,
+            Err(err) => {
+                result.failed += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!("[读取失败] {}: {}", dir_name, err),
+                );
+                continue;
+            }
+        };
+
+        if cookies.is_empty() || !google_protocol::cookies::has_valid_google_auth_cookies(&cookies)
+        {
+            push_sync_detail(
+                &mut result.details,
+                format!("[跳过] {}: 无有效 Google 鉴权 Cookie", dir_name),
+            );
+            continue;
+        }
+
+        let mut matched_account: Option<(i64, String)> = by_full_email
+            .get(&dir_name)
+            .cloned()
+            .or_else(|| by_profile_key.get(&dir_name).cloned())
+            .or_else(|| {
+                by_local_prefix
+                    .get(&dir_name)
+                    .and_then(|slot| slot.clone())
+            });
+        let mut verified_email: Option<String> = None;
+        let mut status = "unknown";
+
+        if matched_account.is_none() {
+            let jar = Arc::new(GoogleCookieJar::new(cookies.clone()));
+            match discover_active_google_emails_from_cookies(jar, &runtime_cfg).await {
+                Ok(active_emails) => {
+                    for active in active_emails {
+                        let canonical = canonicalize_google_email_local(&active);
+                        if let Some(found) = by_full_email
+                            .get(&active)
+                            .or_else(|| by_canonical_email.get(&canonical))
+                            .cloned()
+                        {
+                            matched_account = Some(found);
+                            verified_email = Some(active);
+                            status = "valid";
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    push_sync_detail(
+                        &mut result.details,
+                        format!("[反查失败] {}: {}", dir_name, err),
+                    );
+                }
+            }
+        }
+
+        let Some((account_id, account_email)) = matched_account else {
+            push_sync_detail(
+                &mut result.details,
+                format!("[未匹配] {}: 未找到对应的本库账号", dir_name),
+            );
+            continue;
+        };
+
+        result.matched += 1;
+
+        let cookies_json = match serde_json::to_string(&cookies) {
+            Ok(j) => j,
+            Err(err) => {
+                result.failed += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!("[序列化失败] {}: {}", account_email, err),
+                );
+                continue;
+            }
+        };
+
+        let extracted_at = Utc::now().to_rfc3339();
+        let save_res = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let saved = assets_db::save_account_cookies(
+                &conn,
+                account_id,
+                &cookies_json,
+                cookies.len() as i64,
+                "firefox_sqlite",
+                Some(&dir_str),
+                verified_email.as_deref(),
+                status,
+                &extracted_at,
+            );
+            if saved.is_ok() && status == "valid" {
+                let _ = assets_db::update_account_cookie_status(
+                    &conn,
+                    account_id,
+                    "valid",
+                    verified_email.as_deref(),
+                    &extracted_at,
+                );
+                let _ = assets_db::save_account_browser_login_status(
+                    &conn,
+                    account_id,
+                    "logged_in",
+                    &extracted_at,
+                );
+            }
+            saved
+        };
+
+        match save_res {
+            Ok(_) => {
+                result.imported += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!(
+                        "[已导入] {} ← {} ({} 条 Cookie)",
+                        account_email,
+                        dir_name,
+                        cookies.len()
+                    ),
+                );
+            }
+            Err(err) => {
+                result.failed += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!("[保存失败] {}: {}", account_email, err),
+                );
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn verify_account_cookie_session(
+    db: State<'_, Database>,
+    account_id: i64,
+) -> Result<ProtocolSessionVerifyCommandResult, String> {
+    let (email, stored, runtime_cfg) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let stored = assets_db::get_account_cookies(&conn, account_id)?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        (
+            account.email,
+            stored,
+            protocol_runtime_config_from_settings(&settings),
+        )
+    };
+
+    let (cookies, reloaded_from_firefox, reloaded_source_path) =
+        parse_stored_cookies_or_reload_firefox(stored.as_ref())?;
+
+    if reloaded_from_firefox {
+        if let Ok(json) = serde_json::to_string(&cookies) {
+            let now = Utc::now().to_rfc3339();
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let _ = assets_db::save_account_cookies(
+                &conn,
+                account_id,
+                &json,
+                cookies.len() as i64,
+                "firefox_sqlite",
+                reloaded_source_path.as_deref(),
+                None,
+                "unknown",
+                &now,
+            );
+        }
+    }
+
+    let jar = Arc::new(GoogleCookieJar::new(cookies));
+    let verify_res =
+        google_protocol::session::verify_google_session(Arc::clone(&jar), &email, &runtime_cfg)
+            .await;
+    let checked_at = Utc::now().to_rfc3339();
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let email_unchanged = assets_db::verify_account_email_unchanged(&conn, account_id, &email)?;
+
+    match verify_res {
+        Ok(res) => {
+            if email_unchanged {
+                let _ = assets_db::update_account_cookie_status(
+                    &conn,
+                    account_id,
+                    &res.status,
+                    res.verified_email.as_deref(),
+                    &res.checked_at,
+                );
+                if res.status == "valid" {
+                    let _ = assets_db::save_account_browser_login_status(
+                        &conn,
+                        account_id,
+                        "logged_in",
+                        &res.checked_at,
+                    );
+                }
+                persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+            }
+            let summary = assets_db::get_account_cookie_summary(&conn, account_id)?;
+            Ok(ProtocolSessionVerifyCommandResult {
+                ok: res.ok,
+                status: res.status,
+                verified_email: res.verified_email,
+                message: res.message,
+                checked_at: res.checked_at,
+                summary,
+            })
+        }
+        Err(err) => {
+            let status_str = map_protocol_err_to_cookie_status(&err)
+                .unwrap_or("error")
+                .to_string();
+            if email_unchanged {
+                if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
+                    let _ = assets_db::update_account_cookie_status(
+                        &conn,
+                        account_id,
+                        cookie_status,
+                        None,
+                        &checked_at,
+                    );
+                }
+                persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+            }
+            let summary = assets_db::get_account_cookie_summary(&conn, account_id)?;
+            Ok(ProtocolSessionVerifyCommandResult {
+                ok: false,
+                status: status_str,
+                verified_email: None,
+                message: Some(err.to_user_message()),
+                checked_at,
+                summary,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn clear_account_cookies(
+    db: State<Database>,
+    account_id: i64,
+) -> Result<AccountCookieSummary, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    assets_db::clear_account_cookies(&conn, account_id)?;
+    assets_db::get_account_cookie_summary(&conn, account_id)
+}
+
+#[tauri::command]
+pub async fn submit_antigravity_appeal(
+    db: State<'_, Database>,
+    account_id: i64,
+    mode: Option<String>,
+) -> Result<AntigravityAppealCommandResult, String> {
+    let (email, stored, runtime_cfg) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let stored = assets_db::get_account_cookies(&conn, account_id)?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        (
+            account.email,
+            stored,
+            protocol_runtime_config_from_settings(&settings),
+        )
+    };
+
+    let (cookies, _, _) = parse_stored_cookies_or_reload_firefox(stored.as_ref())?;
+    let jar = Arc::new(GoogleCookieJar::new(cookies));
+    let requested_mode = mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("both");
+
+    let appeal_res = google_protocol::appeal::submit_antigravity_appeal(
+        Arc::clone(&jar),
+        &email,
+        requested_mode,
+        &runtime_cfg,
+    )
+    .await;
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    match appeal_res {
+        Ok(res) => {
+            let db_outcome = if !res.appeal_page_outcome.trim().is_empty() {
+                res.appeal_page_outcome.clone()
+            } else if res.form_already_submitted {
+                "already_submitted".to_string()
+            } else if res.ok {
+                "submitted".to_string()
+            } else {
+                "failed".to_string()
+            };
+            let patch = AccountAppealPatch {
+                appeal_outcome: Some(db_outcome),
+                appeal_mode: Some(res.mode.clone()),
+                appeal_message: if res.summary_outcome.trim().is_empty() {
+                    None
+                } else {
+                    Some(res.summary_outcome.clone())
+                },
+                appeal_checked_at: res.checked_at.clone(),
+            };
+
+            let probe = {
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+                    return Err("申诉期间该账号邮箱已变更或账号已删除，已放弃写入结果".to_string());
+                }
+                if res.needs_login {
+                    let _ = assets_db::update_account_cookie_status(
+                        &conn,
+                        account_id,
+                        "expired",
+                        None,
+                        &res.checked_at,
+                    );
+                }
+                persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+                assets_db::save_account_appeal_result(&conn, account_id, &patch)?
+            };
+
+            Ok(AntigravityAppealCommandResult {
+                mode: res.mode,
+                ok: res.ok,
+                needs_login: res.needs_login,
+                appeal_page_ok: res.appeal_page_ok,
+                appeal_page_outcome: res.appeal_page_outcome,
+                appeal_page_message: res.appeal_page_message,
+                form_ok: res.form_ok,
+                form_already_submitted: res.form_already_submitted,
+                form_message: res.form_message,
+                summary_outcome: res.summary_outcome,
+                checked_at: res.checked_at,
+                probe,
+            })
+        }
+        Err(err) => {
+            let err_msg = err.to_user_message();
+            let needs_login = err.is_login_error();
+            let patch = AccountAppealPatch {
+                appeal_outcome: Some(if needs_login {
+                    "needs_login".to_string()
+                } else {
+                    "failed".to_string()
+                }),
+                appeal_mode: Some(requested_mode.to_string()),
+                appeal_message: Some(err_msg.clone()),
+                appeal_checked_at: now_rfc3339.clone(),
+            };
+
+            let probe = {
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                if assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+                    if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            cookie_status,
+                            None,
+                            &now_rfc3339,
+                        );
+                    }
+                    persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+                    assets_db::save_account_appeal_result(&conn, account_id, &patch)?
+                } else {
+                    return Err("申诉期间该账号邮箱已变更或账号已删除，已放弃写入结果".to_string());
+                }
+            };
+
+            Ok(AntigravityAppealCommandResult {
+                mode: requested_mode.to_string(),
+                ok: false,
+                needs_login,
+                appeal_page_ok: false,
+                appeal_page_outcome: if needs_login {
+                    "needs_login".to_string()
+                } else {
+                    "failed".to_string()
+                },
+                appeal_page_message: err_msg.clone(),
+                form_ok: false,
+                form_already_submitted: false,
+                form_message: err_msg.clone(),
+                summary_outcome: err_msg,
+                checked_at: now_rfc3339,
+                probe,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn probe_account_flow(
+    db: State<'_, Database>,
+    in_flight: State<'_, AccountProbeInFlight>,
+    account_id: i64,
+) -> Result<AccountProbeRunResult, String> {
+    let _guard = in_flight.try_acquire(account_id)?;
+
+    let (email, stored, runtime_cfg) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let stored = assets_db::get_account_cookies(&conn, account_id)?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        (
+            account.email,
+            stored,
+            protocol_runtime_config_from_settings(&settings),
+        )
+    };
+
+    let (cookies, _, _) = parse_stored_cookies_or_reload_firefox(stored.as_ref())?;
+    let jar = Arc::new(GoogleCookieJar::new(cookies));
+
+    let flow_res = google_protocol::flow::probe_flow_credits(Arc::clone(&jar), &runtime_cfg).await;
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let (patch, err_cookie_status) = match flow_res {
+        Ok(res) => (
+            AccountFlowPatch {
+                flow_credits: res.credits,
+                flow_subscription_credits: res.subscription_credits,
+                flow_topup_credits: res.top_up_credits,
+                flow_paygate_tier: res.user_paygate_tier,
+                flow_sku: res.sku,
+                flow_service_tier: res.service_tier,
+                flow_refresh_time: res.refresh_time,
+                flow_status: Some(res.state),
+                flow_error: res.error,
+                flow_checked_at: res.checked_at,
+                clear_credits_on_error: false,
+            },
+            None,
+        ),
+        Err(err) => {
+            let msg = err.to_user_message();
+            warnings.push(format!("Flow 积分探测失败：{}", msg));
+            let flow_status = if err.is_login_error() {
+                "unauthenticated"
+            } else {
+                "error"
+            };
+            let cookie_status = map_protocol_err_to_cookie_status(&err);
+            (
+                AccountFlowPatch {
+                    flow_credits: None,
+                    flow_subscription_credits: None,
+                    flow_topup_credits: None,
+                    flow_paygate_tier: None,
+                    flow_sku: None,
+                    flow_service_tier: None,
+                    flow_refresh_time: None,
+                    flow_status: Some(flow_status.to_string()),
+                    flow_error: Some(msg),
+                    flow_checked_at: now_rfc3339.clone(),
+                    clear_credits_on_error: false,
+                },
+                cookie_status,
+            )
+        }
+    };
+
+    let (probe, account) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+            return Err("检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果".to_string());
+        }
+        if let Some(cookie_status) = err_cookie_status {
+            let _ = assets_db::update_account_cookie_status(
+                &conn,
+                account_id,
+                cookie_status,
+                None,
+                &now_rfc3339,
+            );
+        }
+        persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+        let probe = assets_db::save_account_flow_result(&conn, account_id, &patch)?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        (probe, account)
+    };
+
+    Ok(AccountProbeRunResult {
+        probe,
+        account,
+        status_synced: false,
+        warnings,
+    })
 }
 
 #[cfg(test)]
