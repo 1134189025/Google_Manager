@@ -15,6 +15,7 @@ mod database;
 mod domain_probe;
 mod fx;
 mod google_auto_login;
+mod google_protocol;
 mod membership_probe;
 mod security_rotate_password;
 mod security_rotate_totp;
