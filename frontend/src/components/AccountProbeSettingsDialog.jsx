@@ -1,8 +1,41 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, Loader2, Settings, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Bot, FolderDown, Globe, Loader2, Settings, ShieldCheck, Trash2, Wifi, X } from 'lucide-react';
 import api from '../services/api';
 import { DEFAULT_AUTOMATION_SETTINGS } from '../hooks/useBrowserAutomation';
 import { renderInBody } from '../utils/portal';
+
+const DEFAULT_PROTOCOL_SETTINGS = {
+    proxyUrl: '',
+    enabled: true,
+    fallbackToBrowser: true,
+    concurrency: 6,
+    requestTimeoutSec: 20,
+    firefoxProfileRoot: '',
+};
+
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+
+const validateProtocolProxyUrl = (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    if (/[\s\u0000-\u001F\u007F]/.test(text)) {
+        return '协议代理地址格式无效：不能包含空白或控制字符';
+    }
+    const normalized = text.includes('://') ? text : `http://${text}`;
+    let parsed;
+    try {
+        parsed = new URL(normalized);
+    } catch {
+        return '协议代理地址格式无效，请输入合法的 http / https / socks5 / socks5h 地址';
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+        return '协议代理地址仅支持 http://、https://、socks5:// 或 socks5h://';
+    }
+    if (!parsed.hostname) {
+        return '协议代理地址缺少有效主机名（host）';
+    }
+    return '';
+};
 
 const parseClampedInt = (raw, fallback, min, max) => {
     const text = String(raw ?? '').trim();
@@ -27,6 +60,7 @@ const AUTO_REFRESH_OPTIONS = [
 const AccountProbeSettingsDialog = ({
     isOpen,
     onSaved,
+    onSettingsSaved,
     onNotify,
     onClose,
 }) => {
@@ -54,6 +88,11 @@ const AccountProbeSettingsDialog = ({
         skipAlreadyLoggedIn: DEFAULT_AUTOMATION_SETTINGS.skipAlreadyLoggedIn,
     });
 
+    const [protocolForm, setProtocolForm] = useState({ ...DEFAULT_PROTOCOL_SETTINGS });
+    const [testingProxy, setTestingProxy] = useState(false);
+    const [proxyTestResult, setProxyTestResult] = useState(null);
+    const [syncingFirefox, setSyncingFirefox] = useState(false);
+
     const [geminiConfig, setGeminiConfig] = useState(null);
     const [colabConfig, setColabConfig] = useState(null);
 
@@ -68,19 +107,28 @@ const AccountProbeSettingsDialog = ({
     const editingProviderRef = useRef(editingProvider);
     editingProviderRef.current = editingProvider;
 
+    const notifySettingsSaved = (payload) => {
+        onSaved?.(payload);
+        onSettingsSaved?.(payload);
+    };
+
     useEffect(() => {
         if (!isOpen) return undefined;
         let cancelled = false;
         setLoading(true);
         setError('');
         setEditingProvider(null);
+        setProxyTestResult(null);
+        setTestingProxy(false);
+        setSyncingFirefox(false);
         Promise.all([
             api.getAccountProbeSettings?.(),
             api.getGeminiOauthConfig?.(),
             api.getColabOauthConfig?.(),
             api.getAutomationSettings?.(),
+            api.getProtocolSettings?.(),
         ])
-            .then(([settingsRes, gemRes, colRes, autoRes]) => {
+            .then(([settingsRes, gemRes, colRes, autoRes, protoRes]) => {
                 if (cancelled) return;
                 if (settingsRes?.success && settingsRes.data) {
                     setForm({
@@ -104,6 +152,16 @@ const AccountProbeSettingsDialog = ({
                         enablePreflight: autoRes.data.enablePreflight !== false,
                         enableMembershipScan: autoRes.data.enableMembershipScan !== false,
                         skipAlreadyLoggedIn: autoRes.data.skipAlreadyLoggedIn !== false,
+                    });
+                }
+                if (protoRes?.success && protoRes.data) {
+                    setProtocolForm({
+                        proxyUrl: String(protoRes.data.proxyUrl ?? ''),
+                        enabled: protoRes.data.enabled !== false,
+                        fallbackToBrowser: protoRes.data.fallbackToBrowser !== false,
+                        concurrency: parseClampedInt(protoRes.data.concurrency, DEFAULT_PROTOCOL_SETTINGS.concurrency, 1, 20),
+                        requestTimeoutSec: parseClampedInt(protoRes.data.requestTimeoutSec, DEFAULT_PROTOCOL_SETTINGS.requestTimeoutSec, 5, 60),
+                        firefoxProfileRoot: String(protoRes.data.firefoxProfileRoot ?? ''),
                     });
                 }
             })
@@ -132,27 +190,75 @@ const AccountProbeSettingsDialog = ({
 
     const handleSaveSettings = async (e) => {
         e.preventDefault();
-        setSaving(true);
         setError('');
+        const trimmedProxyUrl = String(protocolForm.proxyUrl ?? '').trim();
+        const proxyValidationError = validateProtocolProxyUrl(trimmedProxyUrl);
+        if (proxyValidationError) {
+            setError(proxyValidationError);
+            onNotify?.(proxyValidationError, 'error');
+            return;
+        }
+        const payload = {
+            autoSyncStatus: Boolean(form.autoSyncStatus),
+            respectManualStatus: Boolean(form.respectManualStatus),
+            openOauthInAccountBrowser: Boolean(form.openOauthInAccountBrowser),
+            batchDelayMs: parseClampedInt(form.batchDelayMs, 2000, 500, 10000),
+            autoRefreshHours: Number(form.autoRefreshHours) || 0,
+        };
+        const autoPayload = {
+            concurrency: parseClampedInt(autoForm.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
+            staggerMs: parseClampedInt(autoForm.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
+            itemDelayMs: parseClampedInt(autoForm.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
+            humanTimeoutSec: parseClampedInt(autoForm.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
+            maxWaitingHuman: parseClampedInt(autoForm.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
+            closeBrowserAfterLogin: Boolean(autoForm.closeBrowserAfterLogin),
+            enablePreflight: Boolean(autoForm.enablePreflight),
+            enableMembershipScan: Boolean(autoForm.enableMembershipScan),
+            skipAlreadyLoggedIn: Boolean(autoForm.skipAlreadyLoggedIn),
+        };
+        const protocolPayload = {
+            // 清空后显式传 '' 以清除旧代理 / 旧目录配置
+            proxyUrl: trimmedProxyUrl,
+            enabled: Boolean(protocolForm.enabled),
+            fallbackToBrowser: Boolean(protocolForm.fallbackToBrowser),
+            concurrency: parseClampedInt(protocolForm.concurrency, DEFAULT_PROTOCOL_SETTINGS.concurrency, 1, 20),
+            requestTimeoutSec: parseClampedInt(protocolForm.requestTimeoutSec, DEFAULT_PROTOCOL_SETTINGS.requestTimeoutSec, 5, 60),
+            firefoxProfileRoot: String(protocolForm.firefoxProfileRoot ?? '').trim(),
+        };
+        // 将夹紧后的合法数值同步回显到表单再提交
+        setForm(prev => ({
+            ...prev,
+            batchDelayMs: payload.batchDelayMs,
+            autoRefreshHours: payload.autoRefreshHours,
+        }));
+        setAutoForm(prev => ({
+            ...prev,
+            concurrency: autoPayload.concurrency,
+            staggerMs: autoPayload.staggerMs,
+            itemDelayMs: autoPayload.itemDelayMs,
+            humanTimeoutSec: autoPayload.humanTimeoutSec,
+            maxWaitingHuman: autoPayload.maxWaitingHuman,
+        }));
+        setProtocolForm(prev => ({
+            ...prev,
+            proxyUrl: protocolPayload.proxyUrl,
+            concurrency: protocolPayload.concurrency,
+            requestTimeoutSec: protocolPayload.requestTimeoutSec,
+            firefoxProfileRoot: protocolPayload.firefoxProfileRoot,
+        }));
+
+        setSaving(true);
         try {
-            const payload = {
-                autoSyncStatus: Boolean(form.autoSyncStatus),
-                respectManualStatus: Boolean(form.respectManualStatus),
-                openOauthInAccountBrowser: Boolean(form.openOauthInAccountBrowser),
-                batchDelayMs: parseClampedInt(form.batchDelayMs, 2000, 500, 10000),
-                autoRefreshHours: Number(form.autoRefreshHours) || 0,
-            };
-            const autoPayload = {
-                concurrency: parseClampedInt(autoForm.concurrency, DEFAULT_AUTOMATION_SETTINGS.concurrency, 1, 8),
-                staggerMs: parseClampedInt(autoForm.staggerMs, DEFAULT_AUTOMATION_SETTINGS.staggerMs, 300, 10000),
-                itemDelayMs: parseClampedInt(autoForm.itemDelayMs, DEFAULT_AUTOMATION_SETTINGS.itemDelayMs, 500, 10000),
-                humanTimeoutSec: parseClampedInt(autoForm.humanTimeoutSec, DEFAULT_AUTOMATION_SETTINGS.humanTimeoutSec, 0, 3600),
-                maxWaitingHuman: parseClampedInt(autoForm.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
-                closeBrowserAfterLogin: Boolean(autoForm.closeBrowserAfterLogin),
-                enablePreflight: Boolean(autoForm.enablePreflight),
-                enableMembershipScan: Boolean(autoForm.enableMembershipScan),
-                skipAlreadyLoggedIn: Boolean(autoForm.skipAlreadyLoggedIn),
-            };
+            // 先串行校验并保存协议与代理设置，失败时立即中止，杜绝代理报错导致其他两组脏写入
+            const protoRes = typeof api.saveProtocolSettings === 'function'
+                ? await api.saveProtocolSettings(protocolPayload)
+                : { success: true };
+            if (protoRes?.success === false) {
+                const msg = `保存失败 — 协议与代理设置：${protoRes?.message || '未知错误'}`;
+                setError(msg);
+                onNotify?.(msg, 'error');
+                return;
+            }
             const [res, autoRes] = await Promise.all([
                 api.saveAccountProbeSettings(payload),
                 typeof api.saveAutomationSettings === 'function'
@@ -161,30 +267,98 @@ const AccountProbeSettingsDialog = ({
             ]);
             const probeSaved = Boolean(res?.success && res.data);
             const autoSaved = autoRes?.success !== false;
-            if (probeSaved && autoSaved) {
-                onSaved?.({
+            const protoSaved = protoRes?.success !== false;
+            if (probeSaved && autoSaved && protoSaved) {
+                notifySettingsSaved({
                     probeSettings: res.data,
                     automationSettings: autoRes?.data || null,
+                    protocolSettings: protoRes?.data || null,
                 });
-                onNotify?.('已保存账号检测与自动化设置');
+                onNotify?.('已保存账号检测、自动化与协议设置');
                 onClose?.();
             } else {
-                if (probeSaved || (autoSaved && autoRes?.data)) {
-                    onSaved?.({
+                if (probeSaved || (autoSaved && autoRes?.data) || (protoSaved && protoRes?.data)) {
+                    notifySettingsSaved({
                         probeSettings: probeSaved ? res.data : null,
                         automationSettings: autoSaved ? (autoRes?.data || null) : null,
+                        protocolSettings: protoSaved ? (protoRes?.data || null) : null,
                     });
                 }
-                setError(
-                    !probeSaved && !autoSaved
-                        ? (res?.message || autoRes?.message || '保存设置失败')
-                        : !probeSaved
-                            ? `检测设置保存失败（自动化设置已保存）：${res?.message || '未知错误'}`
-                            : `自动化设置保存失败（检测设置已保存）：${autoRes?.message || '未知错误'}`,
-                );
+                const failedParts = [];
+                if (!probeSaved) failedParts.push(`检测设置：${res?.message || '未知错误'}`);
+                if (!autoSaved) failedParts.push(`自动化设置：${autoRes?.message || '未知错误'}`);
+                if (!protoSaved) failedParts.push(`协议与代理设置：${protoRes?.message || '未知错误'}`);
+                const savedParts = [];
+                if (probeSaved) savedParts.push('检测设置');
+                if (autoSaved) savedParts.push('自动化设置');
+                if (protoSaved) savedParts.push('协议设置');
+                const savedHint = savedParts.length > 0 ? `（已保存：${savedParts.join('、')}）` : '';
+                setError(`保存失败${savedHint} — ${failedParts.join('；')}`);
             }
         } finally {
             setSaving(false);
+        }
+    };
+
+    const handleTestProtocolProxy = async () => {
+        if (testingProxy || typeof api.testProtocolProxy !== 'function') return;
+        setTestingProxy(true);
+        setProxyTestResult(null);
+        try {
+            const rawProxy = String(protocolForm.proxyUrl ?? '').trim();
+            const res = await api.testProtocolProxy(rawProxy);
+            if (res?.success && res.data) {
+                setProxyTestResult({
+                    ok: Boolean(res.data.ok),
+                    statusCode: res.data.statusCode ?? null,
+                    elapsedMs: Number(res.data.elapsedMs ?? 0),
+                    message: String(res.data.message || ''),
+                });
+            } else {
+                setProxyTestResult({
+                    ok: false,
+                    statusCode: null,
+                    elapsedMs: 0,
+                    message: res?.message || '测试代理连通失败',
+                });
+            }
+        } catch (err) {
+            setProxyTestResult({
+                ok: false,
+                statusCode: null,
+                elapsedMs: 0,
+                message: err instanceof Error ? err.message : String(err || '测试代理连通失败'),
+            });
+        } finally {
+            setTestingProxy(false);
+        }
+    };
+
+    const handleSyncFirefoxCookies = async () => {
+        if (syncingFirefox || typeof api.syncFirefoxProfileCookies !== 'function') return;
+        setSyncingFirefox(true);
+        setError('');
+        try {
+            const rootDir = String(protocolForm.firefoxProfileRoot ?? '').trim() || null;
+            const res = await api.syncFirefoxProfileCookies(rootDir);
+            if (res?.success && res.data) {
+                const { scanned = 0, matched = 0, imported = 0, failed = 0 } = res.data;
+                const summary = `Firefox / Camoufox Cookie 导入完成：扫描 ${scanned} 个目录，匹配 ${matched} 个，成功导入 ${imported} 个${failed > 0 ? `，失败 ${failed} 个` : ''}`;
+                onNotify?.(summary, failed > 0 && imported === 0 ? 'error' : 'success');
+                if (imported > 0) {
+                    notifySettingsSaved({ cookiesSynced: res.data });
+                }
+            } else {
+                const msg = res?.message || '批量导入 Firefox Cookie 失败';
+                setError(msg);
+                onNotify?.(msg, 'error');
+            }
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err || '批量导入 Firefox Cookie 失败');
+            setError(msg);
+            onNotify?.(msg, 'error');
+        } finally {
+            setSyncingFirefox(false);
         }
     };
 
@@ -289,6 +463,7 @@ const AccountProbeSettingsDialog = ({
                                 {/* 同步与防风控设置（独立表单，避免与下方内联 OAuth 凭据输入互相串扰回车提交） */}
                                 <form
                                     id="account-probe-settings-form"
+                                    noValidate
                                     onSubmit={handleSaveSettings}
                                     className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3"
                                 >
@@ -528,6 +703,144 @@ const AccountProbeSettingsDialog = ({
                                                     <span className="text-[10.5px] gm-text-3">同步识别家庭组角色、成员数与订阅方案</span>
                                                 </span>
                                             </label>
+                                        </div>
+                                    </div>
+
+                                    {/* Google 协议与代理配置 */}
+                                    <div className="pt-3 mt-1 border-t border-[var(--border-light)] space-y-3">
+                                        <div className="text-xs font-semibold flex items-center gap-1.5">
+                                            <Globe size={14} style={{ color: 'var(--primary)' }} />
+                                            <span>Google 协议与代理配置</span>
+                                        </div>
+
+                                        <label className="flex items-start gap-2.5 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={protocolForm.enabled}
+                                                onChange={(e) => setProtocolForm(prev => ({ ...prev, enabled: e.target.checked }))}
+                                                className="gm-checkbox mt-0.5"
+                                            />
+                                            <span className="text-xs">
+                                                <span className="font-medium block">启用纯 HTTP 协议引擎</span>
+                                                <span className="text-[11px] gm-text-3">
+                                                    优先使用纯协议完成会话核验、Colab、Flow 积分与家庭组/会员探测，大幅减少启动浏览器
+                                                </span>
+                                            </span>
+                                        </label>
+
+                                        <label className="flex items-start gap-2.5 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={protocolForm.fallbackToBrowser}
+                                                disabled={!protocolForm.enabled}
+                                                onChange={(e) => setProtocolForm(prev => ({ ...prev, fallbackToBrowser: e.target.checked }))}
+                                                className="gm-checkbox mt-0.5"
+                                            />
+                                            <span className={`text-xs ${!protocolForm.enabled ? 'opacity-50' : ''}`}>
+                                                <span className="font-medium block">协议会话失效时自动回退浏览器</span>
+                                                <span className="text-[11px] gm-text-3">
+                                                    一键全检时若 Cookie 缺失或过期，自动拉起独立浏览器登录并抽取最新 Cookie 存库
+                                                </span>
+                                            </span>
+                                        </label>
+
+                                        <div className="space-y-1">
+                                            <span className="text-xs font-medium block">协议代理地址</span>
+                                            <div className="flex items-center gap-2">
+                                                <input
+                                                    type="text"
+                                                    value={protocolForm.proxyUrl}
+                                                    onChange={(e) => {
+                                                        setProtocolForm(prev => ({ ...prev, proxyUrl: e.target.value }));
+                                                        if (proxyTestResult) setProxyTestResult(null);
+                                                    }}
+                                                    placeholder="http://127.0.0.1:7890 或 socks5h://user:pass@host:port（留空直连）"
+                                                    className="gm-input flex-1 text-xs font-mono"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    disabled={testingProxy || saving}
+                                                    onClick={handleTestProtocolProxy}
+                                                    className="gm-btn gm-btn-secondary text-xs py-1.5 px-2.5 shrink-0"
+                                                >
+                                                    {testingProxy ? <Loader2 size={12} className="animate-spin" /> : <Wifi size={12} />}
+                                                    <span>{testingProxy ? '测试中…' : '测试连通'}</span>
+                                                </button>
+                                            </div>
+                                            {proxyTestResult && (
+                                                <div
+                                                    className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                                                        proxyTestResult.ok
+                                                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                                            : 'border-red-500/30 bg-red-500/10 text-red-400'
+                                                    }`}
+                                                >
+                                                    {proxyTestResult.ok
+                                                        ? `连通成功${proxyTestResult.statusCode ? ` · HTTP ${proxyTestResult.statusCode}` : ''}${proxyTestResult.elapsedMs > 0 ? ` · ${proxyTestResult.elapsedMs}ms` : ''}${proxyTestResult.message ? `（${proxyTestResult.message}）` : ''}`
+                                                        : `连通失败：${proxyTestResult.message || '无法访问目标节点'}`}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">纯协议并发数</span>
+                                                <input
+                                                    type="number"
+                                                    min={1}
+                                                    max={20}
+                                                    step={1}
+                                                    value={protocolForm.concurrency}
+                                                    onChange={(e) => setProtocolForm(prev => ({
+                                                        ...prev,
+                                                        concurrency: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">范围 1~20（默认 6）</span>
+                                            </label>
+
+                                            <label className="block space-y-1">
+                                                <span className="text-xs font-medium">单请求超时（秒）</span>
+                                                <input
+                                                    type="number"
+                                                    min={5}
+                                                    max={60}
+                                                    step={1}
+                                                    value={protocolForm.requestTimeoutSec}
+                                                    onChange={(e) => setProtocolForm(prev => ({
+                                                        ...prev,
+                                                        requestTimeoutSec: e.target.value === '' ? '' : e.target.value,
+                                                    }))}
+                                                    className="gm-input w-full text-xs font-mono"
+                                                />
+                                                <span className="text-[10.5px] gm-text-3 block">范围 5~60 秒（默认 20 秒）</span>
+                                            </label>
+                                        </div>
+
+                                        <div className="space-y-1">
+                                            <span className="text-xs font-medium block">Camoufox / Firefox 配置根目录（可选）</span>
+                                            <div className="flex items-center gap-2">
+                                                <input
+                                                    type="text"
+                                                    value={protocolForm.firefoxProfileRoot}
+                                                    onChange={(e) => setProtocolForm(prev => ({ ...prev, firefoxProfileRoot: e.target.value }))}
+                                                    placeholder="留空自动探测常见配置目录，或填入含 cookies.sqlite 子目录的根路径"
+                                                    className="gm-input flex-1 text-xs font-mono"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    disabled={syncingFirefox || saving}
+                                                    onClick={handleSyncFirefoxCookies}
+                                                    className="gm-btn gm-btn-secondary text-xs py-1.5 px-2.5 shrink-0"
+                                                >
+                                                    {syncingFirefox ? <Loader2 size={12} className="animate-spin" /> : <FolderDown size={12} />}
+                                                    <span>{syncingFirefox ? '导入中…' : '从目录批量导入 Cookie'}</span>
+                                                </button>
+                                            </div>
+                                            <span className="text-[10.5px] gm-text-3 block">
+                                                扫描配置目录下的 Firefox / Camoufox 会话数据库，按邮箱自动匹配并写入账号 Cookie 库
+                                            </span>
                                         </div>
                                     </div>
                                 </form>

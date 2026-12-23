@@ -25,6 +25,9 @@ const RUNNING_ITEM_STATUSES = new Set([
     'probing_antigravity',
     'probing_membership',
     'probing_colab',
+    'verifying_cookie',
+    'probing_flow',
+    'appealing',
     'rotating_password',
     'rotating_totp',
 ]);

@@ -597,6 +597,8 @@ const AccountListView = ({
             closeBrowserAfterLogin: Boolean(automation.settings?.closeBrowserAfterLogin),
             enablePreflight: automation.settings?.enablePreflight !== false,
             enableMembershipScan: automation.settings?.enableMembershipScan !== false,
+            enableFlowProbe: true,
+            allowBrowserFallback: true,
             skipAlreadyLoggedIn: false,
             forceRecheck: true,
         });
@@ -1154,7 +1156,8 @@ const AccountListView = ({
         }
         const probe = accountProbes.probesById[acc.id];
         const hasAnyChannel = Boolean(
-            probe?.hasGeminiOauth
+            probe?.hasCookies
+            || probe?.hasGeminiOauth
             || probe?.hasColabOauth
             || browserStatuses?.[acc.email] === 'created',
         );
@@ -1164,6 +1167,7 @@ const AccountListView = ({
         }
         await accountProbes.probeAccount(acc.id, {
             scope: 'all',
+            allowProtocol: true,
             allowBrowserFallback: true,
             forceRefresh: true,
         });
@@ -1195,6 +1199,22 @@ const AccountListView = ({
             return;
         }
         openAutomationCenter('full_probe', 'selected', { startNew: true });
+    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
+
+    const handleBatchProtocolProbe = useCallback(() => {
+        if (selectedAccountIds.length === 0) {
+            onNotify?.('请先勾选至少一个账号后再执行批量协议全检', 'warning');
+            return;
+        }
+        openAutomationCenter('protocol_probe', 'selected', { startNew: true });
+    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
+
+    const handleBatchProtocolAppeal = useCallback(() => {
+        if (selectedAccountIds.length === 0) {
+            onNotify?.('请先勾选至少一个账号后再执行批量协议申诉', 'warning');
+            return;
+        }
+        openAutomationCenter('protocol_appeal', 'selected', { startNew: true });
     }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
     const handleBatchRotateSecurity = useCallback(() => {
@@ -1234,19 +1254,20 @@ const AccountListView = ({
             onNotify?.('所选账号正在执行浏览器自动化任务，请等待完成后再手动批量检测', 'info');
             return;
         }
-        const headlessCount = targetIds.filter(
-            id => !accountProbes.probesById[id]?.hasColabOauth,
-        ).length;
+        const headlessCount = targetIds.filter((id) => {
+            const p = accountProbes.probesById[id];
+            return !p?.hasCookies && !p?.hasColabOauth;
+        }).length;
         const estMin = headlessCount * 3;
         const estMax = headlessCount * 5;
         const extraWarn = headlessCount > 10
-            ? `\n\n⚠️ 本次涉及 ${headlessCount} 个无头浏览器任务（超过 10 个），持续冷启可能带来较长时间的 CPU/磁盘负载，建议优先配置 Colab OAuth 或分批勾选。`
+            ? `\n\n⚠️ 本次涉及 ${headlessCount} 个无头浏览器兜底任务（超过 10 个），持续冷启可能带来较长时间的 CPU/磁盘负载，建议优先导入 Cookie、配置 Colab OAuth 或分批勾选。`
             : '';
         const ok = await confirmDialog(
             headlessCount > 0
-                ? `本次选中的 ${targetIds.length} 个账号中，有 ${headlessCount} 个未授权 Colab OAuth，将按全局单实例串行启动无头浏览器探测 Colab 计算单元（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
-                : `选中的 ${targetIds.length} 个账号均已授权 Colab OAuth，将全部走零压力纯 OAuth 通道串行检测。确认继续？`,
-            { title: '批量检测（含无头浏览器兜底）', kind: headlessCount > 10 ? 'warning' : 'info' },
+                ? `优先走纯协议 Cookie 与 OAuth 探测，仅对无 Cookie 且未授权 Colab 的账号启用无头浏览器兜底。\n\n本次选中的 ${targetIds.length} 个账号中，有 ${headlessCount} 个将按全局单实例串行启动无头浏览器兜底（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
+                : `优先走纯协议 Cookie 与 OAuth 探测：选中的 ${targetIds.length} 个账号均已具备协议 Cookie 或 Colab OAuth，将全部免浏览器极速串行检测。确认继续？`,
+            { title: '协议+浏览器全检', kind: headlessCount > 10 ? 'warning' : 'info' },
         );
         if (!ok) return;
         await accountProbes.probeBatch(targetIds, {
@@ -1727,11 +1748,24 @@ const AccountListView = ({
                                     glass
                                     pill
                                     onClick={() => openAutomationCenter(
+                                        'protocol_probe',
+                                        selectedAccountIds.length > 0 ? 'selected' : 'filtered',
+                                        { startNew: true },
+                                    )}
+                                    title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分与会员/家庭组"
+                                >
+                                    <FluentIcon name="shield" size={16} />
+                                    <span>纯协议全检</span>
+                                </GlassButton>
+                                <GlassButton
+                                    glass
+                                    pill
+                                    onClick={() => openAutomationCenter(
                                         'full_probe',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
                                         { startNew: true },
                                     )}
-                                    title="批量自动登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                                    title="已有 Cookie 走纯协议极速检测，缺失时自动拉起浏览器登录补种"
                                 >
                                     <FluentIcon name="sparkle" size={16} />
                                     <span>一键全检</span>
@@ -2008,6 +2042,8 @@ const AccountListView = ({
                 onBatchResetBrowser={handleBatchResetBrowser}
                 onBatchAutoLogin={handleBatchAutoLogin}
                 onBatchAutoProbe={handleBatchAutoProbe}
+                onBatchProtocolProbe={handleBatchProtocolProbe}
+                onBatchProtocolAppeal={handleBatchProtocolAppeal}
                 onBatchRotateSecurity={handleBatchRotateSecurity}
                 onBatchProbe={handleBatchProbeOAuth}
                 onBatchProbeWithBrowser={handleBatchProbeWithBrowser}
@@ -2247,6 +2283,10 @@ const AccountListView = ({
                     accountProbes.upsertProbe(updated);
                     onProbeStateChanged?.();
                 }}
+                onRefreshProbe={() => {
+                    accountProbes.refreshProbes?.();
+                    onProbeStateChanged?.();
+                }}
                 onAccountSynced={handleProbeAccountSynced}
                 onOpenSettings={() => {
                     setProbeDialogAccountId(null);
@@ -2268,14 +2308,22 @@ const AccountListView = ({
             <AccountProbeSettingsDialog
                 isOpen={probeSettingsOpen}
                 onSaved={(saved) => {
-                    const nextProbeSettings = saved && typeof saved === 'object' && 'probeSettings' in saved
-                        ? saved.probeSettings
-                        : saved;
-                    if (nextProbeSettings) {
+                    if (saved && typeof saved === 'object' && 'cookiesSynced' in saved) {
+                        accountProbes.refreshProbes?.();
+                        onProbeStateChanged?.();
+                        return;
+                    }
+                    const nextProbeSettings = saved && typeof saved === 'object'
+                        ? ('probeSettings' in saved
+                            ? saved.probeSettings
+                            : ('autoSyncStatus' in saved ? saved : null))
+                        : null;
+                    if (nextProbeSettings && typeof nextProbeSettings === 'object') {
                         accountProbes.setSettings(nextProbeSettings);
                     }
                     if (saved && typeof saved === 'object' && saved.automationSettings) {
                         automation.applyLocalSettings?.(saved.automationSettings);
+                        automation.setSettings?.(saved.automationSettings);
                     }
                     automation.refreshSettings?.();
                     onProbeStateChanged?.();

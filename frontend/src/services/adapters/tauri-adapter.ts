@@ -71,6 +71,14 @@ import type {
   AutomationSettingsInput,
   StartAutomationJobRequest,
   AutomationJobSnapshot,
+  ProtocolSettings,
+  ProtocolSettingsInput,
+  ProtocolProxyTestResult,
+  AccountCookieSummary,
+  ImportAccountCookiesInput,
+  SyncFirefoxCookiesResult,
+  ProtocolSessionVerifyResult,
+  AntigravityAppealRunResult,
 } from '../types';
 import { snakeToCamel, camelToSnake } from '../utils';
 
@@ -1031,6 +1039,71 @@ export class TauriAdapter implements ApiAdapter {
   async skipAutomationItem(accountId: number): Promise<boolean> {
     const result = await this.invokeCommand<boolean>('skip_automation_item', { accountId });
     return Boolean(result);
+  }
+
+  // ─── 纯协议引擎：代理设置、Cookie 会话、Flow 积分与反重力申诉 ─────
+
+  async getProtocolSettings(): Promise<ProtocolSettings> {
+    const result = await this.invokeCommand<any>('get_protocol_settings');
+    return snakeToCamel<ProtocolSettings>(result || {});
+  }
+
+  async saveProtocolSettings(settings: ProtocolSettingsInput): Promise<ProtocolSettings> {
+    const result = await this.invokeCommand<any>('save_protocol_settings', { settings });
+    return snakeToCamel<ProtocolSettings>(result || {});
+  }
+
+  async testProtocolProxy(proxyUrl?: string | null): Promise<ProtocolProxyTestResult> {
+    const result = await this.invokeCommand<any>('test_protocol_proxy', {
+      proxyUrl: proxyUrl ?? null,
+    });
+    return snakeToCamel<ProtocolProxyTestResult>(result || {});
+  }
+
+  async getAccountCookieSummary(accountId: number): Promise<AccountCookieSummary> {
+    const result = await this.invokeCommand<any>('get_account_cookie_summary', { accountId });
+    return snakeToCamel<AccountCookieSummary>(result || {});
+  }
+
+  async importAccountCookies(
+    accountId: number,
+    input: ImportAccountCookiesInput,
+  ): Promise<AccountCookieSummary> {
+    const result = await this.invokeCommand<any>('import_account_cookies', { accountId, input });
+    return snakeToCamel<AccountCookieSummary>(result || {});
+  }
+
+  async syncFirefoxProfileCookies(rootDir?: string | null): Promise<SyncFirefoxCookiesResult> {
+    const result = await this.invokeCommand<any>('sync_firefox_profile_cookies', {
+      rootDir: rootDir ?? null,
+    });
+    return snakeToCamel<SyncFirefoxCookiesResult>(result || {});
+  }
+
+  async verifyAccountCookieSession(accountId: number): Promise<ProtocolSessionVerifyResult> {
+    const result = await this.invokeCommand<any>('verify_account_cookie_session', { accountId });
+    return snakeToCamel<ProtocolSessionVerifyResult>(result || {});
+  }
+
+  async clearAccountCookies(accountId: number): Promise<AccountCookieSummary> {
+    const result = await this.invokeCommand<any>('clear_account_cookies', { accountId });
+    return snakeToCamel<AccountCookieSummary>(result || {});
+  }
+
+  async submitAntigravityAppeal(
+    accountId: number,
+    mode?: 'both' | 'appeal' | 'form',
+  ): Promise<AntigravityAppealRunResult> {
+    const result = await this.invokeCommand<any>('submit_antigravity_appeal', {
+      accountId,
+      mode: mode ?? null,
+    });
+    return snakeToCamel<AntigravityAppealRunResult>(result || {});
+  }
+
+  async probeAccountFlow(accountId: number): Promise<AccountProbeRunResult> {
+    const result = await this.invokeCommand<any>('probe_account_flow', { accountId });
+    return snakeToCamel<AccountProbeRunResult>(result || {});
   }
 }
 

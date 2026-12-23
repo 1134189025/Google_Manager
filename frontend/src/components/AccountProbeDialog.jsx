@@ -4,6 +4,9 @@ import {
     Bot,
     Check,
     CheckCircle2,
+    ChevronDown,
+    ChevronUp,
+    Cookie,
     Copy,
     Cpu,
     ExternalLink,
@@ -12,11 +15,15 @@ import {
     Lock,
     MessageSquare,
     RefreshCw,
+    Scale,
     Settings,
     ShieldAlert,
     ShieldCheck,
+    Sparkles,
+    Trash2,
     Unlink,
     Unlock,
+    Upload,
     X,
 } from 'lucide-react';
 import api from '../services/api';
@@ -31,13 +38,48 @@ import {
     formatBrowserLoginStatusLabel,
     formatColabTierLabel,
     formatColabUnits,
+    formatCookieSourceLabel,
     formatFamilyRoleLabel,
+    formatFlowCredits,
     formatMembershipPlanLabel,
     formatPreflightStatusLabel,
     formatProbeSourceLabel,
     getAntigravityStatusMeta,
+    getAppealOutcomeMeta,
+    getCookieStatusMeta,
     hasPendingStatusMismatch,
 } from '../utils/accountProbeUtils';
+
+const MAX_RAW_COOKIES_LENGTH = 2 * 1024 * 1024;
+
+const APPEAL_MODE_OPTIONS = [
+    { value: 'both', label: '双通路（官网 RPC + 表单）' },
+    { value: 'appeal', label: '仅官网 RPC' },
+    { value: 'form', label: '仅解封表单' },
+];
+
+const formatAppealModeLabel = (mode) => {
+    const found = APPEAL_MODE_OPTIONS.find(opt => opt.value === String(mode || '').trim().toLowerCase());
+    return found ? found.label : (mode ? String(mode) : '');
+};
+
+const getToneChipClass = (tone) => {
+    switch (tone) {
+        case 'success':
+        case 'normal':
+            return 'gm-chip gm-chip-success';
+        case 'info':
+            return 'gm-chip gm-chip-accent';
+        case 'warn':
+            return 'gm-chip text-amber-400 border border-amber-500/30 bg-amber-500/10';
+        case 'error':
+            return 'gm-chip text-red-400 border border-red-500/30 bg-red-500/10';
+        default:
+            return 'gm-chip';
+    }
+};
+
+const stripErrorPrefix = (text) => String(text || '').replace(/^[A-Z0-9_]+:/, '').trim();
 
 const isSessionWaiting = (session) => Boolean(
     session && (session.status === 'pending' || session.status === 'exchanging'),
@@ -129,6 +171,7 @@ const AccountProbeDialog = ({
     onCopy,
     onProbeAccount,
     onProbeUpdated,
+    onRefreshProbe,
     onAccountSynced,
     onOpenSettings,
     automationRunning = false,
@@ -149,6 +192,21 @@ const AccountProbeDialog = ({
     const [copiedKey, setCopiedKey] = useState('');
     const [localSmsEntry, setLocalSmsEntry] = useState(null);
     const [localSmsLoading, setLocalSmsLoading] = useState(false);
+
+    // Google 会话 Cookie 状态与内联导入面板
+    const [cookieSummary, setCookieSummary] = useState(null);
+    const [cookieVerifyNote, setCookieVerifyNote] = useState(null);
+    const [showCookieImport, setShowCookieImport] = useState(false);
+    const [cookieImportTab, setCookieImportTab] = useState('paste'); // 'paste' | 'firefox'
+    const [rawCookiesInput, setRawCookiesInput] = useState('');
+    const [firefoxPathInput, setFirefoxPathInput] = useState('');
+    const [verifyAfterImport, setVerifyAfterImport] = useState(true);
+
+    // Antigravity 协议申诉区
+    const [appealExpanded, setAppealExpanded] = useState(false);
+    const [appealMode, setAppealMode] = useState('both');
+    const [appealReceipt, setAppealReceipt] = useState(null);
+
     const copiedTimerRef = useRef(null);
     const copySeqRef = useRef(0);
     const smsSeqRef = useRef(0);
@@ -191,6 +249,16 @@ const AccountProbeDialog = ({
         setCompletingManual(false);
         completingManualRef.current = false;
         handledSessionIdRef.current = null;
+        setCookieSummary(null);
+        setCookieVerifyNote(null);
+        setShowCookieImport(false);
+        setCookieImportTab('paste');
+        setRawCookiesInput('');
+        setFirefoxPathInput('');
+        setVerifyAfterImport(true);
+        setAppealExpanded(false);
+        setAppealMode('both');
+        setAppealReceipt(null);
         if (copiedTimerRef.current) {
             clearTimeout(copiedTimerRef.current);
             copiedTimerRef.current = null;
@@ -232,6 +300,27 @@ const AccountProbeDialog = ({
             }
         };
     }, [isOpen, account?.id]);
+
+    // 外部 probe 的 Cookie 字段更新时同步清掉旧的本地覆写，始终与最新 probe 对齐
+    useEffect(() => {
+        setCookieSummary(null);
+    }, [
+        probe?.hasCookies,
+        probe?.cookieCount,
+        probe?.cookieSource,
+        probe?.cookieStatus,
+        probe?.cookieVerifiedEmail,
+        probe?.cookieUpdatedAt,
+        probe?.cookieVerifiedAt,
+    ]);
+
+    // 反重力处于封禁或需验证状态时，默认展开协议申诉区
+    useEffect(() => {
+        if (!isOpen) return;
+        if (probe?.antigravityStatus === 'banned' || probe?.antigravityStatus === 'verify_required') {
+            setAppealExpanded(true);
+        }
+    }, [isOpen, account?.id, probe?.antigravityStatus]);
 
     // 外部 smsEntry 有效数据字段更新时清空本地兜底缓存，避免 secondsLeft 每秒递减误清
     useEffect(() => {
@@ -348,6 +437,42 @@ const AccountProbeDialog = ({
     const smsDetail = String(effectiveSmsEntry?.error || effectiveSmsEntry?.message || '').trim();
     const isOauthWaiting = isSessionWaiting(oauthSession);
     const isOauthBusy = isOauthWaiting || startingOauth;
+
+    // 统一合并本地最新 cookieSummary 与外部 probe 摘要
+    const effectiveHasCookies = cookieSummary
+        ? Boolean(cookieSummary.hasCookies)
+        : Boolean(probe?.hasCookies || (typeof probe?.cookieCount === 'number' && probe.cookieCount > 0));
+    const effectiveCookieCount = cookieSummary
+        ? Number(cookieSummary.cookieCount ?? 0)
+        : Number(probe?.cookieCount ?? 0);
+    const effectiveCookieStatus = cookieSummary
+        ? cookieSummary.status
+        : (probe?.cookieStatus || 'unknown');
+    const effectiveCookieSource = cookieSummary
+        ? cookieSummary.source
+        : (probe?.cookieSource || null);
+    const effectiveCookieVerifiedEmail = cookieSummary
+        ? cookieSummary.verifiedEmail
+        : (probe?.cookieVerifiedEmail || null);
+    const effectiveCookieUpdatedAt = cookieSummary
+        ? (cookieSummary.updatedAt || cookieSummary.lastVerifiedAt || cookieSummary.extractedAt || null)
+        : (probe?.cookieUpdatedAt || probe?.cookieVerifiedAt || null);
+    const cookieStatusMeta = getCookieStatusMeta(effectiveCookieStatus);
+
+    // Flow 积分展示值
+    const flowCreditsText = formatFlowCredits(probe?.flowCredits);
+    const flowSubCreditsText = probe?.flowSubscriptionCredits != null
+        ? formatFlowCredits(probe.flowSubscriptionCredits)
+        : null;
+    const flowTopupCreditsText = probe?.flowTopupCredits != null
+        ? formatFlowCredits(probe.flowTopupCredits)
+        : null;
+    const flowTierBadge = probe?.flowPaygateTier || probe?.flowServiceTier || '';
+
+    // Antigravity 申诉展示值
+    const isAppealRecommended = probe?.antigravityStatus === 'banned' || probe?.antigravityStatus === 'verify_required';
+    const appealOutcomeMeta = probe?.appealOutcome ? getAppealOutcomeMeta(probe.appealOutcome) : null;
+    const appealModeLabel = formatAppealModeLabel(probe?.appealMode);
 
     const smsButtonText = (() => {
         if (copiedKey === 'sms') return '已复制短信码';
@@ -792,6 +917,266 @@ const AccountProbeDialog = ({
         }
     };
 
+    const syncCookieSummaryToProbe = (summary) => {
+        if (!summary) return;
+        setCookieSummary(summary);
+        if (typeof onProbeUpdated === 'function') {
+            onProbeUpdated({
+                ...(probe || { accountId: account.id }),
+                accountId: account.id,
+                hasCookies: Boolean(summary.hasCookies),
+                cookieCount: Number(summary.cookieCount ?? 0),
+                cookieSource: summary.source ?? null,
+                cookieSourcePath: summary.sourcePath ?? null,
+                cookieStatus: summary.status ?? 'unknown',
+                cookieVerifiedEmail: summary.verifiedEmail ?? null,
+                cookieUpdatedAt: summary.updatedAt ?? summary.extractedAt ?? null,
+                cookieVerifiedAt: summary.lastVerifiedAt ?? null,
+            });
+        }
+        onRefreshProbe?.(account.id);
+    };
+
+    const handleVerifyCookieSession = async () => {
+        if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
+        const myEpoch = dialogEpochRef.current;
+        setBusyAction('cookie-verify');
+        setInlineError('');
+        setCookieVerifyNote(null);
+        try {
+            const res = await api.verifyAccountCookieSession(account.id);
+            if (myEpoch !== dialogEpochRef.current) return;
+            if (res?.success && res.data) {
+                const data = res.data;
+                if (data.summary) {
+                    syncCookieSummaryToProbe(data.summary);
+                } else {
+                    onRefreshProbe?.(account.id);
+                }
+                const meta = getCookieStatusMeta(data.status);
+                const msg = data.message
+                    ? stripErrorPrefix(data.message)
+                    : (data.ok
+                        ? `协议会话核验有效${data.verifiedEmail ? `（${data.verifiedEmail}）` : ''}`
+                        : `协议会话核验状态：${meta.label}`);
+                setCookieVerifyNote({ ok: Boolean(data.ok), message: msg });
+                onNotifyRef.current?.(msg, data.ok ? 'success' : 'error');
+            } else {
+                const msg = stripErrorPrefix(res?.message || '协议验活失败');
+                setCookieVerifyNote({ ok: false, message: msg });
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = stripErrorPrefix(err instanceof Error ? err.message : String(err || '协议验活失败'));
+                setCookieVerifyNote({ ok: false, message: msg });
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
+        }
+    };
+
+    const closeCookieImportPanel = () => {
+        setShowCookieImport(false);
+        setRawCookiesInput('');
+        setFirefoxPathInput('');
+    };
+
+    const handleImportCookiesSubmit = async (e) => {
+        e.preventDefault();
+        if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
+        const rawText = rawCookiesInput.trim();
+        const firefoxPath = firefoxPathInput.trim();
+        if (cookieImportTab === 'paste' && !rawText) {
+            showInlineError('请粘贴 Cookie 内容（支持 Cookie 头 / JSON / Netscape cookies.txt）');
+            return;
+        }
+        if (cookieImportTab === 'paste' && rawCookiesInput.length > MAX_RAW_COOKIES_LENGTH) {
+            const msg = 'Cookie 文本过大（上限 2MB），请仅粘贴 Google 域名相关 Cookie';
+            showInlineError(msg);
+            onNotifyRef.current?.(msg, 'error');
+            return;
+        }
+        if (cookieImportTab === 'firefox' && !firefoxPath) {
+            showInlineError('请填写 Camoufox / Firefox 配置目录或 cookies.sqlite 路径');
+            return;
+        }
+        const myEpoch = dialogEpochRef.current;
+        setBusyAction('cookie-import');
+        setInlineError('');
+        setCookieVerifyNote(null);
+        try {
+            const input = cookieImportTab === 'paste'
+                ? { rawCookies: rawText, firefoxProfilePath: null, verifyNow: Boolean(verifyAfterImport) }
+                : { rawCookies: null, firefoxProfilePath: firefoxPath, verifyNow: Boolean(verifyAfterImport) };
+            const res = await api.importAccountCookies(account.id, input);
+            if (myEpoch !== dialogEpochRef.current) return;
+            if (res?.success && res.data) {
+                syncCookieSummaryToProbe(res.data);
+                setRawCookiesInput('');
+                setFirefoxPathInput('');
+                setShowCookieImport(false);
+                const meta = getCookieStatusMeta(res.data.status);
+                onNotifyRef.current?.(
+                    `已导入 ${res.data.cookieCount ?? 0} 条 Cookie（当前状态：${meta.label}）`,
+                );
+            } else {
+                const msg = stripErrorPrefix(res?.message || '导入 Cookie 失败');
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = stripErrorPrefix(err instanceof Error ? err.message : String(err || '导入 Cookie 失败'));
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
+        }
+    };
+
+    const handleClearCookies = async () => {
+        if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
+        const myEpoch = dialogEpochRef.current;
+        const confirmed = await confirmDialog(
+            `确定要清除账号 ${account.email} 已保存的 Google 会话 Cookie 吗？清除后纯协议探测将需重新导入或登录提取。`,
+            { title: '清除协议会话 Cookie', kind: 'warning' },
+        );
+        if (!confirmed || myEpoch !== dialogEpochRef.current) return;
+        setBusyAction('cookie-clear');
+        setInlineError('');
+        setCookieVerifyNote(null);
+        try {
+            const res = await api.clearAccountCookies(account.id);
+            if (myEpoch !== dialogEpochRef.current) return;
+            if (res?.success) {
+                syncCookieSummaryToProbe(res.data || {
+                    accountId: account.id,
+                    hasCookies: false,
+                    cookieCount: 0,
+                    source: null,
+                    sourcePath: null,
+                    verifiedEmail: null,
+                    status: 'unknown',
+                    extractedAt: null,
+                    lastVerifiedAt: null,
+                    updatedAt: null,
+                });
+                setShowCookieImport(false);
+                onNotifyRef.current?.('已清除该账号的 Google 会话 Cookie');
+            } else {
+                const msg = stripErrorPrefix(res?.message || '清除会话 Cookie 失败');
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = stripErrorPrefix(err instanceof Error ? err.message : String(err || '清除会话 Cookie 失败'));
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
+        }
+    };
+
+    const handleProbeFlow = async () => {
+        if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
+        const myEpoch = dialogEpochRef.current;
+        setBusyAction('probe-flow');
+        setInlineError('');
+        try {
+            const res = await api.probeAccountFlow(account.id);
+            if (myEpoch !== dialogEpochRef.current) return;
+            if (res?.success && res.data) {
+                if (res.data.probe) onProbeUpdated?.(res.data.probe);
+                if (res.data.account) onAccountSynced?.(res.data.account);
+                onRefreshProbe?.(account.id);
+                const updatedProbe = res.data.probe || {};
+                const warnMsg = Array.isArray(res.data.warnings) && res.data.warnings.length > 0
+                    ? stripErrorPrefix(res.data.warnings[0])
+                    : '';
+                if (updatedProbe.flowError || warnMsg) {
+                    const errText = stripErrorPrefix(updatedProbe.flowError || warnMsg);
+                    onNotifyRef.current?.(`Flow 刷新异常：${errText}`, 'error');
+                } else {
+                    onNotifyRef.current?.(
+                        `Flow 积分已刷新：${formatFlowCredits(updatedProbe.flowCredits)}`,
+                    );
+                }
+            } else {
+                const msg = stripErrorPrefix(res?.message || '刷新 Flow 积分失败');
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = stripErrorPrefix(err instanceof Error ? err.message : String(err || '刷新 Flow 积分失败'));
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
+        }
+    };
+
+    const handleSubmitAppeal = async () => {
+        if (Boolean(busyAction) || probing || isOauthBusy || accountAutomating) return;
+        const myEpoch = dialogEpochRef.current;
+        setBusyAction('submit-appeal');
+        setInlineError('');
+        setAppealReceipt(null);
+        try {
+            const res = await api.submitAntigravityAppeal(account.id, appealMode);
+            if (myEpoch !== dialogEpochRef.current) return;
+            if (res?.success && res.data) {
+                const receipt = res.data;
+                setAppealReceipt(receipt);
+                if (receipt.probe) {
+                    onProbeUpdated?.(receipt.probe);
+                }
+                onRefreshProbe?.(account.id);
+                const summaryMeta = getAppealOutcomeMeta(receipt.summaryOutcome);
+                if (receipt.needsLogin) {
+                    onNotifyRef.current?.('申诉需要有效登录态，请先协议验活或导入最新 Cookie', 'error');
+                } else if (receipt.ok) {
+                    onNotifyRef.current?.(`协议申诉已完成：${summaryMeta.label}`);
+                } else {
+                    onNotifyRef.current?.(
+                        `协议申诉返回：${summaryMeta.label}${receipt.appealPageMessage ? `（${stripErrorPrefix(receipt.appealPageMessage)}）` : ''}`,
+                        'error',
+                    );
+                }
+            } else {
+                const msg = stripErrorPrefix(res?.message || '提交协议申诉失败');
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } catch (err) {
+            if (myEpoch === dialogEpochRef.current) {
+                const msg = stripErrorPrefix(err instanceof Error ? err.message : String(err || '提交协议申诉失败'));
+                showInlineError(msg);
+                onNotifyRef.current?.(msg, 'error');
+            }
+        } finally {
+            if (myEpoch === dialogEpochRef.current) {
+                setBusyAction('');
+            }
+        }
+    };
+
     return renderInBody(
         <div
             className="gm-overlay"
@@ -1048,11 +1433,11 @@ const AccountProbeDialog = ({
                                     <div className="flex items-center justify-between gap-1.5">
                                         <span className="text-xs font-medium">Google Colab</span>
                                         <span className={`text-[11px] font-medium ${probe?.hasColabOauth ? 'text-emerald-400' : 'gm-text-3'}`}>
-                                            {probe?.hasColabOauth ? '已授权（纯后台）' : '未授权（可无头兜底）'}
+                                            {probe?.hasColabOauth ? '已授权（纯后台）' : '未授权（协议/无头兜底）'}
                                         </span>
                                     </div>
                                     <p className="text-[11px] gm-text-3 mt-1">
-                                        用于零压力直连查询剩余计算单元；未授权时单号可走独立浏览器兜底
+                                        优先 Colab OAuth → 纯协议 Cookie 探测 → 按需无头浏览器兜底
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-1.5">
@@ -1079,6 +1464,178 @@ const AccountProbeDialog = ({
                                 </div>
                             </div>
                         </div>
+                    </div>
+
+                    {/* 1.5 Google 会话 Cookie 状态卡片 */}
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-xs font-semibold flex items-center gap-1.5">
+                                <Cookie size={14} style={{ color: 'var(--primary)' }} />
+                                <span>Google 会话 Cookie（纯协议引擎）</span>
+                                <span className={getToneChipClass(cookieStatusMeta.tone)}>
+                                    {cookieStatusMeta.label}
+                                </span>
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                                <button
+                                    type="button"
+                                    disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                    onClick={handleVerifyCookieSession}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                    title={accountAutomating ? '该账号正在自动化任务中' : '通过纯 HTTP 协议实时核验当前已存 Cookie 登录态'}
+                                >
+                                    <RefreshCw size={12} className={busyAction === 'cookie-verify' ? 'animate-spin' : ''} />
+                                    <span>{busyAction === 'cookie-verify' ? '验活中…' : '协议验活'}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                    onClick={() => {
+                                        if (showCookieImport) {
+                                            closeCookieImportPanel();
+                                        } else {
+                                            setShowCookieImport(true);
+                                        }
+                                    }}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                    title={accountAutomating ? '该账号正在自动化任务中' : '粘贴 Cookie 或从 Camoufox / Firefox 目录导入'}
+                                >
+                                    <Upload size={12} />
+                                    <span>{showCookieImport ? '收起导入' : '导入 Cookie'}</span>
+                                </button>
+                                {effectiveHasCookies && (
+                                    <button
+                                        type="button"
+                                        disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                        onClick={handleClearCookies}
+                                        className="gm-btn gm-btn-secondary text-xs py-1 px-2 text-red-400"
+                                        title={accountAutomating ? '该账号正在自动化任务中' : '清除该账号已保存的会话 Cookie'}
+                                    >
+                                        <Trash2 size={12} />
+                                        <span>清除会话</span>
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[10.5px] gm-text-3">Cookie 条数</div>
+                                <div className="mt-0.5 font-mono font-semibold tabular-nums">
+                                    {effectiveHasCookies ? `${effectiveCookieCount} 条` : '未导入'}
+                                </div>
+                            </div>
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[10.5px] gm-text-3">来源</div>
+                                <div className="mt-0.5 font-medium truncate" title={formatCookieSourceLabel(effectiveCookieSource)}>
+                                    {formatCookieSourceLabel(effectiveCookieSource)}
+                                </div>
+                            </div>
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[10.5px] gm-text-3">核验邮箱</div>
+                                <div className="mt-0.5 font-mono text-[11px] truncate" title={effectiveCookieVerifiedEmail || '未核验'}>
+                                    {effectiveCookieVerifiedEmail || '—'}
+                                </div>
+                            </div>
+                            <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
+                                <div className="text-[10.5px] gm-text-3">更新时间</div>
+                                <div className="mt-0.5 text-[11px] truncate">
+                                    {effectiveCookieUpdatedAt ? formatDbTimestamp(effectiveCookieUpdatedAt) : '—'}
+                                </div>
+                            </div>
+                        </div>
+
+                        {cookieVerifyNote && (
+                            <div
+                                className={`text-[11px] px-2.5 py-1.5 rounded-lg border break-words ${
+                                    cookieVerifyNote.ok
+                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                        : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                }`}
+                            >
+                                {cookieVerifyNote.message}
+                            </div>
+                        )}
+
+                        {showCookieImport && (
+                            <form
+                                onSubmit={handleImportCookiesSubmit}
+                                className="p-3 rounded-lg border border-[color:var(--primary)]/35 bg-[var(--bg-surface)] space-y-2.5"
+                            >
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                    <button
+                                        type="button"
+                                        onClick={() => setCookieImportTab('paste')}
+                                        className={`gm-btn text-xs py-1 px-2.5 ${
+                                            cookieImportTab === 'paste' ? 'gm-btn-primary' : 'gm-btn-secondary'
+                                        }`}
+                                    >
+                                        粘贴 Cookie
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setCookieImportTab('firefox')}
+                                        className={`gm-btn text-xs py-1 px-2.5 ${
+                                            cookieImportTab === 'firefox' ? 'gm-btn-primary' : 'gm-btn-secondary'
+                                        }`}
+                                    >
+                                        Camoufox / Firefox 路径
+                                    </button>
+                                </div>
+
+                                {cookieImportTab === 'paste' ? (
+                                    <textarea
+                                        rows={4}
+                                        value={rawCookiesInput}
+                                        onChange={(e) => setRawCookiesInput(e.target.value)}
+                                        placeholder="支持粘贴原始 Cookie: 头（SID=...; HSID=...）、Cookie-Editor JSON 数组或 Netscape cookies.txt"
+                                        className="gm-input w-full text-xs font-mono"
+                                    />
+                                ) : (
+                                    <input
+                                        type="text"
+                                        value={firefoxPathInput}
+                                        onChange={(e) => setFirefoxPathInput(e.target.value)}
+                                        placeholder="输入 Camoufox / Firefox 配置目录或 cookies.sqlite 文件完整路径"
+                                        className="gm-input w-full text-xs font-mono"
+                                    />
+                                )}
+
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={verifyAfterImport}
+                                            onChange={(e) => setVerifyAfterImport(e.target.checked)}
+                                            className="gm-checkbox"
+                                        />
+                                        <span>导入后立即协议验活</span>
+                                    </label>
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={closeCookieImportPanel}
+                                            className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
+                                        >
+                                            取消
+                                        </button>
+                                        <button
+                                            type="submit"
+                                            disabled={
+                                                busyAction !== ''
+                                                || probing
+                                                || isOauthBusy
+                                                || accountAutomating
+                                                || (cookieImportTab === 'paste' ? !rawCookiesInput.trim() : !firefoxPathInput.trim())
+                                            }
+                                            className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
+                                        >
+                                            {busyAction === 'cookie-import' ? '导入中…' : '确认导入'}
+                                        </button>
+                                    </div>
+                                </div>
+                            </form>
+                        )}
                     </div>
 
                     {/* 2. 四档权益与反重力封禁状态 */}
@@ -1241,9 +1798,152 @@ const AccountProbeDialog = ({
                                 )}
                             </div>
                         </div>
+
+                        {/* Antigravity 协议申诉区 */}
+                        <div className="pt-2.5 mt-1 border-t border-[var(--border-light)] space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-xs font-medium flex items-center gap-1.5">
+                                    <Scale size={13} style={{ color: 'var(--primary)' }} />
+                                    <span>Antigravity 协议申诉</span>
+                                    {appealOutcomeMeta && (
+                                        <span className={getToneChipClass(appealOutcomeMeta.tone)}>
+                                            {appealOutcomeMeta.label}
+                                        </span>
+                                    )}
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => setAppealExpanded(prev => !prev)}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                >
+                                    {appealExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                    <span>{appealExpanded ? '收起协议申诉' : '展开协议申诉'}</span>
+                                </button>
+                            </div>
+
+                            {!appealExpanded && (probe?.appealOutcome || probe?.appealMessage) && (
+                                <div className="text-[11px] gm-text-3 flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="truncate">
+                                        {appealModeLabel ? `模式：${appealModeLabel}` : ''}
+                                        {appealModeLabel && probe?.appealMessage ? ' · ' : ''}
+                                        {probe?.appealMessage ? stripErrorPrefix(probe.appealMessage) : ''}
+                                    </span>
+                                    {probe?.appealCheckedAt && (
+                                        <span className="shrink-0">{formatDbTimestamp(probe.appealCheckedAt)}</span>
+                                    )}
+                                </div>
+                            )}
+
+                            {appealExpanded && (
+                                <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] space-y-2.5">
+                                    {(probe?.appealOutcome || probe?.appealMessage || probe?.appealCheckedAt) && (
+                                        <div className="text-[11px] space-y-1 pb-2 border-b border-[var(--border-light)]">
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <span className="gm-text-3">上次申诉：</span>
+                                                    {appealOutcomeMeta ? (
+                                                        <span className={getToneChipClass(appealOutcomeMeta.tone)}>
+                                                            {appealOutcomeMeta.label}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="gm-text-3">—</span>
+                                                    )}
+                                                    {appealModeLabel && (
+                                                        <span className="gm-chip">{appealModeLabel}</span>
+                                                    )}
+                                                </div>
+                                                {probe?.appealCheckedAt && (
+                                                    <span className="text-[10.5px] gm-text-3">
+                                                        {formatDbTimestamp(probe.appealCheckedAt)}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            {probe?.appealMessage && (
+                                                <p className="gm-text-2 break-words">{stripErrorPrefix(probe.appealMessage)}</p>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <select
+                                            value={appealMode}
+                                            onChange={(e) => setAppealMode(e.target.value)}
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                            aria-label="协议申诉模式"
+                                            className="gm-input flex-1 min-w-[180px] text-xs"
+                                        >
+                                            {APPEAL_MODE_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                        <button
+                                            type="button"
+                                            disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                            onClick={handleSubmitAppeal}
+                                            className="gm-btn gm-btn-primary text-xs py-1.5 px-3 shrink-0"
+                                            title={accountAutomating
+                                                ? '该账号正在自动化任务中'
+                                                : (isAppealRecommended
+                                                    ? '使用已存 Google Cookie 通过纯 HTTP 协议提交 Antigravity 申诉'
+                                                    : '无需启动浏览器，直接通过纯 HTTP 协议向官网或申诉表单提交')}
+                                        >
+                                            {busyAction === 'submit-appeal'
+                                                ? <Loader2 size={12} className="animate-spin" />
+                                                : <Scale size={12} />}
+                                            <span>{busyAction === 'submit-appeal' ? '申诉提交中…' : '协议一键申诉'}</span>
+                                        </button>
+                                    </div>
+
+                                    {appealReceipt && (
+                                        <div className="p-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-1.5 text-[11px]">
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                <span className="font-medium flex items-center gap-1.5">
+                                                    <span>本次申诉回执</span>
+                                                    <span className={getToneChipClass(getAppealOutcomeMeta(appealReceipt.summaryOutcome).tone)}>
+                                                        {getAppealOutcomeMeta(appealReceipt.summaryOutcome).label}
+                                                    </span>
+                                                    {appealReceipt.needsLogin && (
+                                                        <span className={getToneChipClass('warn')}>需要重登</span>
+                                                    )}
+                                                </span>
+                                                {appealReceipt.checkedAt && (
+                                                    <span className="text-[10.5px] gm-text-3">
+                                                        {formatDbTimestamp(appealReceipt.checkedAt)}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            {(appealReceipt.mode === 'both' || appealReceipt.mode === 'appeal') && (
+                                                <div className="gm-text-2 break-words">
+                                                    <span className="gm-text-3">官网 RPC：</span>
+                                                    <span>
+                                                        {getAppealOutcomeMeta(appealReceipt.appealPageOutcome).label}
+                                                        {appealReceipt.appealPageMessage
+                                                            ? ` — ${stripErrorPrefix(appealReceipt.appealPageMessage)}`
+                                                            : ''}
+                                                    </span>
+                                                </div>
+                                            )}
+                                            {(appealReceipt.mode === 'both' || appealReceipt.mode === 'form') && (
+                                                <div className="gm-text-2 break-words">
+                                                    <span className="gm-text-3">解封表单：</span>
+                                                    <span>
+                                                        {appealReceipt.formAlreadySubmitted
+                                                            ? '已提交过审核'
+                                                            : (appealReceipt.formOk ? '已提交' : '未通过/失败')}
+                                                        {appealReceipt.formMessage
+                                                            ? ` — ${stripErrorPrefix(appealReceipt.formMessage)}`
+                                                            : ''}
+                                                    </span>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
                     </div>
 
-                    {/* 3. Colab 剩余计算单元 */}
+                    {/* 3. Colab 剩余计算单元与 Google Flow 积分 */}
                     <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold flex items-center gap-1.5">
@@ -1252,12 +1952,12 @@ const AccountProbeDialog = ({
                             </span>
                             <button
                                 type="button"
-                                disabled={probing || isOauthBusy || accountAutomating}
+                                disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
                                 onClick={() => onProbeAccount?.(account.id, { scope: 'colab', allowBrowserFallback: true })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
                                 title={accountAutomating
                                     ? '该账号正在自动化任务中'
-                                    : '优先使用 Colab OAuth；未授权时自动使用该账号已登录的独立浏览器轻量无头探测'}
+                                    : '优先 Colab OAuth → 纯协议 Cookie 探测 → 按需无头浏览器兜底'}
                             >
                                 <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
                                 <span>检测 Colab</span>
@@ -1284,9 +1984,73 @@ const AccountProbeDialog = ({
                             </div>
                         </div>
 
+                        <div className="text-[10.5px] gm-text-3">
+                            探测顺序：优先 Colab OAuth → 纯协议 Cookie 探测 → 按需无头浏览器兜底
+                        </div>
+
                         {probe?.colabError && (
                             <p className="text-[11.5px] text-amber-400 bg-amber-500/10 border border-amber-500/25 p-2 rounded-lg break-words">
                                 {probe.colabError.replace(/^[A-Z0-9_]+:/, '')}
+                            </p>
+                        )}
+                    </div>
+
+                    {/* 4. Google Flow 积分卡片 */}
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold flex items-center gap-1.5">
+                                <Sparkles size={14} style={{ color: 'var(--primary)' }} />
+                                <span>Google Flow 积分</span>
+                                {flowTierBadge && (
+                                    <span className="gm-chip gm-chip-accent font-mono">{flowTierBadge}</span>
+                                )}
+                            </span>
+                            <button
+                                type="button"
+                                disabled={Boolean(busyAction) || probing || isOauthBusy || accountAutomating}
+                                onClick={handleProbeFlow}
+                                className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                title={accountAutomating
+                                    ? '该账号正在自动化任务中'
+                                    : '通过纯协议 Cookie 查询该账号的 Google Flow 积分余额与套餐等级'}
+                            >
+                                <RefreshCw size={12} className={busyAction === 'probe-flow' ? 'animate-spin' : ''} />
+                                <span>{busyAction === 'probe-flow' ? '刷新中…' : '刷新 Flow'}</span>
+                            </button>
+                        </div>
+
+                        <div className="flex items-baseline justify-between gap-3 p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] flex-wrap">
+                            <div className="flex items-baseline gap-2.5 flex-wrap">
+                                <span className="font-mono text-lg font-semibold tabular-nums">
+                                    {flowCreditsText}
+                                </span>
+                                {flowSubCreditsText !== null && (
+                                    <span className="text-[11px] gm-text-3 font-mono">
+                                        订阅 {flowSubCreditsText}
+                                    </span>
+                                )}
+                                {flowTopupCreditsText !== null && (
+                                    <span className="text-[11px] gm-text-3 font-mono">
+                                        充值 {flowTopupCreditsText}
+                                    </span>
+                                )}
+                            </div>
+                            <div className="text-right text-[10.5px] gm-text-3">
+                                {probe?.flowPaygateTier && probe?.flowServiceTier && probe.flowPaygateTier !== probe.flowServiceTier && (
+                                    <div className="font-mono">{probe.flowServiceTier}</div>
+                                )}
+                                {probe?.flowRefreshTime && (
+                                    <div>下次刷新：{probe.flowRefreshTime}</div>
+                                )}
+                                {probe?.flowCheckedAt && (
+                                    <div>检测于 {formatDbTimestamp(probe.flowCheckedAt)}</div>
+                                )}
+                            </div>
+                        </div>
+
+                        {probe?.flowError && (
+                            <p className="text-[11.5px] text-amber-400 bg-amber-500/10 border border-amber-500/25 p-2 rounded-lg break-words">
+                                {stripErrorPrefix(probe.flowError)}
                             </p>
                         )}
                     </div>

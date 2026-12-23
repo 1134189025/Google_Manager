@@ -844,6 +844,31 @@ export interface AccountProbe {
   familyRole: string | null;
   familyMemberCount: number | null;
   membershipCheckedAt: string | null;
+  // Flow 积分
+  flowCredits: number | null;
+  flowSubscriptionCredits: number | null;
+  flowTopupCredits: number | null;
+  flowPaygateTier: string | null;
+  flowSku: string | null;
+  flowServiceTier: string | null;
+  flowRefreshTime: string | null;
+  flowStatus: string | null;
+  flowError: string | null;
+  flowCheckedAt: string | null;
+  // Antigravity 申诉
+  appealOutcome: string | null;
+  appealMode: string | null;
+  appealMessage: string | null;
+  appealCheckedAt: string | null;
+  // Cookie 脱敏摘要
+  hasCookies?: boolean;
+  cookieCount?: number;
+  cookieSource?: string | null;
+  cookieStatus?: string | null;
+  cookieVerifiedEmail?: string | null;
+  cookieSourcePath?: string | null;
+  cookieUpdatedAt?: string | null;
+  cookieVerifiedAt?: string | null;
   lastCheckedAt: string | null;
   lastError: string | null;
   updatedAt: string | null;
@@ -853,7 +878,9 @@ export type AutomationJobMode =
   | 'login_only'
   | 'full_probe'
   | 'probe_fast_oauth'
-  | 'rotate_security';
+  | 'rotate_security'
+  | 'protocol_probe'
+  | 'protocol_appeal';
 
 export type AutomationJobStatus = 'idle' | 'running' | 'paused' | 'stopping' | 'completed' | 'stopped';
 
@@ -867,6 +894,9 @@ export type AutomationItemStatus =
   | 'probing_antigravity'
   | 'probing_membership'
   | 'probing_colab'
+  | 'verifying_cookie'
+  | 'probing_flow'
+  | 'appealing'
   | 'rotating_password'
   | 'rotating_totp'
   | 'succeeded'
@@ -913,6 +943,9 @@ export interface StartAutomationJobRequest {
   customPassword?: string | null;
   passwordLength?: number | null;
   circuitBreakerThreshold?: number | null;
+  appealMode?: 'both' | 'appeal' | 'form' | null;
+  enableFlowProbe?: boolean | null;
+  allowBrowserFallback?: boolean | null;
 }
 
 export interface AutomationItemSnapshot {
@@ -979,8 +1012,9 @@ export interface ColabOAuthConfigInput {
 }
 
 export interface AccountProbeOptions {
-  scope?: 'all' | 'antigravity' | 'colab';
+  scope?: 'all' | 'antigravity' | 'colab' | 'flow' | 'membership';
   allowBrowserFallback?: boolean;
+  allowProtocol?: boolean;
   forceRefresh?: boolean;
   runPreflight?: boolean;
 }
@@ -994,6 +1028,82 @@ export interface AccountProbeRunResult {
 
 export interface ApplyDetectedStatusResult {
   account: Account;
+  probe: AccountProbe;
+}
+
+export interface ProtocolSettings {
+  proxyUrl: string | null;
+  enabled: boolean;
+  fallbackToBrowser: boolean;
+  concurrency: number;
+  requestTimeoutSec: number;
+  firefoxProfileRoot: string | null;
+}
+
+export interface ProtocolSettingsInput {
+  proxyUrl?: string | null;
+  enabled?: boolean;
+  fallbackToBrowser?: boolean;
+  concurrency?: number;
+  requestTimeoutSec?: number;
+  firefoxProfileRoot?: string | null;
+}
+
+export interface ProtocolProxyTestResult {
+  ok: boolean;
+  statusCode: number | null;
+  elapsedMs: number;
+  message: string;
+}
+
+export interface AccountCookieSummary {
+  accountId: number;
+  hasCookies: boolean;
+  cookieCount: number;
+  source: string | null;
+  sourcePath: string | null;
+  verifiedEmail: string | null;
+  status: string;
+  extractedAt: string | null;
+  lastVerifiedAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ImportAccountCookiesInput {
+  rawCookies?: string | null;
+  firefoxProfilePath?: string | null;
+  verifyNow?: boolean | null;
+}
+
+export interface SyncFirefoxCookiesResult {
+  scanned: number;
+  matched: number;
+  imported: number;
+  failed: number;
+  details: string[];
+}
+
+export interface ProtocolSessionVerifyResult {
+  ok: boolean;
+  status: string;
+  verifiedEmail: string | null;
+  message: string | null;
+  checkedAt: string;
+  summary: AccountCookieSummary;
+}
+
+export interface AntigravityAppealRunResult {
+  mode: string;
+  ok: boolean;
+  needsLogin: boolean;
+  appealPageOk: boolean;
+  appealPageOutcome: string;
+  appealPageMessage: string;
+  formOk: boolean;
+  formAlreadySubmitted: boolean;
+  formMessage: string;
+  summaryOutcome: string;
+  checkedAt: string;
   probe: AccountProbe;
 }
 
@@ -1164,4 +1274,14 @@ export interface ApiAdapter {
   focusAutomationWindow(accountId: number): Promise<boolean>;
   scanResumeAutomationItem(accountId: number): Promise<boolean>;
   skipAutomationItem(accountId: number): Promise<boolean>;
+  getProtocolSettings(): Promise<ProtocolSettings>;
+  saveProtocolSettings(settings: ProtocolSettingsInput): Promise<ProtocolSettings>;
+  testProtocolProxy(proxyUrl?: string | null): Promise<ProtocolProxyTestResult>;
+  getAccountCookieSummary(accountId: number): Promise<AccountCookieSummary>;
+  importAccountCookies(accountId: number, input: ImportAccountCookiesInput): Promise<AccountCookieSummary>;
+  syncFirefoxProfileCookies(rootDir?: string | null): Promise<SyncFirefoxCookiesResult>;
+  verifyAccountCookieSession(accountId: number): Promise<ProtocolSessionVerifyResult>;
+  clearAccountCookies(accountId: number): Promise<AccountCookieSummary>;
+  submitAntigravityAppeal(accountId: number, mode?: 'both' | 'appeal' | 'form'): Promise<AntigravityAppealRunResult>;
+  probeAccountFlow(accountId: number): Promise<AccountProbeRunResult>;
 }

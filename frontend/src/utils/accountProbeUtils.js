@@ -112,6 +112,10 @@ export function formatProbeSourceLabel(source) {
             return 'Google One / 家庭组';
         case 'browser_automation':
             return '自动化浏览器';
+        case 'protocol_cookie':
+            return '纯协议 Cookie';
+        case 'protocol_membership':
+            return '纯协议会员扫描';
         default:
             return source || '-';
     }
@@ -242,6 +246,14 @@ export function formatAutomationHumanReason(reason) {
             return '新密码已修改并保存，后续 2FA 换绑已跳过或取消；请按需单独补换 2FA';
         case 'unexpected_page':
             return '页面跳转异常（已自动退出）';
+        case 'cookie_missing':
+            return '尚未配置或提取该账号的协议 Cookie，请先导入或登录提取';
+        case 'cookie_expired':
+            return '账号协议 Cookie 会话已过期，请重新登录或导入有效 Cookie';
+        case 'cookie_mismatch':
+            return '协议 Cookie 对应的 Google 账号与当前记录不一致，请核对后重新导入';
+        case 'reauth_required':
+            return 'Google 要求重新验证身份或重新登录，请在独立浏览器完成验证后同步 Cookie';
         case 'unknown_challenge':
             return '触发未知安全验证，请查看浏览器窗口完成操作';
         default:
@@ -312,6 +324,9 @@ export const AUTOMATION_ITEM_STATUS_META = {
     probing_antigravity: { label: '反重力验封中', tone: 'running', spinning: true },
     probing_membership: { label: '扫描会员/家庭组', tone: 'running', spinning: true },
     probing_colab: { label: '采集 Colab CU', tone: 'running', spinning: true },
+    verifying_cookie: { label: '协议核验会话', tone: 'running', spinning: true },
+    probing_flow: { label: '采集 Flow 积分', tone: 'running', spinning: true },
+    appealing: { label: '协议提交申诉', tone: 'running', spinning: true },
     rotating_password: { label: '正在改密码', tone: 'running', spinning: true },
     rotating_totp: { label: '正在换 2FA', tone: 'running', spinning: true },
     succeeded: { label: '已完成', tone: 'success', spinning: false },
@@ -364,4 +379,71 @@ export function hasPendingStatusMismatch(account, probe) {
     if (!account || !probe?.detectedStatus) return false;
     return String(account.status || 'inactive').toLowerCase()
         !== String(probe.detectedStatus).toLowerCase();
+}
+
+/**
+ * 格式化 Flow 积分数值（整数或最多 2 位小数，空值返回 '—'）
+ */
+export function formatFlowCredits(value) {
+    if (value === null || value === undefined || value === '') return '—';
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '—';
+    const rounded = Math.round(num * 100) / 100;
+    if (Number.isInteger(rounded)) return String(rounded);
+    return rounded.toFixed(2).replace(/\.?0+$/, '');
+}
+
+/**
+ * 获取账号协议 Cookie 状态展示元信息
+ */
+export function getCookieStatusMeta(status) {
+    switch (String(status || 'unknown').trim().toLowerCase()) {
+        case 'valid':
+            return { label: '有效', tone: 'success' };
+        case 'expired':
+            return { label: '已过期', tone: 'error' };
+        case 'reauth_required':
+            return { label: '需重验', tone: 'warn' };
+        case 'mismatch':
+            return { label: '账号不匹配', tone: 'error' };
+        case 'unknown':
+        default:
+            return { label: '未验证', tone: 'muted' };
+    }
+}
+
+/**
+ * 格式化协议 Cookie 来源中文标签
+ */
+export function formatCookieSourceLabel(source) {
+    switch (String(source || '').trim().toLowerCase()) {
+        case 'cdp_extract':
+            return 'Chrome 登录抽取';
+        case 'firefox_sqlite':
+            return 'Camoufox / Firefox';
+        case 'manual_import':
+            return '手动导入';
+        default:
+            return source ? String(source) : '—';
+    }
+}
+
+/**
+ * 获取 Antigravity 申诉结果展示元信息
+ */
+export function getAppealOutcomeMeta(outcome) {
+    switch (String(outcome || '').trim().toLowerCase()) {
+        case 'approved':
+            return { label: '秒批解封', tone: 'success' };
+        case 'not_banned':
+            return { label: '未封禁', tone: 'normal' };
+        case 'submitted':
+            return { label: '已提交审核', tone: 'info' };
+        case 'family_restricted':
+            return { label: '家庭组受限', tone: 'warn' };
+        case 'failed':
+            return { label: '申诉失败', tone: 'error' };
+        default:
+            return { label: outcome ? String(outcome) : '—', tone: 'muted' };
+    }
 }
