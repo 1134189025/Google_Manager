@@ -18,8 +18,10 @@ import {
     Minimize2,
     Pause,
     Play,
+    Radio,
     RefreshCw,
     RotateCcw,
+    Scale,
     ShieldAlert,
     ShieldCheck,
     SkipForward,
@@ -147,6 +149,24 @@ function summarizeUrlHost(url) {
 
 const MODE_CARDS = [
     {
+        id: 'protocol_probe',
+        title: '纯协议全检',
+        badge: '纯协议 · 零浏览器',
+        isProtocol: true,
+        subtitle: '高并发纯协议校验会话 + 反重力 + Colab + Flow + 会员/家庭组',
+        desc: '免启动 Chrome，高并发纯协议校验 Cookie 会话 + OAuth 反重力 + 协议 Colab + Flow 积分 + 家庭组/会员（未导入 Cookie 的账号标记为需登录）。',
+        icon: Radio,
+    },
+    {
+        id: 'protocol_appeal',
+        title: '批量协议申诉',
+        badge: '纯协议 · 零浏览器',
+        isProtocol: true,
+        subtitle: 'Antigravity 官网 Wiz RPC + 解封表单双通路批量申诉',
+        desc: '免启动 Chrome，批量执行 Antigravity 官网 Wiz RPC 与解封表单双通路申诉。',
+        icon: Scale,
+    },
+    {
         id: 'login_only',
         title: '一键登录浏览器',
         subtitle: '自动登录 Google 账号并保存独立配置登录态',
@@ -156,7 +176,7 @@ const MODE_CARDS = [
     {
         id: 'full_probe',
         title: '一键全面检测',
-        subtitle: '自动登录 + OAuth + 反重力验封 + 会员/家庭组 + Colab CU',
+        subtitle: '自动登录 + OAuth + 反重力验封 + 会员/家庭组 + Colab CU + Flow',
         desc: '全流程自动化执行并自动同步普通 / Pro / Ultra Lite / Ultra 四档权益状态，支持多窗口并发与人工验证自动续跑。',
         icon: ShieldCheck,
     },
@@ -176,6 +196,28 @@ const MODE_CARDS = [
     },
 ];
 
+const APPEAL_MODE_OPTIONS = [
+    {
+        value: 'both',
+        label: '双通路申诉（推荐）',
+        desc: '同时执行 Antigravity 官网 Wiz RPC 与 Google Forms 解封表单',
+    },
+    {
+        value: 'appeal',
+        label: '仅官网 RPC 申诉',
+        desc: '只调用 Antigravity 官网 Wiz RPC 提交解封申诉',
+    },
+    {
+        value: 'form',
+        label: '仅 Google Forms 表单',
+        desc: '只通过 Google Forms 解封表单提交申诉请求',
+    },
+];
+
+const isProtocolOnlyJobMode = (value) => value === 'protocol_probe' || value === 'protocol_appeal';
+
+const DEFAULT_PROTOCOL_CONCURRENCY = 6;
+
 const QUEUE_FILTERS = [
     { id: 'all', label: '全部' },
     { id: 'running', label: '运行中' },
@@ -192,6 +234,9 @@ const RUNNING_STATUS_SET = new Set([
     'probing_antigravity',
     'probing_membership',
     'probing_colab',
+    'verifying_cookie',
+    'probing_flow',
+    'appealing',
     'rotating_password',
     'rotating_totp',
 ]);
@@ -313,11 +358,17 @@ const JOB_STATUS_LABELS = {
 };
 
 const MODE_LABELS = {
+    protocol_probe: '纯协议全检',
+    protocol_appeal: '批量协议申诉',
     login_only: '一键登录浏览器',
     full_probe: '一键全面检测',
     probe_fast_oauth: '纯 OAuth 快速复检',
     rotate_security: '改密 / 换 2FA',
 };
+
+function getModeLabel(mode) {
+    return MODE_LABELS[mode] || mode || '自动化任务';
+}
 
 /**
  * 后台运行悬浮进度胶囊：
@@ -339,6 +390,10 @@ export const AutomationFloatingPill = ({
     const total = Number(job?.total || 0);
     const done = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
     const isHumanAlert = waitingCount > 0;
+    const isProtocolJob = isProtocolOnlyJobMode(job?.mode);
+    const runningLabel = isProtocolJob
+        ? getModeLabel(job?.mode)
+        : '浏览器自动化';
 
     return renderInBody(
         <button
@@ -346,7 +401,7 @@ export const AutomationFloatingPill = ({
             onClick={onOpenModal}
             className={`gm-auto-pill glass ${isHumanAlert ? 'is-human-alert' : ''} ${liftAboveFloatbar ? 'is-lifted' : ''}`}
             data-lens="cap"
-            title="点击打开浏览器自动化任务中心"
+            title={isProtocolJob ? '点击打开协议与浏览器自动化任务中心' : '点击打开浏览器自动化任务中心'}
         >
             <span className="gm-auto-pill-indicator" aria-hidden="true">
                 {isHumanAlert ? (
@@ -363,7 +418,7 @@ export const AutomationFloatingPill = ({
                         ? `待人工验证 ${waitingCount} 个`
                         : isPaused
                             ? '自动化已暂停'
-                            : '浏览器自动化'}
+                            : runningLabel}
                 </span>
                 <span className="font-mono text-[11px] opacity-80">
                     {done}/{total}
@@ -419,12 +474,15 @@ const AutomationCenterModal = ({
     const [lockedRerunIds, setLockedRerunIds] = useState(null);
     const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
     const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
+    const [protocolDefaultConcurrency, setProtocolDefaultConcurrency] = useState(DEFAULT_PROTOCOL_CONCURRENCY);
     const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
         settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
     );
     const [skipAlreadyLoggedIn, setSkipAlreadyLoggedIn] = useState(settings?.skipAlreadyLoggedIn !== false);
     const [enablePreflight, setEnablePreflight] = useState(settings?.enablePreflight !== false);
     const [enableMembershipScan, setEnableMembershipScan] = useState(settings?.enableMembershipScan !== false);
+    const [enableFlowProbe, setEnableFlowProbe] = useState(true);
+    const [appealMode, setAppealMode] = useState('both'); // 'both' | 'appeal' | 'form'
     const [forceRecheck, setForceRecheck] = useState(false);
     const [rotatePassword, setRotatePassword] = useState(true);
     const [rotateTotp, setRotateTotp] = useState(true);
@@ -447,13 +505,27 @@ const AutomationCenterModal = ({
     const wasOpenRef = useRef(false);
     const lastOpenSeqRef = useRef(openSeq);
     const userEditedConfigRef = useRef(false);
+    const userEditedConcurrencyRef = useRef(false);
     // 仅在内存保存最近一次 rotate_security 的策略元数据（按 jobId 索引，绝不跨任务泄漏 customPassword）
     const lastRotateMetaByJobIdRef = useRef({});
+    // 仅在内存保存最近一次任务（protocol_probe / protocol_appeal / full_probe）的可选参数元数据，供重跑异常项复用
+    const lastJobOptionsByJobIdRef = useRef({});
     const confirmingStopRef = useRef(false);
     const fetchingAccountIdsRef = useRef(new Set());
     const prevExternalSmsSigRef = useRef({});
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
+
+    const isProtocolOnlyMode = isProtocolOnlyJobMode(mode);
+
+    const clampBrowserConcurrency = useCallback(
+        (val) => Math.max(1, Math.min(8, Number(val) || DEFAULT_AUTOMATION_SETTINGS.concurrency)),
+        [],
+    );
+    const clampProtocolConcurrency = useCallback(
+        (val) => Math.max(1, Math.min(20, Number(val) || DEFAULT_PROTOCOL_CONCURRENCY)),
+        [],
+    );
 
     const clearSensitiveRotateInputs = useCallback(() => {
         setCustomPassword('');
@@ -475,6 +547,29 @@ const AutomationCenterModal = ({
         userEditedConfigRef.current = true;
     }, []);
 
+    // 弹窗打开时加载协议引擎默认并发数（api.getProtocolSettings），回退 6
+    useEffect(() => {
+        if (!isOpen || typeof api?.getProtocolSettings !== 'function') return undefined;
+        let cancelled = false;
+        Promise.resolve(api.getProtocolSettings())
+            .then((res) => {
+                if (cancelled) return;
+                const loaded = res?.success && res.data ? res.data : null;
+                if (!loaded) return;
+                const nextProtoConc = clampProtocolConcurrency(loaded.concurrency);
+                setProtocolDefaultConcurrency(nextProtoConc);
+                if (!userEditedConcurrencyRef.current && isProtocolOnlyJobMode(mode)) {
+                    setConcurrency(nextProtoConc);
+                }
+            })
+            .catch(() => {
+                // 静默回退默认值 6
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen, mode, clampProtocolConcurrency]);
+
     // 在弹窗关闭沿清空敏感明文密码输入；在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
     useEffect(() => {
         const closedNow = wasOpenRef.current && !isOpen;
@@ -491,7 +586,9 @@ const AutomationCenterModal = ({
         if (!openedNow && !seqChanged) return;
 
         userEditedConfigRef.current = false;
-        setMode(initialMode || 'full_probe');
+        userEditedConcurrencyRef.current = false;
+        const nextMode = initialMode || 'full_probe';
+        setMode(nextMode);
         setLockedSingleAccountId(singleTargetAccountId ?? null);
         setLockedRerunIds(null);
         resetRotateConfigToDefault();
@@ -504,11 +601,17 @@ const AutomationCenterModal = ({
         } else {
             setScope(selectedIds.length > 0 ? 'selected' : 'filtered');
         }
-        setConcurrency(Math.max(1, Math.min(8, Number(settings?.concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)));
+        setConcurrency(
+            isProtocolOnlyJobMode(nextMode)
+                ? clampProtocolConcurrency(protocolDefaultConcurrency)
+                : clampBrowserConcurrency(settings?.concurrency),
+        );
         setCloseBrowserAfterLogin(settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
         setSkipAlreadyLoggedIn(settings?.skipAlreadyLoggedIn !== false);
         setEnablePreflight(settings?.enablePreflight !== false);
         setEnableMembershipScan(settings?.enableMembershipScan !== false);
+        setEnableFlowProbe(true);
+        setAppealMode('both');
         setOnlyUnprocessed(false);
         setForceRecheck(false);
         setQueueFilter('all');
@@ -525,6 +628,9 @@ const AutomationCenterModal = ({
         singleTargetAccountId,
         selectedIds.length,
         settings,
+        protocolDefaultConcurrency,
+        clampBrowserConcurrency,
+        clampProtocolConcurrency,
         clearSensitiveRotateInputs,
         resetRotateConfigToDefault,
     ]);
@@ -540,12 +646,14 @@ const AutomationCenterModal = ({
     // settings 异步加载更新时，仅在弹窗打开且用户尚未手动修改配置时同步表单字段，绝不覆盖 viewMode
     useEffect(() => {
         if (!isOpen || userEditedConfigRef.current || !settings) return;
-        setConcurrency(Math.max(1, Math.min(8, Number(settings.concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)));
+        if (!isProtocolOnlyMode && !userEditedConcurrencyRef.current) {
+            setConcurrency(clampBrowserConcurrency(settings.concurrency));
+        }
         setCloseBrowserAfterLogin(settings.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
         setSkipAlreadyLoggedIn(settings.skipAlreadyLoggedIn !== false);
         setEnablePreflight(settings.enablePreflight !== false);
         setEnableMembershipScan(settings.enableMembershipScan !== false);
-    }, [isOpen, settings]);
+    }, [isOpen, settings, isProtocolOnlyMode, clampBrowserConcurrency]);
 
     // 弹窗打开期间注册 Escape 关闭监听（停止确认框弹出期间屏蔽 Escape 防连带关闭）
     useEffect(() => {
@@ -690,6 +798,12 @@ const AutomationCenterModal = ({
                 return Boolean(p?.hasGeminiOauth || p?.hasColabOauth)
                     && (!p?.antigravityStatus || p.antigravityStatus === 'unknown');
             }
+            if (mode === 'protocol_probe') {
+                return !p?.antigravityStatus || p.antigravityStatus === 'unknown' || p?.flowCredits == null;
+            }
+            if (mode === 'protocol_appeal') {
+                return !p?.appealOutcome || p.appealOutcome === 'failed';
+            }
             return p?.browserLoginStatus !== 'logged_in'
                 || !p?.antigravityStatus
                 || p.antigravityStatus === 'unknown';
@@ -739,7 +853,9 @@ const AutomationCenterModal = ({
 
     const failedOrCancelledIds = useMemo(() => {
         if (!Array.isArray(job?.items)) return [];
-        const includeProbeError = job?.mode === 'full_probe' || job?.mode === 'probe_fast_oauth';
+        const includeProbeError = job?.mode === 'full_probe'
+            || job?.mode === 'probe_fast_oauth'
+            || job?.mode === 'protocol_probe';
         const seen = new Set();
         const ids = [];
         for (const it of job.items) {
@@ -926,15 +1042,30 @@ const AutomationCenterModal = ({
         if (submitting || effectiveTargetIds.length === 0 || Boolean(rotateValidationError)) return;
         setSubmitting(true);
         try {
+            const protocolMode = isProtocolOnlyJobMode(mode);
+            const resolvedConcurrency = protocolMode
+                ? clampProtocolConcurrency(concurrency)
+                : clampBrowserConcurrency(concurrency);
             const payload = {
                 mode,
                 accountIds: effectiveTargetIds,
-                concurrency: Math.max(1, Math.min(8, Number(concurrency) || DEFAULT_AUTOMATION_SETTINGS.concurrency)),
-                closeBrowserAfterLogin: Boolean(closeBrowserAfterLogin),
+                concurrency: resolvedConcurrency,
+                closeBrowserAfterLogin: protocolMode ? false : Boolean(closeBrowserAfterLogin),
                 enablePreflight: Boolean(enablePreflight),
                 enableMembershipScan: Boolean(enableMembershipScan),
-                skipAlreadyLoggedIn: Boolean(skipAlreadyLoggedIn),
+                skipAlreadyLoggedIn: protocolMode ? false : Boolean(skipAlreadyLoggedIn),
                 forceRecheck: Boolean(forceRecheck),
+                ...(mode === 'protocol_probe' || mode === 'full_probe'
+                    ? { enableFlowProbe: Boolean(enableFlowProbe) }
+                    : {}),
+                ...(mode === 'protocol_appeal'
+                    ? { appealMode }
+                    : {}),
+                ...(protocolMode
+                    ? { allowBrowserFallback: false }
+                    : mode === 'full_probe'
+                        ? { allowBrowserFallback: true }
+                        : {}),
             };
             let rotateCfg = null;
             if (mode === 'rotate_security') {
@@ -943,8 +1074,18 @@ const AutomationCenterModal = ({
             }
             const res = await startJob?.(payload);
             if (res?.success) {
-                if (mode === 'rotate_security' && rotateCfg && res.data?.jobId) {
-                    persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                if (res.data?.jobId) {
+                    const jobIdKey = String(res.data.jobId);
+                    lastJobOptionsByJobIdRef.current[jobIdKey] = {
+                        enablePreflight: Boolean(enablePreflight),
+                        enableMembershipScan: Boolean(enableMembershipScan),
+                        enableFlowProbe: Boolean(enableFlowProbe),
+                        appealMode,
+                        allowBrowserFallback: payload.allowBrowserFallback ?? null,
+                    };
+                    if (mode === 'rotate_security' && rotateCfg) {
+                        persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                    }
                 }
                 // 任务启动成功后立即清空明文自定义密码与一次性重跑锁定，杜绝跨任务残留
                 clearSensitiveRotateInputs();
@@ -959,6 +1100,8 @@ const AutomationCenterModal = ({
     const handleRerunFailed = async () => {
         if (submitting || failedOrCancelledIds.length === 0 || !job) return;
         const rerunMode = job.mode || 'full_probe';
+        const rerunIsProtocol = isProtocolOnlyJobMode(rerunMode);
+        const prevJobOpts = (job.jobId && lastJobOptionsByJobIdRef.current[String(job.jobId)]) || null;
 
         let rotateCfg = null;
         if (rerunMode === 'rotate_security') {
@@ -1026,23 +1169,51 @@ const AutomationCenterModal = ({
 
         setSubmitting(true);
         try {
+            const rerunEnablePreflight = prevJobOpts ? Boolean(prevJobOpts.enablePreflight) : Boolean(enablePreflight);
+            const rerunEnableMembership = prevJobOpts ? Boolean(prevJobOpts.enableMembershipScan) : Boolean(enableMembershipScan);
+            const rerunEnableFlow = prevJobOpts ? Boolean(prevJobOpts.enableFlowProbe) : Boolean(enableFlowProbe);
+            const rerunAppealMode = prevJobOpts?.appealMode || appealMode || 'both';
+            const rerunAllowBrowserFallback = prevJobOpts && prevJobOpts.allowBrowserFallback !== null
+                ? Boolean(prevJobOpts.allowBrowserFallback)
+                : (rerunIsProtocol ? false : (rerunMode === 'full_probe' ? true : undefined));
+            const rerunConcurrency = rerunIsProtocol
+                ? clampProtocolConcurrency(job.concurrency || concurrency)
+                : clampBrowserConcurrency(job.concurrency || concurrency);
             const payload = {
                 mode: rerunMode,
                 accountIds: failedOrCancelledIds,
-                concurrency: job.concurrency || concurrency,
-                closeBrowserAfterLogin: Boolean(closeBrowserAfterLogin),
-                enablePreflight: Boolean(enablePreflight),
-                enableMembershipScan: Boolean(enableMembershipScan),
+                concurrency: rerunConcurrency,
+                closeBrowserAfterLogin: rerunIsProtocol ? false : Boolean(closeBrowserAfterLogin),
+                enablePreflight: rerunEnablePreflight,
+                enableMembershipScan: rerunEnableMembership,
                 skipAlreadyLoggedIn: false,
                 forceRecheck: true,
+                ...(rerunMode === 'protocol_probe' || rerunMode === 'full_probe'
+                    ? { enableFlowProbe: rerunEnableFlow }
+                    : {}),
+                ...(rerunMode === 'protocol_appeal'
+                    ? { appealMode: rerunAppealMode }
+                    : {}),
+                ...(rerunAllowBrowserFallback !== undefined
+                    ? { allowBrowserFallback: rerunAllowBrowserFallback }
+                    : {}),
             };
             if (rotateCfg) {
                 Object.assign(payload, rotateCfg);
             }
             const res = await startJob?.(payload);
             if (res?.success) {
-                if (rotateCfg && res.data?.jobId) {
-                    persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                if (res.data?.jobId) {
+                    lastJobOptionsByJobIdRef.current[String(res.data.jobId)] = {
+                        enablePreflight: rerunEnablePreflight,
+                        enableMembershipScan: rerunEnableMembership,
+                        enableFlowProbe: rerunEnableFlow,
+                        appealMode: rerunAppealMode,
+                        allowBrowserFallback: rerunAllowBrowserFallback ?? null,
+                    };
+                    if (rotateCfg) {
+                        persistRotateMetaForJob(res.data.jobId, rotateCfg);
+                    }
                 }
                 setQueueFilter('all');
                 setViewMode('monitor');
@@ -1055,9 +1226,12 @@ const AutomationCenterModal = ({
     const handleStopConfirm = async () => {
         if (confirmingStopRef.current) return;
         confirmingStopRef.current = true;
+        const stopIsProtocol = isProtocolOnlyJobMode(job?.mode);
         try {
             const confirmed = await confirmDialog(
-                '确定要停止当前浏览器自动化任务吗？\n\n未开始的排队账号将标记为已取消，正在等待人工验证的窗口将停止监控。',
+                stopIsProtocol
+                    ? '确定要停止当前纯协议批量任务吗？\n\n未开始的排队账号将标记为已取消，进行中的请求将在当前步骤结束后停止。'
+                    : '确定要停止当前浏览器自动化任务吗？\n\n未开始的排队账号将标记为已取消，正在等待人工验证的窗口将停止监控。',
                 {
                     title: '停止自动化任务',
                     kind: 'warning',
@@ -1074,6 +1248,11 @@ const AutomationCenterModal = ({
 
     if (!isOpen) return null;
 
+    const activeJobMode = job?.mode || mode;
+    const isMonitorProtocolOnlyMode = isProtocolOnlyJobMode(activeJobMode);
+    const isCurrentContextProtocol = showMonitor ? isMonitorProtocolOnlyMode : isProtocolOnlyMode;
+    const modalTitle = isCurrentContextProtocol ? '协议与浏览器自动化任务中心' : '浏览器自动化任务中心';
+
     const total = Number(job?.total || 0);
     const doneCount = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
     const progressPct = total > 0 ? Math.min(100, Math.round((doneCount / total) * 100)) : 0;
@@ -1083,7 +1262,7 @@ const AutomationCenterModal = ({
             className="gm-overlay"
             role="dialog"
             aria-modal="true"
-            aria-label="浏览器自动化任务中心"
+            aria-label={modalTitle}
             onClick={(e) => {
                 if (e.target === e.currentTarget) onClose?.();
             }}
@@ -1091,20 +1270,26 @@ const AutomationCenterModal = ({
             <div className="gm-modal w-full max-w-[780px] max-h-[90vh] flex flex-col">
                 <div className="gm-modal-header">
                     <div className="flex items-center gap-2.5 min-w-0">
-                        <Bot size={18} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                        {isCurrentContextProtocol
+                            ? <Radio size={18} style={{ color: 'var(--primary)' }} className="shrink-0" />
+                            : <Bot size={18} style={{ color: 'var(--primary)' }} className="shrink-0" />}
                         <div className="min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                                <h3 className="gm-title text-base truncate">浏览器自动化任务中心</h3>
+                                <h3 className="gm-title text-base truncate">{modalTitle}</h3>
                                 {showMonitor && job && (
                                     <span className={`gm-auto-status-chip is-${job.status || 'idle'}`}>
-                                        {MODE_LABELS[job.mode] || job.mode} · {JOB_STATUS_LABELS[job.status] || job.status}
+                                        {getModeLabel(job.mode)} · {JOB_STATUS_LABELS[job.status] || job.status}
                                     </span>
                                 )}
                             </div>
                             <p className="text-[11px] gm-text-3 mt-0.5 truncate">
                                 {showMonitor
-                                    ? `并发上限 ${job?.concurrency || concurrency} 窗口 · 遇人机验证自动暂停等待，完成后后台自动扫描续跑`
-                                    : '批量自动登录独立浏览器、自动 OAuth 授权、1-Token 验封与会员/家庭组全面采集'}
+                                    ? (isMonitorProtocolOnlyMode
+                                        ? `纯协议 · 零浏览器模式 · 协议并发上限 ${job?.concurrency || concurrency} 并发`
+                                        : `并发上限 ${job?.concurrency || concurrency} 窗口 · 遇人机验证自动暂停等待，完成后后台自动扫描续跑`)
+                                    : (isProtocolOnlyMode
+                                        ? '纯协议高并发执行，免启动 Chrome 即可完成会话核验、反重力/Colab/Flow/会员采集或批量申诉'
+                                        : '批量自动登录独立浏览器、自动 OAuth 授权、1-Token 验封与会员/家庭组全面采集')}
                             </p>
                         </div>
                     </div>
@@ -1135,19 +1320,37 @@ const AutomationCenterModal = ({
                                                 type="button"
                                                 onClick={() => {
                                                     markConfigEdited();
+                                                    const prevIsProtocol = isProtocolOnlyJobMode(mode);
+                                                    const nextIsProtocol = isProtocolOnlyJobMode(card.id);
                                                     if (card.id !== 'rotate_security') {
                                                         clearSensitiveRotateInputs();
+                                                    }
+                                                    if (prevIsProtocol !== nextIsProtocol) {
+                                                        userEditedConcurrencyRef.current = false;
+                                                        setConcurrency(
+                                                            nextIsProtocol
+                                                                ? clampProtocolConcurrency(protocolDefaultConcurrency)
+                                                                : clampBrowserConcurrency(settings?.concurrency),
+                                                        );
                                                     }
                                                     setMode(card.id);
                                                 }}
                                                 className={`gm-auto-mode-card ${active ? 'is-active' : ''}`}
                                             >
                                                 <div className="flex items-center justify-between gap-2">
-                                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold flex-wrap">
                                                         <Icon size={15} style={{ color: active ? 'var(--primary)' : 'var(--text-2)' }} />
                                                         <span>{card.title}</span>
+                                                        {card.badge && (
+                                                            <span
+                                                                className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border border-[var(--primary)]/35 bg-[var(--primary)]/10"
+                                                                style={{ color: 'var(--primary)' }}
+                                                            >
+                                                                {card.badge}
+                                                            </span>
+                                                        )}
                                                     </span>
-                                                    {active && <Check size={14} style={{ color: 'var(--primary)' }} />}
+                                                    {active && <Check size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />}
                                                 </div>
                                                 <div className="text-[11px] font-medium gm-text-2 mt-1.5 leading-snug">
                                                     {card.subtitle}
@@ -1514,109 +1717,189 @@ const AutomationCenterModal = ({
                                 </div>
                             )}
 
+                            {/* 批量协议申诉专属配置卡片 */}
+                            {mode === 'protocol_appeal' && (
+                                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                                            <Scale size={14} style={{ color: 'var(--primary)' }} />
+                                            <span>申诉通路策略</span>
+                                        </div>
+                                        <span className="text-[11px] gm-text-3">纯协议直连执行，无需启动浏览器窗口</span>
+                                    </div>
+                                    <div className="space-y-2">
+                                        {APPEAL_MODE_OPTIONS.map((opt) => (
+                                            <label
+                                                key={opt.value}
+                                                className="flex items-start gap-2 text-xs cursor-pointer"
+                                            >
+                                                <input
+                                                    type="radio"
+                                                    name="protocolAppealMode"
+                                                    value={opt.value}
+                                                    checked={appealMode === opt.value}
+                                                    onChange={() => {
+                                                        markConfigEdited();
+                                                        setAppealMode(opt.value);
+                                                    }}
+                                                    className="mt-0.5"
+                                                />
+                                                <span>
+                                                    <span className="font-medium block">{opt.label}</span>
+                                                    <span className="text-[10.5px] gm-text-3">{opt.desc}</span>
+                                                </span>
+                                            </label>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
                             {/* 运行参数区 */}
                             <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3">
                                 <div className="flex items-center justify-between gap-3">
                                     <div>
-                                        <div className="text-xs font-semibold">并发窗口数</div>
-                                        <div className="text-[11px] gm-text-3">建议 2~4 并发最稳定，过高可能触发风控或内存紧张</div>
+                                        <div className="text-xs font-semibold">
+                                            {isProtocolOnlyMode ? '协议并发数' : '并发窗口数'}
+                                        </div>
+                                        <div className="text-[11px] gm-text-3">
+                                            {isProtocolOnlyMode
+                                                ? '纯协议零浏览器开销，支持 1~20 高并发；默认读取协议设置（回退 6 并发）'
+                                                : '建议 2~4 并发最稳定，过高可能触发风控或内存紧张'}
+                                        </div>
                                     </div>
                                     <div className="flex items-center gap-2.5 shrink-0">
                                         <input
                                             type="range"
                                             min={1}
-                                            max={8}
+                                            max={isProtocolOnlyMode ? 20 : 8}
                                             step={1}
                                             value={concurrency}
                                             onChange={(e) => {
                                                 markConfigEdited();
+                                                userEditedConcurrencyRef.current = true;
                                                 setConcurrency(Number(e.target.value));
                                             }}
                                             className="w-32 accent-[var(--primary)] cursor-pointer"
-                                            aria-label="并发窗口数"
+                                            aria-label={isProtocolOnlyMode ? '协议并发数' : '并发窗口数'}
                                         />
-                                        <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-light)] tabular-nums min-w-[44px] text-center">
-                                            {concurrency} 窗口
+                                        <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-light)] tabular-nums min-w-[52px] text-center">
+                                            {isProtocolOnlyMode ? `${concurrency} 并发` : `${concurrency} 窗口`}
                                         </span>
                                     </div>
                                 </div>
 
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-light)]">
-                                    {mode !== 'probe_fast_oauth' && (
-                                        <>
-                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={closeBrowserAfterLogin}
-                                                    onChange={(e) => {
-                                                        markConfigEdited();
-                                                        setCloseBrowserAfterLogin(e.target.checked);
-                                                    }}
-                                                    className="gm-checkbox mt-0.5"
-                                                />
-                                                <span>
-                                                    <span className="font-medium block">登录后自动关闭浏览器省内存</span>
-                                                    <span className="text-[10.5px] gm-text-3">单号完成后自动退出独立浏览器进程</span>
-                                                </span>
-                                            </label>
-                                            {mode === 'login_only' && (
+                                {mode !== 'protocol_appeal' && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-light)]">
+                                        {!isProtocolOnlyMode && mode !== 'probe_fast_oauth' && (
+                                            <>
                                                 <label className="flex items-start gap-2 text-xs cursor-pointer">
                                                     <input
                                                         type="checkbox"
-                                                        checked={skipAlreadyLoggedIn}
+                                                        checked={closeBrowserAfterLogin}
                                                         onChange={(e) => {
                                                             markConfigEdited();
-                                                            setSkipAlreadyLoggedIn(e.target.checked);
+                                                            setCloseBrowserAfterLogin(e.target.checked);
                                                         }}
                                                         className="gm-checkbox mt-0.5"
                                                     />
                                                     <span>
-                                                        <span className="font-medium block">跳过已登录账号</span>
-                                                        <span className="text-[10.5px] gm-text-3">
-                                                            复用已有登录态，不重复输入密码与 2FA
+                                                        <span className="font-medium block">登录后自动关闭浏览器省内存</span>
+                                                        <span className="text-[10.5px] gm-text-3">单号完成后自动退出独立浏览器进程</span>
+                                                    </span>
+                                                </label>
+                                                {mode === 'login_only' && (
+                                                    <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={skipAlreadyLoggedIn}
+                                                            onChange={(e) => {
+                                                                markConfigEdited();
+                                                                setSkipAlreadyLoggedIn(e.target.checked);
+                                                            }}
+                                                            className="gm-checkbox mt-0.5"
+                                                        />
+                                                        <span>
+                                                            <span className="font-medium block">跳过已登录账号</span>
+                                                            <span className="text-[10.5px] gm-text-3">
+                                                                复用已有登录态，不重复输入密码与 2FA
+                                                            </span>
                                                         </span>
-                                                    </span>
-                                                </label>
-                                            )}
-                                        </>
-                                    )}
-                                    {(mode === 'full_probe' || mode === 'probe_fast_oauth') && (
-                                        <>
-                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={enablePreflight}
-                                                    onChange={(e) => {
-                                                        markConfigEdited();
-                                                        setEnablePreflight(e.target.checked);
-                                                    }}
-                                                    className="gm-checkbox mt-0.5"
-                                                />
-                                                <span>
-                                                    <span className="font-medium block">启用 1-Token 推理验封</span>
-                                                    <span className="text-[10.5px] gm-text-3">用极小探测请求精准核验反重力静默封禁</span>
-                                                </span>
-                                            </label>
-                                            {mode === 'full_probe' && (
+                                                    </label>
+                                                )}
+                                            </>
+                                        )}
+                                        {(mode === 'full_probe' || mode === 'probe_fast_oauth' || mode === 'protocol_probe') && (
+                                            <>
                                                 <label className="flex items-start gap-2 text-xs cursor-pointer">
                                                     <input
                                                         type="checkbox"
-                                                        checked={enableMembershipScan}
+                                                        checked={enablePreflight}
                                                         onChange={(e) => {
                                                             markConfigEdited();
-                                                            setEnableMembershipScan(e.target.checked);
+                                                            setEnablePreflight(e.target.checked);
                                                         }}
                                                         className="gm-checkbox mt-0.5"
                                                     />
                                                     <span>
-                                                        <span className="font-medium block">扫描 Google One / 家庭组会员</span>
-                                                        <span className="text-[10.5px] gm-text-3">自动识别家主 / 成员角色、成员人数与订阅方案</span>
+                                                        <span className="font-medium block">启用 1-Token 推理验封</span>
+                                                        <span className="text-[10.5px] gm-text-3">用极小探测请求精准核验反重力静默封禁</span>
                                                     </span>
                                                 </label>
-                                            )}
-                                        </>
-                                    )}
-                                </div>
+                                                {(mode === 'full_probe' || mode === 'protocol_probe') && (
+                                                    <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={enableMembershipScan}
+                                                            onChange={(e) => {
+                                                                markConfigEdited();
+                                                                setEnableMembershipScan(e.target.checked);
+                                                            }}
+                                                            className="gm-checkbox mt-0.5"
+                                                        />
+                                                        <span>
+                                                            <span className="font-medium block">
+                                                                {mode === 'protocol_probe'
+                                                                    ? '纯协议家庭组与 Google One 扫描'
+                                                                    : '扫描 Google One / 家庭组会员'}
+                                                            </span>
+                                                            <span className="text-[10.5px] gm-text-3">
+                                                                自动识别家主 / 成员角色、成员人数与订阅方案
+                                                            </span>
+                                                        </span>
+                                                    </label>
+                                                )}
+                                                {(mode === 'full_probe' || mode === 'protocol_probe') && (
+                                                    <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={enableFlowProbe}
+                                                            onChange={(e) => {
+                                                                markConfigEdited();
+                                                                setEnableFlowProbe(e.target.checked);
+                                                            }}
+                                                            className="gm-checkbox mt-0.5"
+                                                        />
+                                                        <span>
+                                                            <span className="font-medium block">采集 Google Flow 积分</span>
+                                                            <span className="text-[10.5px] gm-text-3">
+                                                                纯协议查询 Flow 剩余积分、订阅/充值额度与刷新时间
+                                                            </span>
+                                                        </span>
+                                                    </label>
+                                                )}
+                                            </>
+                                        )}
+                                    </div>
+                                )}
+
+                                {mode === 'full_probe' && (
+                                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] text-[11px] gm-text-2 leading-relaxed">
+                                        <Radio size={14} style={{ color: 'var(--primary)' }} className="shrink-0 mt-0.5" />
+                                        <span>
+                                            已有有效 Cookie 的账号将走纯协议极速短路，无需弹出浏览器；仅对缺失或失效 Cookie 的账号自动拉起浏览器登录补种。
+                                        </span>
+                                    </div>
+                                )}
                             </div>
                         </div>
 
@@ -1821,15 +2104,17 @@ const AutomationCenterModal = ({
                                                         </div>
 
                                                         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => focusWindow?.(item.accountId)}
-                                                                className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
-                                                                title="将对应独立浏览器窗口置顶聚焦"
-                                                            >
-                                                                <ExternalLink size={12} />
-                                                                <span>聚焦窗口</span>
-                                                            </button>
+                                                            {item.windowOpen !== false && !isMonitorProtocolOnlyMode && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => focusWindow?.(item.accountId)}
+                                                                    className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
+                                                                    title="将对应独立浏览器窗口置顶聚焦"
+                                                                >
+                                                                    <ExternalLink size={12} />
+                                                                    <span>聚焦窗口</span>
+                                                                </button>
+                                                            )}
                                                             <button
                                                                 type="button"
                                                                 onClick={() => scanResumeItem?.(item.accountId)}
@@ -2068,13 +2353,15 @@ const AutomationCenterModal = ({
                                                             )}
                                                             {item.status === 'waiting_human' && (
                                                                 <>
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => focusWindow?.(item.accountId)}
-                                                                        className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
-                                                                    >
-                                                                        聚焦
-                                                                    </button>
+                                                                    {item.windowOpen !== false && !isMonitorProtocolOnlyMode && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => focusWindow?.(item.accountId)}
+                                                                            className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
+                                                                        >
+                                                                            聚焦
+                                                                        </button>
+                                                                    )}
                                                                     <button
                                                                         type="button"
                                                                         onClick={() => scanResumeItem?.(item.accountId)}
