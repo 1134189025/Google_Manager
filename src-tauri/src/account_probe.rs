@@ -1,4 +1,4 @@
-//! 账号级自动探测调度器（四档权益 + 反重力健康/封禁 + Colab 剩余计算单元）
+//! 账号级自动探测调度器（四档权益 + 反重力健康/封禁 + Colab 剩余计算单元 + Flow 积分 + 家庭组/会员）
 //!
 //! 锁纪律：全程遵循「短锁读快照 -> 释放锁执行网络/浏览器 I/O -> 短锁写回结果」，绝不跨 await 持 DB 锁。
 
@@ -6,17 +6,25 @@ use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
 use crate::ai_quota;
 use crate::assets_db::{
-    self, AccountAntigravityPatch, AccountColabPatch, AccountProbeView,
+    self, AccountAntigravityPatch, AccountColabPatch, AccountFlowPatch, AccountMembershipPatch,
+    AccountProbeView,
 };
 use crate::browser;
 use crate::browser_probe::{self, BrowserProbeCoordinator};
 use crate::colab_probe;
 use crate::database::{self, Account, Database};
+use crate::google_protocol::cookies::{
+    has_valid_google_auth_cookies, read_firefox_profile_cookies, sanitize_and_dedupe_cookies,
+    GoogleCookie, GoogleCookieJar,
+};
+use crate::google_protocol::{self, ProtocolError, ProtocolRuntimeConfig};
+use crate::membership_probe::MembershipProbeResult;
 
 fn default_scope() -> String {
     "all".to_string()
@@ -28,7 +36,7 @@ fn default_allow_browser_fallback() -> bool {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AccountProbeOptions {
-    /// "all" | "antigravity" | "colab"
+    /// "all" | "antigravity" | "colab" | "flow" | "membership"
     #[serde(default = "default_scope")]
     pub scope: String,
     /// 未授权 Colab OAuth 时，是否允许降级使用账号独立浏览器无头兜底探测
@@ -41,6 +49,9 @@ pub struct AccountProbeOptions {
     /// 是否执行 1-Token 推理验封预检；None 时默认读取 automation.enable_1token_preflight
     #[serde(default)]
     pub run_preflight: Option<bool>,
+    /// 是否允许使用纯 HTTP 协议引擎（None 时读取 protocol.enabled，默认 true）
+    #[serde(default)]
+    pub allow_protocol: Option<bool>,
 }
 
 impl Default for AccountProbeOptions {
@@ -50,6 +61,7 @@ impl Default for AccountProbeOptions {
             allow_browser_fallback: default_allow_browser_fallback(),
             force_refresh: false,
             run_preflight: None,
+            allow_protocol: None,
         }
     }
 }
@@ -203,6 +215,140 @@ pub(crate) fn persist_colab_probe_if_consistent(
     Ok(None)
 }
 
+/// 读取账号 Cookie 容器、来源路径、协议运行配置及全局 `protocol.enabled` 开关。
+/// 若库中 `cookies_json` 为空或无效但记录了 Firefox/Camoufox `source_path`，会自动尝试只读提取。
+pub(crate) fn load_account_cookie_jar_and_config(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<
+    (
+        Option<Arc<GoogleCookieJar>>,
+        Option<String>,
+        ProtocolRuntimeConfig,
+        bool,
+    ),
+    String,
+> {
+    let settings = assets_db::get_protocol_settings(conn)?;
+    let runtime_config = ProtocolRuntimeConfig {
+        proxy_url: settings.proxy_url,
+        timeout_secs: settings.request_timeout_sec,
+        user_agent: None,
+    };
+
+    let stored_opt = assets_db::get_account_cookies(conn, account_id)?;
+    let Some(stored) = stored_opt else {
+        return Ok((None, None, runtime_config, settings.enabled));
+    };
+
+    let source_path = stored
+        .source_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut cookies: Vec<GoogleCookie> = if !stored.cookies_json.trim().is_empty() {
+        serde_json::from_str::<Vec<GoogleCookie>>(&stored.cookies_json).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if cookies.is_empty() {
+        if let Some(ref src_path) = source_path {
+            if let Ok(ff_cookies) = read_firefox_profile_cookies(Path::new(src_path)) {
+                cookies = ff_cookies;
+            }
+        }
+    }
+
+    let cleaned = sanitize_and_dedupe_cookies(cookies);
+    let jar_opt = if has_valid_google_auth_cookies(&cleaned) {
+        Some(Arc::new(GoogleCookieJar::new(cleaned)))
+    } else {
+        None
+    };
+
+    Ok((jar_opt, source_path, runtime_config, settings.enabled))
+}
+
+/// 若协议请求期间 `Set-Cookie` 刷新了 Cookie 且账号邮箱未变更，写回 `account_cookies.cookies_json`。
+pub(crate) fn persist_dirty_cookies_if_consistent(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    jar: &GoogleCookieJar,
+) -> Result<(), String> {
+    if !jar.is_dirty() {
+        return Ok(());
+    }
+    if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
+        return Ok(());
+    }
+    let snapshot = jar.snapshot();
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    let json = serde_json::to_string(&snapshot)
+        .map_err(|e| format!("序列化刷新后的 Cookie 失败: {e}"))?;
+    assets_db::update_account_cookies_json_only(conn, account_id, &json, snapshot.len() as i64)
+}
+
+/// 在写回 Google Flow 积分探测结果前执行账号邮箱一致性校验。
+pub(crate) fn persist_flow_probe_if_consistent(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    patch: &AccountFlowPatch,
+) -> Result<Option<String>, String> {
+    if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
+        return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
+    }
+    let _ = assets_db::save_account_flow_result(conn, account_id, patch)?;
+    Ok(None)
+}
+
+/// 在写回家庭组与 Google One 会员纯协议探测结果前执行账号邮箱一致性校验。
+/// 仅当 `family_status` 为 `"in_family" | "solo" | "pending_invitation"` 或识别到 `membership_plan` 时才落库。
+pub(crate) fn persist_membership_probe_if_consistent(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    result: &MembershipProbeResult,
+) -> Result<Option<String>, String> {
+    if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
+        return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
+    }
+
+    let valid_family_status = matches!(
+        result.family_status.as_str(),
+        "in_family" | "solo" | "pending_invitation"
+    );
+    if !valid_family_status && result.membership_plan.is_none() {
+        return Ok(None);
+    }
+
+    let patch = AccountMembershipPatch {
+        membership_plan: result.membership_plan.clone(),
+        family_role: if valid_family_status {
+            result.family_role.clone()
+        } else {
+            None
+        },
+        family_member_count: if valid_family_status {
+            result.family_member_count
+        } else {
+            None
+        },
+        detected_status_fallback: result.membership_plan.clone(),
+        entitlement_source: Some("protocol_membership".to_string()),
+        checked_at: result.checked_at.clone(),
+    };
+
+    let _ = assets_db::save_account_membership_result(conn, account_id, &patch)?;
+    Ok(None)
+}
+
 pub async fn probe_single_account(
     db: &State<'_, Database>,
     in_flight: &State<'_, AccountProbeInFlight>,
@@ -214,11 +360,15 @@ pub async fn probe_single_account(
     let scope = options.scope.trim().to_ascii_lowercase();
     let run_antigravity = matches!(scope.as_str(), "" | "all" | "antigravity");
     let run_colab = matches!(scope.as_str(), "" | "all" | "colab");
-    if !run_antigravity && !run_colab {
-        return Err("不支持的检测范围，仅允许 all / antigravity / colab".to_string());
+    let run_flow = matches!(scope.as_str(), "" | "all" | "flow");
+    let run_membership = matches!(scope.as_str(), "" | "all" | "membership");
+    if !run_antigravity && !run_colab && !run_flow && !run_membership {
+        return Err(
+            "不支持的检测范围，仅允许 all / antigravity / colab / flow / membership".to_string(),
+        );
     }
 
-    // 1. 短锁读取账号、OAuth 令牌与浏览器设置快照
+    // 1. 短锁读取账号、OAuth 令牌、协议 Cookie 与浏览器设置快照
     let (
         account_before,
         gemini_tokens_opt,
@@ -229,6 +379,10 @@ pub async fn probe_single_account(
         effective_run_preflight,
         prev_agy_status,
         prev_colab_has_error,
+        cookie_jar_opt,
+        _cookie_source_path,
+        proto_config,
+        protocol_enabled,
     ) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let acc = database::get_account_by_id(&conn, account_id)?;
@@ -269,6 +423,8 @@ pub async fn probe_single_account(
                 .map(|s| s.enable_preflight)
                 .unwrap_or(true),
         };
+        let (jar_opt, src_path_opt, proto_cfg, proto_en) =
+            load_account_cookie_jar_and_config(&conn, account_id)?;
         (
             acc,
             gem_tok,
@@ -279,6 +435,10 @@ pub async fn probe_single_account(
             run_pf,
             prev_status,
             prev_col_err,
+            jar_opt,
+            src_path_opt,
+            proto_cfg,
+            proto_en,
         )
     };
 
@@ -289,11 +449,12 @@ pub async fn probe_single_account(
             Some("verify_required" | "banned" | "error" | "token_revoked" | "ineligible")
         );
     let colab_force_refresh = options.force_refresh || prev_colab_has_error;
+    let effective_allow_protocol = options.allow_protocol.unwrap_or(protocol_enabled);
 
     let mut warnings: Vec<String> = Vec::new();
     let old_status = account_before.status.clone();
 
-    // 2. 执行 Antigravity / 账号权益探测（纯后台 HTTP）
+    // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
         if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
             if tokens.email.is_none() {
@@ -326,10 +487,123 @@ pub async fn probe_single_account(
         }
     }
 
-    // 3. 执行 Colab 剩余计算单元探测（OAuth 优先，可选独立浏览器无头兜底）
+    // 阶段 B：协议会话预校验（仅当允许纯协议且已加载 Cookie 且需要执行 colab / flow / membership 中任意一项）
+    let need_protocol_session =
+        (run_colab && colab_tokens_opt.is_none()) || run_flow || run_membership;
+    let mut protocol_session_valid = false;
+    let mut protocol_session_reason: Option<String> = None;
+
+    if effective_allow_protocol && need_protocol_session {
+        if let Some(ref jar) = cookie_jar_opt {
+            let verify_res = google_protocol::session::verify_google_session(
+                jar.clone(),
+                &account_before.email,
+                &proto_config,
+            )
+            .await;
+            let now_ts = Utc::now().to_rfc3339();
+
+            match verify_res {
+                Ok(res) => {
+                    protocol_session_valid = true;
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    if assets_db::verify_account_email_unchanged(
+                        &conn,
+                        account_id,
+                        &account_before.email,
+                    )? {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            "valid",
+                            res.verified_email.as_deref(),
+                            &res.checked_at,
+                        );
+                        let _ = assets_db::save_account_browser_login_status(
+                            &conn,
+                            account_id,
+                            "logged_in",
+                            &res.checked_at,
+                        );
+                    }
+                }
+                Err(ProtocolError::AccountMismatch(msg)) => {
+                    protocol_session_valid = false;
+                    let detail = format!("协议 Cookie 账号不匹配（已中止协议探测以防串号）：{}", msg);
+                    protocol_session_reason = Some(detail.clone());
+                    warnings.push(detail);
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    if assets_db::verify_account_email_unchanged(
+                        &conn,
+                        account_id,
+                        &account_before.email,
+                    )? {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            "mismatch",
+                            None,
+                            &now_ts,
+                        );
+                    }
+                }
+                Err(ProtocolError::ReauthRequired(msg)) => {
+                    protocol_session_valid = false;
+                    let detail = format!("Google 要求重新验证身份（RAPT）：{}", msg);
+                    protocol_session_reason = Some(detail.clone());
+                    warnings.push(detail);
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    if assets_db::verify_account_email_unchanged(
+                        &conn,
+                        account_id,
+                        &account_before.email,
+                    )? {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            "reauth_required",
+                            None,
+                            &now_ts,
+                        );
+                    }
+                }
+                Err(ProtocolError::Unauthenticated(msg)) | Err(ProtocolError::NoCookies(msg)) => {
+                    protocol_session_valid = false;
+                    let detail = format!("Google 协议会话未登录或 Cookie 已失效：{}", msg);
+                    protocol_session_reason = Some(detail.clone());
+                    warnings.push(detail);
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    if assets_db::verify_account_email_unchanged(
+                        &conn,
+                        account_id,
+                        &account_before.email,
+                    )? {
+                        let _ = assets_db::update_account_cookie_status(
+                            &conn,
+                            account_id,
+                            "expired",
+                            None,
+                            &now_ts,
+                        );
+                    }
+                }
+                Err(err) => {
+                    // 网络抖动、限流或解析异常：不强行将 Cookie 标为 expired，保留后续单项尝试能力
+                    protocol_session_valid = true;
+                    warnings.push(format!(
+                        "Google 协议会话预校验异常（未标记 Cookie 失效，将继续尝试单项探测）：{}",
+                        err
+                    ));
+                }
+            }
+        }
+    }
+
+    // 阶段 C：Colab 剩余计算单元三级链路（OAuth 优先 -> 纯协议 Cookie -> 可选独立浏览器兜底）
     if run_colab {
         let checked_at = Utc::now().to_rfc3339();
         if let Some(tokens) = colab_tokens_opt {
+            // 链路 1：Colab OAuth
             let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
                 tokens,
                 colab_override.as_ref(),
@@ -369,54 +643,361 @@ pub async fn probe_single_account(
             )? {
                 warnings.push(skip_warn);
             }
-        } else if options.allow_browser_fallback {
-            let effective_browser = browser::effective_browser(&browser_settings);
-            let profiles_root = browser::profiles_root(&browser_settings);
-            let res = browser_probe::probe_colab_via_browser(
-                browser_coord,
-                effective_browser.as_deref(),
-                &profiles_root,
-                &account_before.email,
-            )
-            .await;
-            let patch = match res {
-                Ok(r) => AccountColabPatch {
-                    colab_compute_units: r.compute_units,
-                    colab_consumption_rate: r.consumption_rate,
-                    colab_tier: r.subscription_tier,
-                    colab_source: Some(r.source),
-                    colab_error: None,
-                    colab_checked_at: r.checked_at,
-                    clear_balance_on_error: false,
-                },
-                Err(err) => {
-                    warnings.push(format!("Colab 浏览器兜底失败：{}", err));
-                    AccountColabPatch {
-                        colab_compute_units: None,
-                        colab_consumption_rate: None,
-                        colab_tier: None,
-                        colab_source: Some("browser_probe".to_string()),
-                        colab_error: Some(err),
-                        colab_checked_at: checked_at,
-                        clear_balance_on_error: false,
+        } else {
+            let mut colab_completed = false;
+
+            // 链路 2：纯协议 Cookie 直连
+            if effective_allow_protocol && protocol_session_valid {
+                if let Some(ref jar) = cookie_jar_opt {
+                    let proto_res = google_protocol::colab::probe_colab_ccu(
+                        jar.clone(),
+                        Some(&account_before.email),
+                        &proto_config,
+                    )
+                    .await;
+                    let proto_checked_at = Utc::now().to_rfc3339();
+
+                    match proto_res {
+                        Ok(r) => {
+                            let patch = AccountColabPatch {
+                                colab_compute_units: r.compute_units,
+                                colab_consumption_rate: r.consumption_rate,
+                                colab_tier: r.subscription_tier,
+                                colab_source: Some("protocol_cookie".to_string()),
+                                colab_error: None,
+                                colab_checked_at: r.checked_at,
+                                clear_balance_on_error: false,
+                            };
+                            let conn = db.0.lock().map_err(|e| e.to_string())?;
+                            if let Some(skip_warn) = persist_colab_probe_if_consistent(
+                                &conn,
+                                account_id,
+                                &account_before.email,
+                                None,
+                                &patch,
+                            )? {
+                                warnings.push(skip_warn);
+                            }
+                            colab_completed = true;
+                        }
+                        Err(err) if err.is_login_error() => {
+                            let err_msg = err.to_user_message();
+                            {
+                                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                                if assets_db::verify_account_email_unchanged(
+                                    &conn,
+                                    account_id,
+                                    &account_before.email,
+                                )? {
+                                    let _ = assets_db::update_account_cookie_status(
+                                        &conn,
+                                        account_id,
+                                        "expired",
+                                        None,
+                                        &proto_checked_at,
+                                    );
+                                }
+                            }
+                            if options.allow_browser_fallback {
+                                warnings.push(format!(
+                                    "Colab 纯协议登录态失效（{}），自动降级使用浏览器兜底探测",
+                                    err_msg
+                                ));
+                            } else {
+                                warnings.push(format!("Colab 纯协议查询失败：{}", err_msg));
+                                let patch = AccountColabPatch {
+                                    colab_compute_units: None,
+                                    colab_consumption_rate: None,
+                                    colab_tier: None,
+                                    colab_source: Some("protocol_cookie".to_string()),
+                                    colab_error: Some(err_msg),
+                                    colab_checked_at: proto_checked_at,
+                                    clear_balance_on_error: false,
+                                };
+                                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                                if let Some(skip_warn) = persist_colab_probe_if_consistent(
+                                    &conn,
+                                    account_id,
+                                    &account_before.email,
+                                    None,
+                                    &patch,
+                                )? {
+                                    warnings.push(skip_warn);
+                                }
+                                colab_completed = true;
+                            }
+                        }
+                        Err(err) => {
+                            let err_msg = err.to_user_message();
+                            warnings.push(format!("Colab 纯协议查询失败：{}", err_msg));
+                            let patch = AccountColabPatch {
+                                colab_compute_units: None,
+                                colab_consumption_rate: None,
+                                colab_tier: None,
+                                colab_source: Some("protocol_cookie".to_string()),
+                                colab_error: Some(err_msg),
+                                colab_checked_at: proto_checked_at,
+                                clear_balance_on_error: false,
+                            };
+                            let conn = db.0.lock().map_err(|e| e.to_string())?;
+                            if let Some(skip_warn) = persist_colab_probe_if_consistent(
+                                &conn,
+                                account_id,
+                                &account_before.email,
+                                None,
+                                &patch,
+                            )? {
+                                warnings.push(skip_warn);
+                            }
+                            colab_completed = true;
+                        }
                     }
                 }
+            }
+
+            // 链路 3：独立浏览器无头兜底
+            if !colab_completed {
+                if options.allow_browser_fallback {
+                    let effective_browser = browser::effective_browser(&browser_settings);
+                    let profiles_root = browser::profiles_root(&browser_settings);
+                    let res = browser_probe::probe_colab_via_browser(
+                        browser_coord,
+                        effective_browser.as_deref(),
+                        &profiles_root,
+                        &account_before.email,
+                    )
+                    .await;
+                    let patch = match res {
+                        Ok(r) => AccountColabPatch {
+                            colab_compute_units: r.compute_units,
+                            colab_consumption_rate: r.consumption_rate,
+                            colab_tier: r.subscription_tier,
+                            colab_source: Some(r.source),
+                            colab_error: None,
+                            colab_checked_at: r.checked_at,
+                            clear_balance_on_error: false,
+                        },
+                        Err(err) => {
+                            warnings.push(format!("Colab 浏览器兜底失败：{}", err));
+                            AccountColabPatch {
+                                colab_compute_units: None,
+                                colab_consumption_rate: None,
+                                colab_tier: None,
+                                colab_source: Some("browser_probe".to_string()),
+                                colab_error: Some(err),
+                                colab_checked_at: checked_at,
+                                clear_balance_on_error: false,
+                            }
+                        }
+                    };
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    if let Some(skip_warn) = persist_colab_probe_if_consistent(
+                        &conn,
+                        account_id,
+                        &account_before.email,
+                        None,
+                        &patch,
+                    )? {
+                        warnings.push(skip_warn);
+                    }
+                } else {
+                    warnings.push(
+                        "COLAB_OAUTH_REQUIRED:该账号未授权 Colab OAuth，批量纯 OAuth 模式已跳过无头浏览器兜底（可授权 Colab OAuth 或导入账号 Cookie 走纯协议探测）"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 阶段 D：Google Flow 积分纯协议探测
+    if run_flow {
+        let checked_at = Utc::now().to_rfc3339();
+        if effective_allow_protocol && protocol_session_valid {
+            if let Some(ref jar) = cookie_jar_opt {
+                let flow_res =
+                    google_protocol::flow::probe_flow_credits(jar.clone(), &proto_config).await;
+                let patch = match flow_res {
+                    Ok(r) => AccountFlowPatch {
+                        flow_credits: r.credits,
+                        flow_subscription_credits: r.subscription_credits,
+                        flow_topup_credits: r.top_up_credits,
+                        flow_paygate_tier: r.user_paygate_tier,
+                        flow_sku: r.sku,
+                        flow_service_tier: r.service_tier,
+                        flow_refresh_time: r.refresh_time,
+                        flow_status: Some(r.state),
+                        flow_error: r.error,
+                        flow_checked_at: r.checked_at,
+                        clear_credits_on_error: false,
+                    },
+                    Err(err) => {
+                        let is_unauth = matches!(
+                            err,
+                            ProtocolError::Unauthenticated(_) | ProtocolError::NoCookies(_)
+                        );
+                        let err_msg = err.to_user_message();
+                        warnings.push(format!("Google Flow 积分探测失败：{}", err_msg));
+                        if is_unauth {
+                            let conn = db.0.lock().map_err(|e| e.to_string())?;
+                            if assets_db::verify_account_email_unchanged(
+                                &conn,
+                                account_id,
+                                &account_before.email,
+                            )? {
+                                let _ = assets_db::update_account_cookie_status(
+                                    &conn,
+                                    account_id,
+                                    "expired",
+                                    None,
+                                    &checked_at,
+                                );
+                            }
+                        }
+                        AccountFlowPatch {
+                            flow_credits: None,
+                            flow_subscription_credits: None,
+                            flow_topup_credits: None,
+                            flow_paygate_tier: None,
+                            flow_sku: None,
+                            flow_service_tier: None,
+                            flow_refresh_time: None,
+                            flow_status: Some(
+                                if is_unauth {
+                                    "unauthenticated"
+                                } else {
+                                    "error"
+                                }
+                                .to_string(),
+                            ),
+                            flow_error: Some(err_msg),
+                            flow_checked_at: checked_at,
+                            clear_credits_on_error: false,
+                        }
+                    }
+                };
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                if let Some(skip_warn) = persist_flow_probe_if_consistent(
+                    &conn,
+                    account_id,
+                    &account_before.email,
+                    &patch,
+                )? {
+                    warnings.push(skip_warn);
+                }
+            }
+        } else if scope == "flow" {
+            let reason = if !effective_allow_protocol {
+                "已关闭纯 HTTP 协议探测开关，无法执行 Google Flow 积分探测".to_string()
+            } else if let Some(ref session_err) = protocol_session_reason {
+                session_err.clone()
+            } else {
+                "缺少有效的 Google 登录 Cookie，无法执行 Google Flow 积分探测（请先导入 Cookie 或从独立浏览器提取）"
+                    .to_string()
+            };
+            warnings.push(reason.clone());
+            let patch = AccountFlowPatch {
+                flow_credits: None,
+                flow_subscription_credits: None,
+                flow_topup_credits: None,
+                flow_paygate_tier: None,
+                flow_sku: None,
+                flow_service_tier: None,
+                flow_refresh_time: None,
+                flow_status: Some("unauthenticated".to_string()),
+                flow_error: Some(reason),
+                flow_checked_at: checked_at,
+                clear_credits_on_error: false,
             };
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if let Some(skip_warn) = persist_colab_probe_if_consistent(
+            if let Some(skip_warn) = persist_flow_probe_if_consistent(
                 &conn,
                 account_id,
                 &account_before.email,
-                None,
                 &patch,
             )? {
                 warnings.push(skip_warn);
             }
-        } else {
-            warnings.push(
-                "COLAB_OAUTH_REQUIRED:该账号未授权 Colab OAuth，批量纯 OAuth 模式已跳过无头浏览器兜底"
-                    .to_string(),
-            );
+        }
+    }
+
+    // 阶段 E：家庭组 & Google One 会员纯协议探测
+    if run_membership {
+        if effective_allow_protocol && protocol_session_valid {
+            if let Some(ref jar) = cookie_jar_opt {
+                let mem_res = google_protocol::membership::probe_membership(
+                    jar.clone(),
+                    &account_before.email,
+                    &proto_config,
+                )
+                .await;
+                let checked_at = Utc::now().to_rfc3339();
+                match mem_res {
+                    Ok(res) => {
+                        if let Some(ref err_msg) = res.error {
+                            if !err_msg.trim().is_empty() {
+                                warnings.push(format!("家庭组/会员纯协议探测告警：{}", err_msg));
+                            }
+                        }
+                        let conn = db.0.lock().map_err(|e| e.to_string())?;
+                        if let Some(skip_warn) = persist_membership_probe_if_consistent(
+                            &conn,
+                            account_id,
+                            &account_before.email,
+                            &res,
+                        )? {
+                            warnings.push(skip_warn);
+                        }
+                    }
+                    Err(err) => {
+                        let status_to_mark = match &err {
+                            ProtocolError::ReauthRequired(_) => Some("reauth_required"),
+                            ProtocolError::AccountMismatch(_) => Some("mismatch"),
+                            ProtocolError::Unauthenticated(_) | ProtocolError::NoCookies(_) => {
+                                Some("expired")
+                            }
+                            _ => None,
+                        };
+                        warnings.push(format!("家庭组/会员纯协议探测失败：{}", err));
+                        if let Some(status_str) = status_to_mark {
+                            let conn = db.0.lock().map_err(|e| e.to_string())?;
+                            if assets_db::verify_account_email_unchanged(
+                                &conn,
+                                account_id,
+                                &account_before.email,
+                            )? {
+                                let _ = assets_db::update_account_cookie_status(
+                                    &conn,
+                                    account_id,
+                                    status_str,
+                                    None,
+                                    &checked_at,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if scope == "membership" {
+            let reason = if !effective_allow_protocol {
+                "已关闭纯 HTTP 协议探测开关，无法执行家庭组与会员纯协议探测".to_string()
+            } else if let Some(ref session_err) = protocol_session_reason {
+                session_err.clone()
+            } else {
+                "缺少有效的 Google 登录 Cookie，无法执行家庭组与会员纯协议探测（请先导入 Cookie 或从独立浏览器提取）"
+                    .to_string()
+            };
+            warnings.push(reason);
+        }
+    }
+
+    // 阶段 F：短锁回写被 Set-Cookie 刷新的 Cookie 快照
+    if let Some(ref jar) = cookie_jar_opt {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        if let Err(err) =
+            persist_dirty_cookies_if_consistent(&conn, account_id, &account_before.email, jar)
+        {
+            warnings.push(format!("回写刷新后的 Cookie 失败：{}", err));
         }
     }
 
