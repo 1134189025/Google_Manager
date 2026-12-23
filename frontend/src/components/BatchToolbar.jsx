@@ -17,6 +17,8 @@ const BatchToolbar = ({
     onBatchResetBrowser,
     onBatchAutoLogin,
     onBatchAutoProbe,
+    onBatchProtocolProbe,
+    onBatchProtocolAppeal,
     onBatchRotateSecurity,
     onBatchProbe,
     onBatchProbeWithBrowser,
@@ -45,7 +47,7 @@ const BatchToolbar = ({
                 <div className="floatbar-group">
                     <span className="count">
                         {isProbingBatch
-                            ? `批量检测中 ${batchProbeProgress.current}/${batchProbeProgress.total}${batchProbeProgress.allowBrowserFallback ? '（含无头兜底）' : '（纯 OAuth）'}`
+                            ? `批量检测中 ${batchProbeProgress.current}/${batchProbeProgress.total}${batchProbeProgress.allowBrowserFallback ? '（协议+浏览器全检）' : '（纯 OAuth）'}`
                             : `已选中 ${selectedCount} 个账号`}
                     </span>
 
@@ -176,10 +178,38 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="批量自动登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测"
+                        title="已有 Cookie 走纯协议极速检测，缺失时自动拉起浏览器登录补种并采集权益与会员"
                     >
                         <FluentIcon name="shield" size={15} />
                         <span>批量全自动检测</span>
+                    </button>
+                )}
+
+                {onBatchProtocolProbe && (
+                    <button
+                        type="button"
+                        onClick={onBatchProtocolProbe}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分与会员/家庭组"
+                    >
+                        <FluentIcon name="sparkle" size={15} />
+                        <span>批量协议全检</span>
+                    </button>
+                )}
+
+                {onBatchProtocolAppeal && (
+                    <button
+                        type="button"
+                        onClick={onBatchProtocolAppeal}
+                        onMouseDown={preventFocusLoss}
+                        disabled={busy}
+                        className={btnClass}
+                        title="免启动 Chrome，批量执行 Antigravity 官网 Wiz RPC 与解封表单双通路申诉"
+                    >
+                        <FluentIcon name="mail" size={15} />
+                        <span>批量协议申诉</span>
                     </button>
                 )}
 
@@ -218,10 +248,10 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="批量检测并允许对未授权 Colab OAuth 的账号串行启用独立浏览器无头兜底（全局单实例）"
+                        title="优先走纯协议 Cookie 与 OAuth 探测，仅对无 Cookie 且未授权 Colab 的账号启用无头浏览器兜底"
                     >
                         <FluentIcon name="sync" size={15} />
-                        <span>含无头测 Colab</span>
+                        <span>协议+浏览器全检</span>
                     </button>
                 )}
 
