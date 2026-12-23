@@ -1473,6 +1473,108 @@ const api = {
             console.error('Failed to skip automation item:', error);
             return { success: false, message: getErrorMessage(error) };
         }
+    },
+
+    // ─── 纯协议引擎：代理设置、Cookie 会话、Flow 积分与反重力申诉 ───
+
+    async getProtocolSettings() {
+        try {
+            const data = await adapter.getProtocolSettings();
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get protocol settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async saveProtocolSettings(settings) {
+        try {
+            const data = await adapter.saveProtocolSettings(settings);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to save protocol settings:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async testProtocolProxy(proxyUrl = null) {
+        try {
+            const data = await adapter.testProtocolProxy(proxyUrl);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to test protocol proxy:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async getAccountCookieSummary(accountId) {
+        try {
+            const data = await adapter.getAccountCookieSummary(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to get account cookie summary:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async importAccountCookies(accountId, input) {
+        try {
+            const data = await adapter.importAccountCookies(accountId, input);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to import account cookies:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async syncFirefoxProfileCookies(rootDir = null) {
+        try {
+            const data = await adapter.syncFirefoxProfileCookies(rootDir);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to sync firefox profile cookies:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async verifyAccountCookieSession(accountId) {
+        try {
+            const data = await adapter.verifyAccountCookieSession(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to verify account cookie session:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async clearAccountCookies(accountId) {
+        try {
+            const data = await adapter.clearAccountCookies(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to clear account cookies:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async submitAntigravityAppeal(accountId, mode = undefined) {
+        try {
+            const data = await adapter.submitAntigravityAppeal(accountId, mode);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to submit antigravity appeal:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
+    },
+
+    async probeAccountFlow(accountId) {
+        try {
+            const data = await adapter.probeAccountFlow(accountId);
+            return { success: true, data };
+        } catch (error) {
+            console.error('Failed to probe account flow:', error);
+            return { success: false, message: getErrorMessage(error) };
+        }
     }
 };
 
