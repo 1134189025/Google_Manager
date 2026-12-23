@@ -3549,13 +3549,8 @@ pub fn save_protocol_settings(
     input: &ProtocolSettingsInput,
 ) -> Result<ProtocolSettings, String> {
     if let Some(ref raw) = input.proxy_url {
-        let trimmed = raw.trim();
-        let val = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-        crate::database::set_setting(conn, SETTING_PROTOCOL_PROXY_URL, val)?;
+        let normalized = crate::google_protocol::client::normalize_proxy_url(raw)?;
+        crate::database::set_setting(conn, SETTING_PROTOCOL_PROXY_URL, normalized.as_deref())?;
     }
     if let Some(v) = input.enabled {
         crate::database::set_setting(
@@ -4792,7 +4787,8 @@ pub fn save_account_cookies(
              cookies_json = excluded.cookies_json,
              source = excluded.source,
              source_path = excluded.source_path,
-             verified_email = COALESCE(excluded.verified_email, account_cookies.verified_email),
+             verified_email = excluded.verified_email,
+             last_verified_at = NULL,
              status = excluded.status,
              cookie_count = excluded.cookie_count,
              extracted_at = excluded.extracted_at,

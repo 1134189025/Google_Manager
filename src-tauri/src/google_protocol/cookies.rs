@@ -93,30 +93,54 @@ fn is_valid_cookie_name(name: &str) -> bool {
         .all(|b| b > 0x20 && b < 0x7f && b != b';' && b != b'=' && b != b',')
 }
 
-/// 校验 Cookie 值是否可安全写入请求头（不含控制字符、CR/LF、分号）
+/// 校验 Cookie 值是否可安全写入请求头（仅允许可见 ASCII 且不含分号与控制字符）
 fn is_valid_cookie_value(value: &str) -> bool {
-    !has_control_chars(value) && !value.contains(';')
+    value
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && b != b';')
 }
 
-/// 精确判断域名是否归属 Google（仅匹配 `google.com`、`.google.com` 或 `*.google.com`，防止 `evilgoogle.com` 绕过）
-pub fn is_google_domain(domain: &str) -> bool {
-    let d = normalize_domain(domain);
-    if d.is_empty() || has_control_chars(&d) {
+/// 校验单个 DNS 标签是否合法（非空、1..=63 字节、仅含 ASCII 字母/数字/`-`、首尾不能是 `-`）
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
         return false;
     }
-    if d == "google.com" || d == ".google.com" {
-        return true;
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
     }
-    // 去掉可选前导 `.` 后检查是否严格以 `.google.com` 结尾且前缀标签非空
-    let bare = d.strip_prefix('.').unwrap_or(&d);
-    if bare == "google.com" {
-        return true;
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// 精确判断域名是否归属 Google（仅匹配 `google.com`、`.google.com` 或 `*.google.com`，防止非法主机名与 `evilgoogle.com` 绕过）
+pub fn is_google_domain(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return false;
     }
-    if let Some(prefix) = bare.strip_suffix(".google.com") {
-        !prefix.is_empty() && !prefix.ends_with('.')
-    } else {
-        false
+    // 拒绝前导多个点（如 "..google.com"）或纯点号
+    if trimmed.starts_with("..") {
+        return false;
     }
+    let without_trailing_dot = trimmed.trim_end_matches('.');
+    if without_trailing_dot.is_empty() {
+        return false;
+    }
+    // 允许至多一个前导点（Cookie 通配域形式 `.google.com` / `.accounts.google.com`）
+    let bare = without_trailing_dot
+        .strip_prefix('.')
+        .unwrap_or(without_trailing_dot)
+        .to_ascii_lowercase();
+    if bare.is_empty() || bare.starts_with('.') {
+        return false;
+    }
+    // 严格校验每个 DNS 标签
+    if !bare.split('.').all(is_valid_dns_label) {
+        return false;
+    }
+    bare == "google.com" || bare.ends_with(".google.com")
 }
 
 /// 判断 Cookie 在给定 Unix 秒级时间戳下是否已过期；`None` 或 `<= 0` 视为会话 Cookie（未过期）
@@ -373,22 +397,20 @@ fn parse_netscape_cookies(raw: &str) -> Result<Vec<GoogleCookie>, String> {
     Ok(out)
 }
 
-fn parse_raw_cookie_header(raw: &str) -> Vec<GoogleCookie> {
+fn strip_cookie_header_prefixes(raw: &str) -> &str {
     let mut s = raw.trim();
-    // 兼容多行粘贴时只取首个有效行或合并为分号分隔
-    if let Some(rest) = s
-        .strip_prefix("Cookie:")
-        .or_else(|| s.strip_prefix("cookie:"))
-        .or_else(|| s.strip_prefix("COOKIE:"))
-    {
-        s = rest.trim();
-    } else if s.len() > 7 && s[..7].eq_ignore_ascii_case("cookie:") {
-        s = s[7..].trim();
+    while s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"cookie:") {
+        s = s[7..].trim_start();
     }
+    s
+}
+
+fn parse_raw_cookie_header(raw: &str) -> Vec<GoogleCookie> {
+    let s = strip_cookie_header_prefixes(raw);
 
     let mut out = Vec::new();
-    for seg in s.split(';') {
-        let seg = seg.trim();
+    for seg in s.split(|c| c == ';' || c == '\r' || c == '\n') {
+        let seg = strip_cookie_header_prefixes(seg);
         if seg.is_empty() {
             continue;
         }
@@ -418,7 +440,7 @@ fn parse_raw_cookie_header(raw: &str) -> Vec<GoogleCookie> {
 /// 2. Netscape `cookies.txt`（7 列 tab 分隔，支持 `#HttpOnly_` 前缀）
 /// 3. 原始 `Cookie:` 请求头字符串
 pub fn parse_manual_cookies_auto(raw: &str) -> Result<Vec<GoogleCookie>, String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("Cookie 内容为空".to_string());
     }
@@ -640,6 +662,71 @@ pub fn read_firefox_profile_cookies(profile_dir: &Path) -> Result<Vec<GoogleCook
     Ok(sanitize_and_dedupe_cookies(raw_cookies))
 }
 
+/// 解析月份缩写（忽略大小写）为 1..=12
+fn parse_month_abbr(m: &str) -> Option<u32> {
+    match m.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// 解析两位年份 RFC 850 / 简化 HTTP 日期（如 `Sunday, 06-Nov-37 08:49:37 GMT` / `Sun, 06-Nov-37 08:49:37 UTC`）
+/// 按 RFC 6265 两位年份映射规则：`00..=69` → `2000..=2069`，`70..=99` → `1970..=1999`
+fn parse_rfc850_two_digit_year_date(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    // 去掉可选星期前缀（如 `Sunday,` / `Sun,`）
+    let body = match s.find(',') {
+        Some(idx) => s[idx + 1..].trim(),
+        None => s,
+    };
+    let mut tokens = body.split_whitespace();
+    let date_tok = tokens.next()?;
+    let time_tok = tokens.next()?;
+    let tz_tok = tokens.next()?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    if !tz_tok.eq_ignore_ascii_case("GMT") && !tz_tok.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+
+    // 日期段支持 `dd-Mon-yy` 或 `dd Mon yy`（此处先处理 `dd-Mon-yy`）
+    let date_parts: Vec<&str> = date_tok.split('-').collect();
+    if date_parts.len() != 3 {
+        return None;
+    }
+    if date_parts[2].len() != 2 || !date_parts[2].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = date_parts[0].parse().ok()?;
+    let month = parse_month_abbr(date_parts[1])?;
+    let yy: i32 = date_parts[2].parse().ok()?;
+    let year = if yy <= 69 { 2000 + yy } else { 1900 + yy };
+
+    let time_parts: Vec<&str> = time_tok.split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = time_parts[0].parse().ok()?;
+    let min: u32 = time_parts[1].parse().ok()?;
+    let sec: u32 = time_parts[2].parse().ok()?;
+
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let ndt = date.and_hms_opt(hour, min, sec)?;
+    Some(ndt.and_utc().timestamp())
+}
+
 /// 解析 RFC 6265 / RFC 1123 / RFC 850 / asctime 风格的 HTTP `Expires` 日期为 Unix 秒级时间戳
 fn parse_http_date_to_unix(raw: &str) -> Option<i64> {
     let s = raw.trim();
@@ -652,17 +739,25 @@ fn parse_http_date_to_unix(raw: &str) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.timestamp());
     }
+    // 优先处理 RFC 850 两位年份格式（避免 chrono `%y` 或星期缩写校验差异）
+    if let Some(ts) = parse_rfc850_two_digit_year_date(s) {
+        return Some(ts);
+    }
     // 常见 Set-Cookie Expires 格式（含带连字符的 dd-Mon-yyyy / dd-Mon-yy，Google 常用此格式）
     const FORMATS: &[&str] = &[
         "%a, %d-%b-%Y %H:%M:%S GMT",
         "%a, %d %b %Y %H:%M:%S GMT",
-        "%a, %d-%b-%y %H:%M:%S GMT",
-        "%a, %d %b %y %H:%M:%S GMT",
-        "%A, %d-%b-%y %H:%M:%S GMT",
         "%A, %d-%b-%Y %H:%M:%S GMT",
         "%a %b %e %H:%M:%S %Y",
         "%a, %d-%b-%Y %H:%M:%S UTC",
         "%a, %d %b %Y %H:%M:%S UTC",
+        "%A, %d-%b-%Y %H:%M:%S UTC",
+        "%a, %d-%b-%y %H:%M:%S GMT",
+        "%a, %d %b %y %H:%M:%S GMT",
+        "%a, %d-%b-%y %H:%M:%S UTC",
+        "%a, %d %b %y %H:%M:%S UTC",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S UTC",
     ];
     for fmt in FORMATS {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
@@ -753,6 +848,7 @@ fn parse_set_cookie_header(raw: &str, url: &Url, now_unix: i64) -> Option<(Googl
 
     // 默认 host-only（无前导点）
     let mut domain = req_host.clone();
+    let mut has_domain_attr = false;
     let mut path = default_cookie_path(url.path());
     let mut secure = false;
     let mut http_only = false;
@@ -769,6 +865,7 @@ fn parse_set_cookie_header(raw: &str, url: &Url, now_unix: i64) -> Option<(Googl
             let k = attr[..eq_idx].trim();
             let v = attr[eq_idx + 1..].trim();
             if k.eq_ignore_ascii_case("domain") {
+                has_domain_attr = true;
                 let norm = normalize_domain(v);
                 if !norm.is_empty() {
                     // RFC 6265: 显式 Domain 属性按通配域处理，统一带前导 `.`
@@ -789,6 +886,7 @@ fn parse_set_cookie_header(raw: &str, url: &Url, now_unix: i64) -> Option<(Googl
                         should_delete = true;
                         expires = Some(1);
                     } else {
+                        should_delete = false;
                         expires = Some(now_unix.saturating_add(secs));
                     }
                 }
@@ -804,6 +902,21 @@ fn parse_set_cookie_header(raw: &str, url: &Url, now_unix: i64) -> Option<(Googl
             secure = true;
         } else if attr.eq_ignore_ascii_case("httponly") {
             http_only = true;
+        }
+    }
+
+    // RFC 6265bis Cookie 前缀约束：
+    // - `__Secure-` 与 `__Host-` 必须通过 HTTPS 且带有 `Secure` 属性
+    // - `__Host-` 还必须未指定 `Domain` 且 `Path=/`
+    let name_lower = name.to_ascii_lowercase();
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
+    if name_lower.starts_with("__secure-") {
+        if !is_https || !secure {
+            return None;
+        }
+    } else if name_lower.starts_with("__host-") {
+        if !is_https || !secure || has_domain_attr || path != "/" {
+            return None;
         }
     }
 
@@ -956,12 +1069,17 @@ impl CookieStore for GoogleCookieJar {
                 .then_with(|| a.domain.starts_with('.').cmp(&b.domain.starts_with('.')))
         });
 
-        // 避免同次请求发送重复 name 的干扰 Cookie，保留最具体的一条
+        // 避免同次请求发送重复 name 的干扰 Cookie，保留最具体的一条；
+        // 纵深防御：逐条校验 HeaderValue 合法性，防止单条坏值连坐清空整批 Cookie
         let mut seen_names = std::collections::HashSet::with_capacity(matched.len());
         let mut pairs = Vec::with_capacity(matched.len());
         for c in matched {
+            let pair = format!("{}={}", c.name, c.value);
+            if HeaderValue::from_str(&pair).is_err() {
+                continue;
+            }
             if seen_names.insert(c.name.as_str()) {
-                pairs.push(format!("{}={}", c.name, c.value));
+                pairs.push(pair);
             }
         }
 

@@ -139,17 +139,21 @@ const CURRENT_MARKERS: &[&str] = &[
 ];
 
 const MANAGE_MARKERS: &[&str] = &[
-    "manage",
     "manage membership",
+    "manage plan",
+    "manage your plan",
+    "manage subscription",
     "active member",
     "member since",
     "renews",
     "next billing",
     "cancel membership",
-    "管理",
     "管理方案",
+    "管理会员",
+    "管理會員",
+    "管理订阅",
+    "管理訂閱",
     "活跃",
-    "有效",
     "续订",
     "取消会员",
     "續訂",
@@ -160,6 +164,8 @@ const HARD_PROMO_MARKERS: &[&str] = &[
     "upgrade to",
     "upgrade now",
     "try google ai",
+    "try it free",
+    "try it for free",
     "get offer",
     "start trial",
     "free trial",
@@ -174,6 +180,10 @@ const HARD_PROMO_MARKERS: &[&str] = &[
     "立即升級",
     "升級到",
     "升級至",
+    "立即体验",
+    "立即體驗",
+    "免费体验",
+    "免費體驗",
     "免费试用",
     "免費試用",
     "立即购买",
@@ -271,24 +281,32 @@ fn extract_af_init_data_callbacks(html: &str) -> Vec<serde_json::Value> {
         let search_end = (start + 320).min(html.len());
         // 确保切片落在合法 UTF-8 字符边界
         let safe_end = floor_char_boundary(html, search_end);
-        let Some(data_rel) = html[start..safe_end].find("data:") else {
+
+        // 在 320 字节窗口内循环搜索 `data:`，跳过前置字段字符串中出现的误命中（例如 `"data:notjson"`）
+        let mut scan_from = start;
+        let mut found_json_start: Option<usize> = None;
+        while scan_from < safe_end {
+            let Some(data_rel) = html[scan_from..safe_end].find("data:") else {
+                break;
+            };
+            let after_key = scan_from + data_rel + "data:".len();
+            let mut p = after_key;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && (bytes[p] == b'[' || bytes[p] == b'{') {
+                found_json_start = Some(p);
+                break;
+            }
+            scan_from = after_key;
+        }
+
+        let Some(p) = found_json_start else {
             idx = start;
             continue;
         };
 
-        let mut p = start + data_rel + "data:".len();
-        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            p += 1;
-        }
-        if p >= bytes.len() {
-            break;
-        }
-
         let open_b = bytes[p];
-        if open_b != b'[' && open_b != b'{' {
-            idx = p + 1;
-            continue;
-        }
         let close_b = if open_b == b'[' { b']' } else { b'}' };
 
         let mut depth: i32 = 0;

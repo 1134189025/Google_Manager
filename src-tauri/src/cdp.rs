@@ -921,10 +921,9 @@ impl CdpClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
+                    .trim_end_matches('.')
                     .to_ascii_lowercase();
-                let is_google_domain =
-                    domain == "google.com" || domain == ".google.com" || domain.ends_with(".google.com");
-                if !is_google_domain {
+                if !crate::google_protocol::cookies::is_google_domain(&domain) {
                     continue;
                 }
 
