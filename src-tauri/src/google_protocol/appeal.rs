@@ -295,7 +295,11 @@ fn parse_html_tag_attrs(tag: &str) -> BTreeMap<String, String> {
             slice
         } else {
             let val_start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+                && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>'))
+            {
                 i += 1;
             }
             &tag[val_start..i]
@@ -510,10 +514,12 @@ fn parse_appeal_google_form_html(
         .find(|(k, v)| k == "pli" && !v.trim().is_empty())
         .map(|(_, v)| v.into_owned());
 
+    let mut fallback_action: Option<String> = None;
+    let mut preferred_action: Option<String> = None;
     for form_tag in scan_open_tags(page_html, "form") {
         let attrs = parse_html_tag_attrs(form_tag);
         if let Some(raw_action) = attrs.get("action").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if let Ok(mut resolved) = base_url.join(raw_action) {
+            let resolved_action = if let Ok(mut resolved) = base_url.join(raw_action) {
                 let has_pli = resolved
                     .query_pairs()
                     .any(|(k, v)| k == "pli" && !v.trim().is_empty());
@@ -522,12 +528,24 @@ fn parse_appeal_google_form_html(
                         resolved.query_pairs_mut().append_pair("pli", pli);
                     }
                 }
-                action_url = resolved.to_string();
+                resolved.to_string()
             } else {
-                action_url = raw_action.to_string();
+                raw_action.to_string()
+            };
+
+            if raw_action.to_ascii_lowercase().contains("formresponse")
+                || resolved_action.to_ascii_lowercase().contains("formresponse")
+            {
+                preferred_action = Some(resolved_action);
+                break;
             }
-            break;
+            if fallback_action.is_none() {
+                fallback_action = Some(resolved_action);
+            }
         }
+    }
+    if let Some(chosen) = preferred_action.or(fallback_action) {
+        action_url = chosen;
     }
 
     if action_url.is_empty() && base_url.path().to_ascii_lowercase().contains("/viewform") {
