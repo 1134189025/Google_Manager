@@ -169,6 +169,7 @@ const AccountListView = ({
     onBrowserStateChanged,
     probeVersion = 0,
     onProbeStateChanged,
+    onMembershipProbeUpdated,
     pendingAction = null,
     onConsumePendingAction,
     pendingRotateAccountRequest = null,
@@ -596,7 +597,7 @@ const AccountListView = ({
             concurrency: 1,
             closeBrowserAfterLogin: Boolean(automation.settings?.closeBrowserAfterLogin),
             enablePreflight: automation.settings?.enablePreflight !== false,
-            enableMembershipScan: automation.settings?.enableMembershipScan !== false,
+            enableMembershipScan: automation.settings?.enableMembershipScan === true,
             enableFlowProbe: true,
             allowBrowserFallback: true,
             skipAlreadyLoggedIn: false,
@@ -1265,7 +1266,7 @@ const AccountListView = ({
             : '';
         const ok = await confirmDialog(
             headlessCount > 0
-                ? `优先走纯协议 Cookie 与 OAuth 探测，仅对无 Cookie 且未授权 Colab 的账号启用无头浏览器兜底。\n\n本次选中的 ${targetIds.length} 个账号中，有 ${headlessCount} 个将按全局单实例串行启动无头浏览器兜底（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
+                ? `仅 Colab 按需回退浏览器；会员等级不启动浏览器，只使用已有反重力 OAuth。\n\n本次选中的 ${targetIds.length} 个账号中，有 ${headlessCount} 个将按全局单实例串行启动无头浏览器兜底（预计耗时 ${estMin}~${estMax} 秒，最多占用 1 个浏览器实例内存，随时可点「停止检测」）。${extraWarn}\n\n确认继续？`
                 : `优先走纯协议 Cookie 与 OAuth 探测：选中的 ${targetIds.length} 个账号均已具备协议 Cookie 或 Colab OAuth，将全部免浏览器极速串行检测。确认继续？`,
             { title: '协议+浏览器全检', kind: headlessCount > 10 ? 'warning' : 'info' },
         );
@@ -1279,9 +1280,17 @@ const AccountListView = ({
 
     const handleDialogProbeAccount = useCallback(async (id, opts) => {
         const res = await accountProbes.probeAccount(id, opts);
-        onProbeStateChanged?.();
+        if (opts?.scope === 'membership') {
+            // 列表已由 hook 局部更新，只向首页传递身份校验后合并的结果。
+            if (res?.success && res.data?.probe?.accountId === id) {
+                onMembershipProbeUpdated?.(res.data.probe);
+                if (res.data.account?.id === id) onUpsertAccount?.(res.data.account);
+            }
+        } else {
+            onProbeStateChanged?.();
+        }
         return res;
-    }, [accountProbes.probeAccount, onProbeStateChanged]);
+    }, [accountProbes.probeAccount, onMembershipProbeUpdated, onUpsertAccount, onProbeStateChanged]);
 
     useEffect(() => {
         if (!batchCategoryModal) return undefined;
@@ -1752,7 +1761,7 @@ const AccountListView = ({
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
                                         { startNew: true },
                                     )}
-                                    title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分与会员/家庭组"
+                                    title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分，可选订阅与家庭组；等级仅用已有反重力 OAuth"
                                 >
                                     <FluentIcon name="shield" size={16} />
                                     <span>纯协议全检</span>
@@ -1765,7 +1774,7 @@ const AccountListView = ({
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
                                         { startNew: true },
                                     )}
-                                    title="已有 Cookie 走纯协议极速检测，缺失时自动拉起浏览器登录补种"
+                                    title="仅 Colab 按需回退浏览器；会员等级不启动浏览器，缺少反重力 OAuth 请手动授权"
                                 >
                                     <FluentIcon name="sparkle" size={16} />
                                     <span>一键全检</span>

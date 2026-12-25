@@ -18,6 +18,8 @@ import {
     formatColabUnits,
     formatFamilyRoleLabel,
     getMembershipDetails,
+    hasOAuthEntitlement,
+    formatProbeSourceLabel,
     formatPreflightStatusLabel,
     getAntigravityStatusMeta,
     getAutomationItemStatusMeta,
@@ -1013,14 +1015,19 @@ const AccountTable = ({
                             const membershipTooltip = getMembershipDetails(probe)
                                 .map(([label, value]) => `${label}：${value}`)
                                 .join('｜');
+                            const entitlementTooltip = hasOAuthEntitlement(probe)
+                                ? `上次确认的会员等级：${getAccountStatusMeta(probe.detectedStatus).label} · ${formatProbeSourceLabel(probe.entitlementSource)}`
+                                : '会员等级：反重力 OAuth 未确认';
                             const probeTooltipParts = [
+                                entitlementTooltip,
+                                ...(probe?.antigravityCheckedAt ? [`反重力上次检测：${formatDbTimestamp(probe.antigravityCheckedAt)}`] : []),
                                 probe?.antigravityMessage
                                     ? `${agyMeta.label}：${probe.antigravityMessage}`
                                     : `${agyMeta.description}${probe?.detectedTierId ? `（档位：${probe.detectedTierId}）` : ''}`,
                             ];
                             if (probe?.antigravityReasonCode) probeTooltipParts.push(`原因码：${probe.antigravityReasonCode}`);
                             if (preflightLabel) probeTooltipParts.push(`1-Token 预检：${preflightLabel}`);
-                            if (membershipTooltip) probeTooltipParts.push(`Google One · ${membershipTooltip}`);
+                            if (membershipTooltip) probeTooltipParts.push(`Google One 订阅 · ${membershipTooltip}`);
                             if (probe?.familyRole) {
                                 const roleLabel = formatFamilyRoleLabel(probe.familyRole);
                                 const memberCount = typeof probe.familyMemberCount === 'number'
@@ -1122,7 +1129,7 @@ const AccountTable = ({
                                         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                         title={isRowAutomating
                                             ? '浏览器自动化任务进行中，暂不可切换状态'
-                                            : `${membershipTooltip ? `Google One · ${membershipTooltip}\n` : ''}点击切换状态（普通 → Pro → Ultra Lite → Ultra）`}
+                                            : `${entitlementTooltip}\n${membershipTooltip ? `Google One 订阅 · ${membershipTooltip}\n` : ''}点击切换状态（普通 → Pro → Ultra Lite → Ultra）`}
                                         className={`gm-badge pro-toggle whitespace-nowrap ${statusMeta.badgeClass}`}
                                     >
                                         {statusMeta.label}
@@ -1167,7 +1174,7 @@ const AccountTable = ({
                                                 {statusMismatch && (
                                                     <span
                                                         className="gm-probe-mismatch-dot"
-                                                        title={`识别到新档位 ${probe.detectedStatus}（已锁定手动状态，点击查看并应用）`}
+                                                        title={`识别到新档位「${getAccountStatusMeta(probe.detectedStatus).label}」（${probe.manualStatusLocked ? '已锁定手动状态，' : ''}点击查看并应用）`}
                                                     />
                                                 )}
                                             </button>

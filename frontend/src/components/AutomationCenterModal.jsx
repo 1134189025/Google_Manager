@@ -154,8 +154,8 @@ const MODE_CARDS = [
         title: '纯协议全检',
         badge: '纯协议 · 零浏览器',
         isProtocol: true,
-        subtitle: '高并发纯协议校验会话 + 反重力 + Colab + Flow + 会员/家庭组',
-        desc: '免启动 Chrome，高并发纯协议校验 Cookie 会话 + OAuth 反重力 + 协议 Colab + Flow 积分 + 家庭组/会员（未导入 Cookie 的账号标记为需登录）。',
+        subtitle: '会话核验 + 反重力 + Colab + Flow，可选订阅与家庭组',
+        desc: '无需启动 Chrome，未导入 Cookie 的账号标记为需登录。会员等级只使用已有反重力 OAuth，未授权请手动授权。',
         icon: Radio,
     },
     {
@@ -177,8 +177,8 @@ const MODE_CARDS = [
     {
         id: 'full_probe',
         title: '一键全面检测',
-        subtitle: '自动登录 + OAuth + 反重力验封 + 会员/家庭组 + Colab CU + Flow',
-        desc: '全流程自动化执行并自动同步普通 / Pro / Ultra Lite / Ultra 四档权益状态，支持多窗口并发与人工验证自动续跑。',
+        subtitle: '反重力验封与等级 + Colab CU（按需回退浏览器）+ Flow',
+        desc: '会员等级只使用已有反重力 OAuth，未授权请先手动授权。Google One 订阅与家庭组可单独勾选，不参与判级。',
         icon: ShieldCheck,
     },
     {
@@ -260,6 +260,7 @@ function readStoredJobOptions(jobId) {
         const appealMode = VALID_APPEAL_MODES.has(entry.appealMode) ? entry.appealMode : null;
         return {
             appealMode,
+            enableMembershipScan: typeof entry.enableMembershipScan === 'boolean' ? entry.enableMembershipScan : null,
             enableFlowProbe: typeof entry.enableFlowProbe === 'boolean' ? entry.enableFlowProbe : null,
             allowBrowserFallback: typeof entry.allowBrowserFallback === 'boolean' ? entry.allowBrowserFallback : null,
         };
@@ -284,6 +285,7 @@ function writeStoredJobOptions(jobId, opts) {
         // 严格只存非敏感协议/探测参数快照，绝不持久化任何凭据或密码
         map[String(jobId)] = {
             appealMode: VALID_APPEAL_MODES.has(opts.appealMode) ? opts.appealMode : 'both',
+            enableMembershipScan: opts.enableMembershipScan === true,
             enableFlowProbe: Boolean(opts.enableFlowProbe),
             allowBrowserFallback: typeof opts.allowBrowserFallback === 'boolean' ? opts.allowBrowserFallback : null,
         };
@@ -533,7 +535,7 @@ const AutomationCenterModal = ({
     );
     const [skipAlreadyLoggedIn, setSkipAlreadyLoggedIn] = useState(settings?.skipAlreadyLoggedIn !== false);
     const [enablePreflight, setEnablePreflight] = useState(settings?.enablePreflight !== false);
-    const [enableMembershipScan, setEnableMembershipScan] = useState(settings?.enableMembershipScan !== false);
+    const [enableMembershipScan, setEnableMembershipScan] = useState(settings?.enableMembershipScan === true);
     const [enableFlowProbe, setEnableFlowProbe] = useState(true);
     const [appealMode, setAppealMode] = useState('both'); // 'both' | 'appeal' | 'form'
     const [forceRecheck, setForceRecheck] = useState(false);
@@ -665,7 +667,7 @@ const AutomationCenterModal = ({
         setCloseBrowserAfterLogin(settings?.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
         setSkipAlreadyLoggedIn(settings?.skipAlreadyLoggedIn !== false);
         setEnablePreflight(settings?.enablePreflight !== false);
-        setEnableMembershipScan(settings?.enableMembershipScan !== false);
+        setEnableMembershipScan(settings?.enableMembershipScan === true);
         setEnableFlowProbe(true);
         setAppealMode('both');
         setOnlyUnprocessed(false);
@@ -707,7 +709,7 @@ const AutomationCenterModal = ({
         setCloseBrowserAfterLogin(settings.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin);
         setSkipAlreadyLoggedIn(settings.skipAlreadyLoggedIn !== false);
         setEnablePreflight(settings.enablePreflight !== false);
-        setEnableMembershipScan(settings.enableMembershipScan !== false);
+        setEnableMembershipScan(settings.enableMembershipScan === true);
     }, [isOpen, settings, isProtocolOnlyMode, clampBrowserConcurrency]);
 
     // 弹窗打开期间注册 Escape 关闭监听（停止确认框弹出期间屏蔽 Escape 防连带关闭）
@@ -1105,6 +1107,7 @@ const AutomationCenterModal = ({
         };
         writeStoredJobOptions(jobIdKey, {
             appealMode: opts.appealMode,
+            enableMembershipScan: opts.enableMembershipScan,
             enableFlowProbe: opts.enableFlowProbe,
             allowBrowserFallback: opts.allowBrowserFallback,
         });
@@ -1251,7 +1254,7 @@ const AutomationCenterModal = ({
         setSubmitting(true);
         try {
             const rerunEnablePreflight = memJobOpts ? Boolean(memJobOpts.enablePreflight) : Boolean(enablePreflight);
-            const rerunEnableMembership = memJobOpts ? Boolean(memJobOpts.enableMembershipScan) : Boolean(enableMembershipScan);
+            const rerunEnableMembership = prevJobOpts?.enableMembershipScan ?? enableMembershipScan;
             const rerunEnableFlow = prevJobOpts && typeof prevJobOpts.enableFlowProbe === 'boolean'
                 ? prevJobOpts.enableFlowProbe
                 : Boolean(enableFlowProbe);
@@ -1373,8 +1376,8 @@ const AutomationCenterModal = ({
                                         ? `纯协议 · 零浏览器模式 · 协议并发上限 ${job?.concurrency || concurrency} 并发`
                                         : `并发上限 ${job?.concurrency || concurrency} 窗口 · 遇人机验证自动暂停等待，完成后后台自动扫描续跑`)
                                     : (isProtocolOnlyMode
-                                        ? '纯协议高并发执行，免启动 Chrome 即可完成会话核验、反重力/Colab/Flow/会员采集或批量申诉'
-                                        : '批量自动登录独立浏览器、自动 OAuth 授权、1-Token 验封与会员/家庭组全面采集')}
+                                        ? '免启动 Chrome，支持会话核验、反重力、Colab、Flow、可选订阅查询与批量申诉'
+                                        : '全检时仅 Colab 按需回退浏览器；会员等级不启动浏览器，缺少反重力 OAuth 请手动授权')}
                             </p>
                         </div>
                     </div>
@@ -1943,9 +1946,7 @@ const AutomationCenterModal = ({
                                                         />
                                                         <span>
                                                             <span className="font-medium block">
-                                                                {mode === 'protocol_probe'
-                                                                    ? '纯协议家庭组与 Google One 扫描'
-                                                                    : '扫描 Google One / 家庭组会员'}
+                                                                通过协议更新 Google One 订阅与家庭组
                                                             </span>
                                                             <span className="text-[10.5px] gm-text-3">
                                                                 自动识别家主 / 成员角色、成员人数与订阅方案
@@ -1981,7 +1982,7 @@ const AutomationCenterModal = ({
                                     <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] text-[11px] gm-text-2 leading-relaxed">
                                         <Radio size={14} style={{ color: 'var(--primary)' }} className="shrink-0 mt-0.5" />
                                         <span>
-                                            已有有效 Cookie 的账号将走纯协议极速短路，无需弹出浏览器；仅对缺失或失效 Cookie 的账号自动拉起浏览器登录补种。
+                                            仅 Colab 按需回退浏览器；会员等级不启动浏览器。缺少反重力 OAuth 时，请在账号详情手动授权后重跑。
                                         </span>
                                     </div>
                                 )}
@@ -2507,6 +2508,9 @@ const AutomationCenterModal = ({
                                         type="button"
                                         disabled={submitting}
                                         onClick={handleRerunFailed}
+                                        title={job?.mode === 'full_probe' || job?.mode === 'protocol_probe'
+                                            ? '重跑沿用订阅与家庭组选项；会员等级仅用已有反重力 OAuth，缺少授权请先手动授权'
+                                            : undefined}
                                         className="gm-btn gm-btn-primary text-xs"
                                     >
                                         <RotateCcw size={13} />

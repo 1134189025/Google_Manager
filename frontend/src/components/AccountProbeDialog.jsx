@@ -42,6 +42,7 @@ import {
     formatFamilyRoleLabel,
     formatFlowCredits,
     getMembershipDetails,
+    hasOAuthEntitlement,
     formatPreflightStatusLabel,
     formatProbeSourceLabel,
     getAntigravityStatusMeta,
@@ -415,7 +416,7 @@ const AccountProbeDialog = ({
 
     const statusMeta = getAccountStatusMeta(account.status);
     const agyMeta = getAntigravityStatusMeta(probe?.antigravityStatus);
-    const detectedMeta = probe?.detectedStatus ? getAccountStatusMeta(probe.detectedStatus) : null;
+    const detectedMeta = hasOAuthEntitlement(probe) ? getAccountStatusMeta(probe.detectedStatus) : null;
     const mismatch = hasPendingStatusMismatch(account, probe);
     const cuText = formatColabUnits(probe?.colabComputeUnits);
     const colabTierText = formatColabTierLabel(probe?.colabTier);
@@ -1642,7 +1643,7 @@ const AccountProbeDialog = ({
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                             <div className="flex items-center gap-1.5 flex-wrap">
                                 <Sparkles size={14} style={{ color: 'var(--primary)' }} />
-                                <h4 className="text-xs font-semibold">Google One 会员</h4>
+                                <h4 className="text-xs font-semibold">Google One 订阅</h4>
                                 <span className="text-[10.5px] gm-text-3">
                                     {probe?.membershipCheckedAt
                                         ? `上次检测 ${formatDbTimestamp(probe.membershipCheckedAt)}`
@@ -1653,14 +1654,14 @@ const AccountProbeDialog = ({
                                 type="button"
                                 disabled={!onProbeAccount || probing || busyAction !== '' || isOauthBusy || accountAutomating}
                                 onClick={() => onProbeAccount?.(account.id, {
-                                    scope: 'membership',
+                                    scope: 'subscription',
                                     allowBrowserFallback: false,
                                 })}
                                 className="gm-btn gm-btn-secondary text-xs py-1 px-2"
-                                title={accountAutomating ? '该账号正在自动化任务中' : '通过 Google 会话检测会员和家庭组'}
+                                title={accountAutomating ? '该账号正在自动化任务中' : '通过 Google 会话获取订阅资料与家庭组，不用于判断会员等级'}
                             >
                                 <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
-                                <span>检测会员</span>
+                                <span>更新订阅与家庭组</span>
                             </button>
                         </div>
                         {membershipDetails.length > 0 && (
@@ -1698,27 +1699,45 @@ const AccountProbeDialog = ({
                                 title={accountAutomating ? '该账号正在自动化任务中' : undefined}
                             >
                                 <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
-                                <span>仅测反重力/权益</span>
+                                <span>仅测反重力</span>
                             </button>
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 text-xs">
                             <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
                                 <div className="text-[11px] gm-text-3">
-                                    识别档位{probe?.entitlementSource && ` · ${formatProbeSourceLabel(probe.entitlementSource)}`}
+                                    会员等级{detectedMeta && ` · 上次确认来自 ${formatProbeSourceLabel(probe.entitlementSource)}`}
                                 </div>
                                 <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                                     {detectedMeta ? (
                                         <span className={`gm-badge ${detectedMeta.badgeClass}`}>{detectedMeta.label}</span>
                                     ) : (
-                                        <span className="gm-text-3">未识别</span>
+                                        <span className="gm-text-3">未确认</span>
                                     )}
-                                    {(probe?.detectedTierId || probe?.detectedTierName) && (
+                                    {detectedMeta && (probe.detectedTierId || probe.detectedTierName) && (
                                         <span className="font-mono text-[10.5px] gm-text-3 truncate" title={probe.detectedTierName || probe.detectedTierId}>
                                             {probe.detectedTierId || probe.detectedTierName}
                                         </span>
                                     )}
                                 </div>
+                                <div className="mt-1 text-[10.5px] gm-text-3">
+                                    {probe?.hasGeminiOauth ? '仅使用已有反重力 OAuth，不启动浏览器' : '请先手动授权 Google / 反重力 OAuth'}
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={!onProbeAccount || probing || busyAction !== '' || isOauthBusy || accountAutomating}
+                                    onClick={() => onProbeAccount?.(account.id, {
+                                        scope: 'membership',
+                                        allowBrowserFallback: false,
+                                        allowProtocol: false,
+                                        runPreflight: false,
+                                    })}
+                                    className="gm-btn gm-btn-secondary text-xs py-1 px-2 mt-1"
+                                    title="仅使用已有反重力 OAuth，不启动浏览器或发起授权"
+                                >
+                                    <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
+                                    <span>检测会员等级</span>
+                                </button>
                                 {typeof probe?.detectedCredits === 'number' && (
                                     <div className="text-[11px] gm-text-3 mt-1 font-mono">
                                         AI 积分：{probe.detectedCredits}
@@ -1734,13 +1753,13 @@ const AccountProbeDialog = ({
                                         <span className="font-mono text-[10px] gm-text-3">{probe.antigravityReasonCode}</span>
                                     )}
                                 </div>
-                                {probe?.antigravityCheckedAt && (
-                                    <div className="text-[10.5px] gm-text-3 mt-1">
-                                        检测于 {formatDbTimestamp(probe.antigravityCheckedAt)}
-                                    </div>
-                                )}
                             </div>
                         </div>
+                        {probe?.antigravityCheckedAt && (
+                            <div className="text-[10.5px] gm-text-3">
+                                反重力上次检测：{formatDbTimestamp(probe.antigravityCheckedAt)}
+                            </div>
+                        )}
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                             <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
@@ -2121,7 +2140,7 @@ const AccountProbeDialog = ({
                                 className="gm-btn gm-btn-secondary text-xs"
                                 title={accountAutomating
                                     ? '该账号正在自动化任务中'
-                                    : '启动该账号的全自动浏览器登录、OAuth 授权、1-Token 验封与会员/家庭组全面检测'}
+                                    : '仅 Colab 按需回退浏览器；会员等级不启动浏览器，缺少反重力 OAuth 请手动授权'}
                             >
                                 {startingAutomation ? <Loader2 size={13} className="animate-spin" /> : <Bot size={13} />}
                                 <span>{startingAutomation ? '正在启动…' : '全自动登录并检测'}</span>
@@ -2150,7 +2169,7 @@ const AccountProbeDialog = ({
                                 forceRefresh: true,
                             })}
                             className="gm-btn gm-btn-primary text-xs"
-                            title={accountAutomating ? '该账号正在自动化任务中' : undefined}
+                            title={accountAutomating ? '该账号正在自动化任务中' : '仅 Colab 按需回退浏览器；会员等级不启动浏览器'}
                         >
                             {probing ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
                             <span>{probing ? '检测中…' : '立即全面检测'}</span>

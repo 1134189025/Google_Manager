@@ -107,7 +107,7 @@ export function formatProbeSourceLabel(source) {
         case 'cloud_code_oauth':
             return 'Cloud Code OAuth';
         case 'ai_subscription_sync':
-            return 'AI 订阅同步';
+            return 'AI 订阅 OAuth 同步';
         case 'membership_probe':
             return 'Google One / 家庭组';
         case 'browser_automation':
@@ -115,7 +115,7 @@ export function formatProbeSourceLabel(source) {
         case 'protocol_cookie':
             return '纯协议 Cookie';
         case 'protocol_membership':
-            return '纯协议会员扫描';
+            return '协议订阅查询';
         default:
             return source || '-';
     }
@@ -167,6 +167,11 @@ export function formatPreflightStatusLabel(status) {
     }
 }
 
+export function hasOAuthEntitlement(probe) {
+    return ['cloud_code_oauth', 'ai_subscription_sync'].includes(probe?.entitlementSource)
+        && ['inactive', 'pro', 'ultra_lite', 'ultra'].includes(probe.detectedStatus);
+}
+
 export function formatMembershipPlanLabel(plan) {
     const raw = String(plan || '').trim();
     if (!raw) return '';
@@ -197,7 +202,7 @@ export function getMembershipDetails(probe) {
 
     const autoRenew = probe.membershipAutoRenew;
     const details = [
-        ['会员等级', formatMembershipPlanLabel(probe.membershipPlan) || '未识别'],
+        ['订阅方案', formatMembershipPlanLabel(probe.membershipPlan) || '未识别'],
         ['订阅渠道', MEMBERSHIP_CHANNELS.get(probe.membershipChannel) || '未知'],
         ['自动续费', autoRenew === true ? '已开启' : autoRenew === false ? '已关闭' : '未知'],
     ];
@@ -349,9 +354,9 @@ export const AUTOMATION_ITEM_STATUS_META = {
     logging_in: { label: '自动登录中', tone: 'running', spinning: true },
     waiting_human: { label: '待人工验证', tone: 'human', spinning: false },
     resuming: { label: '恢复接续中', tone: 'running', spinning: true },
-    oauth: { label: '自动授权 OAuth', tone: 'running', spinning: true },
+    oauth: { label: 'OAuth 授权', tone: 'running', spinning: true },
     probing_antigravity: { label: '反重力验封中', tone: 'running', spinning: true },
-    probing_membership: { label: '扫描会员/家庭组', tone: 'running', spinning: true },
+    probing_membership: { label: '查询订阅与家庭组', tone: 'running', spinning: true },
     probing_colab: { label: '采集 Colab CU', tone: 'running', spinning: true },
     verifying_cookie: { label: '协议核验会话', tone: 'running', spinning: true },
     probing_flow: { label: '采集 Flow 积分', tone: 'running', spinning: true },
@@ -405,7 +410,7 @@ export function computeProbeSortScore(probe) {
 }
 
 export function hasPendingStatusMismatch(account, probe) {
-    if (!account || !probe?.detectedStatus) return false;
+    if (!account || !hasOAuthEntitlement(probe)) return false;
     return String(account.status || 'inactive').toLowerCase()
         !== String(probe.detectedStatus).toLowerCase();
 }

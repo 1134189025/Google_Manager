@@ -36,7 +36,7 @@ fn default_allow_browser_fallback() -> bool {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AccountProbeOptions {
-    /// "all" | "antigravity" | "colab" | "flow" | "membership"
+    /// membership 仅查 OAuth 权益；subscription 单独查订阅和家庭组，不包含在 all 中。
     #[serde(default = "default_scope")]
     pub scope: String,
     /// 未授权 Colab OAuth 时，是否允许降级使用账号独立浏览器无头兜底探测
@@ -73,6 +73,8 @@ pub struct AccountProbeRunResult {
     pub status_synced: bool,
     #[serde(default)]
     pub membership_refreshed: bool,
+    #[serde(default)]
+    pub entitlement_refreshed: bool,
     pub warnings: Vec<String>,
 }
 
@@ -112,16 +114,27 @@ impl Drop for InFlightGuard {
     }
 }
 
+pub(crate) fn invalid_entitlement_auth(status: &str, reason: Option<&str>) -> bool {
+    [Some(status), reason].into_iter().flatten().any(|value| {
+        let code = value.trim();
+        code.eq_ignore_ascii_case("token_revoked") || code.eq_ignore_ascii_case("OAUTH_CLIENT_MISMATCH")
+    })
+}
+
 pub fn build_antigravity_patch_from_outcome(
     outcome: &ai_quota::CloudCodeProbeOutcome,
     source: &str,
 ) -> AccountAntigravityPatch {
+    // 授权异常时只更新健康信息，不让响应附带的旧档位覆盖历史权益。
+    let entitlement = Some(outcome).filter(|o| {
+        !invalid_entitlement_auth(&o.health.status, o.health.reason_code.as_deref())
+    });
     AccountAntigravityPatch {
-        detected_status: outcome.detected_status.clone(),
-        detected_tier_id: outcome.detected_tier_id.clone(),
-        detected_tier_name: outcome.detected_tier_name.clone(),
-        detected_credits: outcome.detected_credits,
-        entitlement_source: outcome.detected_status.as_ref().map(|_| source.to_string()),
+        detected_status: entitlement.and_then(|o| o.detected_status.clone()),
+        detected_tier_id: entitlement.and_then(|o| o.detected_tier_id.clone()),
+        detected_tier_name: entitlement.and_then(|o| o.detected_tier_name.clone()),
+        detected_credits: entitlement.and_then(|o| o.detected_credits),
+        entitlement_source: entitlement.and_then(|o| o.detected_status.as_ref()).map(|_| source.to_string()),
         antigravity_status: outcome.health.status.clone(),
         antigravity_reason_code: outcome.health.reason_code.clone(),
         antigravity_message: outcome.health.message.clone(),
@@ -224,6 +237,7 @@ pub(crate) fn persist_colab_probe_if_consistent(
 /// - `protocol_enabled`：全局 `protocol.enabled` 开关
 /// - `is_mismatch`：本地 `account_cookies.status` 是否为 `mismatch`
 /// - `is_previously_verified`：本地 `account_cookies` 是否曾通过核验（`status == "valid"` 且 `verified_email` 经 canonicalize 匹配目标邮箱）
+#[derive(Default)]
 pub(crate) struct LoadedAccountCookieContext {
     pub jar: Option<Arc<GoogleCookieJar>>,
     pub source_path: Option<String>,
@@ -357,7 +371,6 @@ pub(crate) fn persist_flow_probe_if_consistent(
 /// 各探测入口共享的写入条件。家庭组页面未能解析时，仍可保存本人 Google One 的独立证据。
 pub(crate) fn membership_patch(
     result: &MembershipProbeResult,
-    source: &str,
 ) -> Option<AccountMembershipPatch> {
     let (family_role, family_member_count) = match result.family_status.as_str() {
         "in_family" | "solo" | "pending_invitation" => {
@@ -375,7 +388,6 @@ pub(crate) fn membership_patch(
         membership_auto_renew: result.membership_auto_renew,
         family_role,
         family_member_count,
-        entitlement_source: Some(source.to_string()),
         checked_at: result.checked_at.clone(),
     };
     (patch.family_role.is_some() || patch.has_membership()).then_some(patch)
@@ -392,7 +404,7 @@ pub(crate) fn persist_membership_probe_if_consistent(
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
     }
 
-    let Some(patch) = membership_patch(result, "protocol_membership") else {
+    let Some(patch) = membership_patch(result) else {
         return Ok((
             None,
             Some("未取得有效的家庭组或会员信息，保留上次检测结果".to_string()),
@@ -404,7 +416,7 @@ pub(crate) fn persist_membership_probe_if_consistent(
     let warning = if patch.membership_plan.is_some() {
         None
     } else if has_membership {
-        Some("已获取部分订阅信息，未识别到 Google One 当前会员等级".to_string())
+        Some("已获取部分订阅信息，未识别到 Google One 当前订阅方案".to_string())
     } else {
         Some("仅获取到家庭组信息，保留上次会员检测结果".to_string())
     };
@@ -420,13 +432,15 @@ pub async fn probe_single_account(
 ) -> Result<AccountProbeRunResult, String> {
     let _guard = in_flight.try_acquire(account_id)?;
     let scope = options.scope.trim().to_ascii_lowercase();
-    let run_antigravity = matches!(scope.as_str(), "" | "all" | "antigravity");
+    let entitlement_only = scope == "membership";
+    let oauth_only = entitlement_only || scope == "antigravity";
+    let run_antigravity = oauth_only || matches!(scope.as_str(), "" | "all");
     let run_colab = matches!(scope.as_str(), "" | "all" | "colab");
     let run_flow = matches!(scope.as_str(), "" | "all" | "flow");
-    let run_membership = matches!(scope.as_str(), "" | "all" | "membership");
+    let run_membership = scope == "subscription";
     if !run_antigravity && !run_colab && !run_flow && !run_membership {
         return Err(
-            "不支持的检测范围，仅允许 all / antigravity / colab / flow / membership".to_string(),
+            "不支持的检测范围，仅允许 all / antigravity / colab / flow / membership / subscription".to_string(),
         );
     }
 
@@ -445,7 +459,7 @@ pub async fn probe_single_account(
     ) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let acc = database::get_account_by_id(&conn, account_id)?;
-        let prev_probe = assets_db::get_account_probe_by_id(&conn, account_id).ok();
+        let prev_probe = assets_db::get_probe_snapshot(&conn, account_id, !oauth_only).ok();
         let prev_status = prev_probe.as_ref().map(|p| p.antigravity_status.clone());
         let prev_col_err = prev_probe
             .as_ref()
@@ -472,18 +486,24 @@ pub async fn probe_single_account(
         } else {
             None
         };
-        let b_settings = browser::BrowserSettings {
-            browser_path: database::get_setting(&conn, browser::SETTING_BROWSER_PATH)?,
-            profiles_root: database::get_setting(&conn, browser::SETTING_PROFILES_ROOT)?,
+        let b_settings = if run_colab && options.allow_browser_fallback {
+            browser::BrowserSettings {
+                browser_path: database::get_setting(&conn, browser::SETTING_BROWSER_PATH)?,
+                profiles_root: database::get_setting(&conn, browser::SETTING_PROFILES_ROOT)?,
+            }
+        } else {
+            browser::BrowserSettings::default()
         };
-        let run_pf = match options.run_preflight {
-            Some(v) => v,
-            None => assets_db::get_automation_settings(&conn)
+        let run_pf = run_antigravity && !entitlement_only && options.run_preflight.unwrap_or_else(|| {
+            assets_db::get_automation_settings(&conn)
                 .map(|s| s.enable_preflight)
-                .unwrap_or(true),
+                .unwrap_or(true)
+        });
+        let loaded_cookie_ctx = if oauth_only {
+            LoadedAccountCookieContext::default()
+        } else {
+            load_account_cookie_jar_and_config(&conn, account_id, &acc.email)?
         };
-        let loaded_cookie_ctx =
-            load_account_cookie_jar_and_config(&conn, account_id, &acc.email)?;
         (
             acc,
             gem_tok,
@@ -517,6 +537,7 @@ pub async fn probe_single_account(
 
     let mut warnings: Vec<String> = Vec::new();
     let old_status = account_before.status.clone();
+    let mut saved_entitlement = None;
 
     // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
@@ -542,6 +563,13 @@ pub async fn probe_single_account(
                 &outcome,
             )? {
                 warnings.push(skip_warn);
+            } else if outcome.detected_status.is_some() {
+                saved_entitlement = Some(build_antigravity_patch_from_outcome(
+                    &outcome,
+                    "cloud_code_oauth",
+                ));
+            } else if entitlement_only {
+                warnings.push("本次未取得有效的 Cloud Code 权益等级，请检查反重力 OAuth 授权；历史等级未更新".to_string());
             }
         } else {
             warnings.push(
@@ -551,7 +579,11 @@ pub async fn probe_single_account(
         }
     }
 
-    // 阶段 B：协议会话预校验（仅当允许纯协议且已加载 Cookie 且需要执行 colab / flow / membership 中任意一项）
+    if oauth_only {
+        return finish_probe(db, account_id, &old_status, saved_entitlement, None, warnings, false);
+    }
+
+    // 阶段 B：协议会话预校验（仅用于 colab / flow / subscription）
     let need_protocol_session =
         (run_colab && colab_tokens_opt.is_none()) || run_flow || run_membership;
     let mut protocol_session_valid = false;
@@ -1085,7 +1117,7 @@ pub async fn probe_single_account(
                     }
                 }
             }
-        } else if scope == "membership" {
+        } else {
             let reason = if !effective_allow_protocol {
                 "已关闭纯 HTTP 协议探测开关，无法执行家庭组与会员纯协议探测".to_string()
             } else if let Some(ref session_err) = protocol_session_reason {
@@ -1110,11 +1142,40 @@ pub async fn probe_single_account(
         }
     }
 
-    // 4. 读取最终账号与探针快照返回
+    finish_probe(db, account_id, &old_status, saved_entitlement, saved_membership, warnings, true)
+}
+
+fn finish_probe(
+    db: &State<'_, Database>,
+    account_id: i64,
+    old_status: &str,
+    saved_entitlement: Option<AccountAntigravityPatch>,
+    saved_membership: Option<AccountProbeView>,
+    mut warnings: Vec<String>,
+    include_cookie_summary: bool,
+) -> Result<AccountProbeRunResult, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let account_after = database::get_account_by_id(&conn, account_id)?;
-    let probe = assets_db::get_account_probe_by_id(&conn, account_id)?;
+    let probe = assets_db::get_probe_snapshot(&conn, account_id, include_cookie_summary)?;
     let status_synced = account_after.status != old_status;
+    // 仅核对实际写入的 OAuth 响应；健康状态、旧档位都不能证明本次刷新。
+    let entitlement_refreshed = saved_entitlement.as_ref().is_some_and(|saved| {
+        probe.has_gemini_oauth
+            && !invalid_entitlement_auth(
+                &probe.antigravity_status,
+                probe.antigravity_reason_code.as_deref(),
+            )
+            && probe.detected_status.is_some()
+            && saved.detected_status == probe.detected_status
+            && saved.entitlement_source == probe.entitlement_source
+            && saved.detected_tier_id == probe.detected_tier_id
+            && saved.detected_tier_name == probe.detected_tier_name
+            && saved.detected_credits == probe.detected_credits
+            && probe.antigravity_checked_at.as_ref() == Some(&saved.antigravity_checked_at)
+    });
+    if saved_entitlement.is_some() && !entitlement_refreshed {
+        warnings.push("本次 OAuth 权益与最终快照不一致，未确认等级刷新".to_string());
+    }
     // 写入与最终读取之间已释放数据库锁，只核对本次写入的会员快照。
     let membership_refreshed = saved_membership.is_some_and(|saved| {
         saved.account_id == probe.account_id
@@ -1130,6 +1191,7 @@ pub async fn probe_single_account(
         probe,
         account: account_after,
         status_synced,
+        entitlement_refreshed,
         membership_refreshed,
         warnings,
     })

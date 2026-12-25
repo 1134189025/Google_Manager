@@ -21,7 +21,7 @@ use crate::account_probe::{
     AccountProbeInFlight, membership_patch, persist_antigravity_probe_if_consistent,
     persist_colab_probe_if_consistent,
 };
-use crate::ai_quota::{self, AiOAuthManager};
+use crate::ai_quota;
 use crate::assets_db::{
     self, AccountAppealPatch, AccountColabPatch, AccountFlowPatch, AccountMembershipPatch,
     AccountProbeView,
@@ -44,8 +44,6 @@ use crate::sms::SmsService;
 
 const MAX_ITEM_LOGS: usize = 30;
 const CDP_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const OAUTH_CALLBACK_POLL_TIMEOUT: Duration = Duration::from_secs(8);
-const OAUTH_MANUAL_FALLBACK_AFTER: Duration = Duration::from_millis(1500);
 
 pub const EVENT_AUTOMATION_JOB_UPDATED: &str = "automation-job-updated";
 pub const EVENT_AUTOMATION_ITEM_UPDATED: &str = "automation-item-updated";
@@ -92,7 +90,7 @@ pub struct StartAutomationJobRequest {
 pub struct AutomationItemSnapshot {
     pub account_id: i64,
     pub email: String,
-    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "oauth" | "verifying_cookie" | "probing_antigravity" | "probing_membership" | "probing_colab" | "probing_flow" | "appealing" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
+    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "verifying_cookie" | "probing_antigravity" | "probing_membership" | "probing_colab" | "probing_flow" | "appealing" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
     pub step: String,
     pub message: Option<String>,
     pub human_reason: Option<String>,
@@ -297,12 +295,6 @@ impl BrowserAutomationManager {
             let protocol_fallback_to_browser = request
                 .allow_browser_fallback
                 .unwrap_or(protocol_settings.fallback_to_browser);
-            if mode == "full_probe"
-                && protocol_fallback_to_browser
-                && !ai_quota::get_gemini_oauth_config(&conn).configured
-            {
-                return Err("未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试".to_string());
-            }
 
             let appeal_mode = match request
                 .appeal_mode
@@ -727,7 +719,6 @@ fn is_running_item_status(status: &str) -> bool {
         "launching"
             | "logging_in"
             | "resuming"
-            | "oauth"
             | "verifying_cookie"
             | "probing_antigravity"
             | "probing_membership"
@@ -1509,45 +1500,7 @@ fn persist_flow_probe_short_lock(
     assets_db::save_account_flow_result(&conn, account_id, patch).map(|_| ())
 }
 
-/// 仅在同一次检测中，用协议端已读到的订阅信息补齐浏览器结果。不同渠道或相反续费状态不能混用。
-fn supplement_membership_billing(
-    browser: &mut AccountMembershipPatch,
-    protocol: &AccountMembershipPatch,
-) {
-    if !browser.has_membership() || browser.membership_plan.as_deref() == Some("inactive") {
-        return;
-    }
-    // 先核对全部证据，不能在发现账期冲突前就将旧渠道拼入浏览器结果。
-    let conflicts = |a: &Option<String>, b: &Option<String>| {
-        matches!((a, b), (Some(left), Some(right)) if left != right)
-    };
-    let snapshots = [&*browser, protocol];
-    let ends = snapshots.iter().any(|p| {
-        p.membership_expires_on.is_some() || p.membership_auto_renew == Some(false)
-    });
-    let renews = snapshots.iter().any(|p| {
-        p.membership_renews_on.is_some() || p.membership_auto_renew == Some(true)
-    });
-    if (ends && renews)
-        || conflicts(&browser.membership_channel, &protocol.membership_channel)
-        || conflicts(&browser.membership_expires_on, &protocol.membership_expires_on)
-        || conflicts(&browser.membership_renews_on, &protocol.membership_renews_on)
-    {
-        return;
-    }
-    if browser.membership_channel.is_none() {
-        browser.membership_channel.clone_from(&protocol.membership_channel);
-    }
-    if browser.membership_expires_on.is_none() {
-        browser.membership_expires_on.clone_from(&protocol.membership_expires_on);
-    }
-    if browser.membership_renews_on.is_none() {
-        browser.membership_renews_on.clone_from(&protocol.membership_renews_on);
-    }
-    browser.membership_auto_renew = browser.membership_auto_renew.or(protocol.membership_auto_renew);
-}
-
-/// 短锁将会员/家庭组探测结果写入 `account_probes`（核对邮箱未变）
+/// 短锁将订阅资料与家庭组写入 `account_probes`（核对邮箱未变）
 fn persist_membership_probe_short_lock(
     db: &Database,
     account_id: i64,
@@ -1583,7 +1536,6 @@ async fn execute_automation_item(
     account_id: i64,
 ) {
     let db = app.state::<Database>();
-    let oauth = app.state::<AiOAuthManager>();
     let browser_coord = app.state::<BrowserProbeCoordinator>();
     let sms = app.state::<SmsService>();
     let in_flight = app.state::<AccountProbeInFlight>();
@@ -1816,7 +1768,6 @@ async fn execute_automation_item(
                 job_id,
                 config,
                 &db,
-                &oauth,
                 &browser_coord,
                 &sms,
                 account_id,
@@ -1948,16 +1899,6 @@ fn antigravity_probe_failure_reason(outcome: &ai_quota::CloudCodeProbeOutcome) -
     Some(msg)
 }
 
-fn format_gemini_oauth_start_error(err: &str) -> String {
-    let trimmed = err.trim();
-    if trimmed.starts_with("GEMINI_OAUTH_NOT_CONFIGURED:") {
-        "发起 Gemini OAuth 失败：未配置 Gemini OAuth 客户端，请在「检测设置」中配置后重试"
-            .to_string()
-    } else {
-        format!("发起 Gemini OAuth 失败：{}", trimmed)
-    }
-}
-
 fn format_browser_launch_error(err: &str) -> String {
     let trimmed = err.trim();
     if let Some(rest) = trimmed.strip_prefix("BROWSER_RUNNING:") {
@@ -1982,6 +1923,7 @@ fn format_family_role_label(raw: &str) -> &str {
         "invited" | "pending_invitation" => "待接受邀请",
         "in_family" => "家庭组中",
         "error" => "未识别家庭组",
+        "not_logged_in" => "未登录",
         other => other,
     }
 }
@@ -1991,26 +1933,33 @@ fn format_membership_plan_label(raw: Option<&str>) -> &str {
         Some("ultra_lite") => "Ultra Lite",
         Some("ultra") => "Ultra",
         Some("pro") => "Pro",
-        Some("inactive") => "普通账号",
+        Some("inactive") => "无付费套餐",
         Some(other) if !other.is_empty() => other,
         _ => "未识别套餐",
     }
 }
 
-fn format_membership_note(mem: &membership_probe::MembershipProbeResult, protocol: bool) -> String {
+fn format_membership_note(mem: &membership_probe::MembershipProbeResult) -> String {
     let plan = format_membership_plan_label(mem.membership_plan.as_deref());
     let role = format_family_role_label(mem.family_role.as_deref().unwrap_or(&mem.family_status));
-    let mut label = format!("会员：{plan} / 家庭：{role}");
-    if protocol {
-        label.push_str("（协议）");
-    }
+    let mut label = format!("Google One 订阅资料：{plan} / 家庭组：{role}（协议）");
     if let Some(warning) = mem.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         label.push_str(&format!("（补充提示：{warning}）"));
     }
     label
 }
 
-fn format_antigravity_probe_note(outcome: &ai_quota::CloudCodeProbeOutcome) -> String {
+fn detected_tier_label(outcome: &ai_quota::CloudCodeProbeOutcome) -> Option<&'static str> {
+    match outcome.detected_status.as_deref() {
+        Some("ultra_lite") => Some("Ultra Lite"),
+        Some("ultra") => Some("Ultra"),
+        Some("pro") => Some("Pro"),
+        Some("inactive") => Some("普通"),
+        _ => None,
+    }
+}
+
+fn format_antigravity_health(outcome: &ai_quota::CloudCodeProbeOutcome) -> String {
     let status = outcome.health.status.as_str();
     if let Some(pf) = outcome
         .preflight_status
@@ -2030,6 +1979,12 @@ fn format_antigravity_probe_note(outcome: &ai_quota::CloudCodeProbeOutcome) -> S
     } else {
         format!("反重力：{}", status)
     }
+}
+
+fn format_antigravity_probe_note(outcome: &ai_quota::CloudCodeProbeOutcome) -> String {
+    let health = format_antigravity_health(outcome);
+    let tier = detected_tier_label(outcome).unwrap_or("未识别");
+    format!("{health} · 权益等级：{tier}")
 }
 
 fn format_antigravity_probe_detail_log(outcome: &ai_quota::CloudCodeProbeOutcome) -> Option<String> {
@@ -2888,7 +2843,6 @@ async fn execute_full_probe(
     job_id: &str,
     config: &EffectiveJobConfig,
     db: &Database,
-    oauth: &AiOAuthManager,
     browser_coord: &BrowserProbeCoordinator,
     sms: &SmsService,
     account_id: i64,
@@ -2905,10 +2859,7 @@ async fn execute_full_probe(
     control: &LoginControl,
     skip_requested: &AtomicBool,
 ) {
-    let mut agy_done = false;
     let mut colab_done = false;
-    let mut membership_done = false;
-    let mut partial_membership = None;
     let mut notes: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -2981,39 +2932,38 @@ async fn execute_full_probe(
             Ok(warn_opt) => {
                 if let Some(warn) = warn_opt.as_ref() {
                     notes.push(warn.clone());
-                    update_item_state(
-                        app,
-                        inner,
-                        job_id,
-                        account_id,
-                        None,
-                        None,
-                        false,
-                        false,
-                        |it| {
-                            push_item_log(it, warn);
-                        },
-                    );
                 }
-                let need_reauth = outcome.health.status == "token_revoked"
-                    || outcome.health.reason_code.as_deref() == Some("OAUTH_CLIENT_MISMATCH");
-                if need_reauth {
-                    agy_done = false;
-                    notes.push("原有 Gemini OAuth 已失效，将自动重新授权".to_string());
+                let need_reauth = crate::account_probe::invalid_entitlement_auth(
+                    &outcome.health.status,
+                    outcome.health.reason_code.as_deref(),
+                );
+                if need_reauth || warn_opt.is_some() {
+                    errors.push("反重力 OAuth 不可用，权益等级未确认，请手动重新授权".to_string());
                 } else {
-                    agy_done = true;
                     if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
                         errors.push(fail_msg);
-                    } else if warn_opt.is_none() {
-                        notes.push(format_antigravity_probe_note(&outcome));
+                    } else {
+                        notes.push(format_antigravity_health(&outcome));
+                    }
+                    match detected_tier_label(&outcome) {
+                        Some(tier) => notes.push(format!("权益等级：{tier}")),
+                        None => errors.push("本次未确认权益等级，保留原等级".to_string()),
                     }
                 }
             }
-            Err(err) => {
-                errors.push(err);
-            }
+            Err(err) => errors.push(format!("权益等级未确认：{err}")),
         }
+    } else {
+        errors.push("缺少反重力 OAuth，权益等级未确认，请手动授权".to_string());
     }
+    update_item_state(
+        app, inner, job_id, account_id, None, None, false, false,
+        |it| {
+            for message in errors.iter().chain(&notes) {
+                push_item_log(it, message);
+            }
+        },
+    );
 
     if !inner.stopping.load(Ordering::SeqCst) && !skip_requested.load(Ordering::SeqCst) {
         if let Some(tokens) = colab_tokens_opt {
@@ -3059,7 +3009,7 @@ async fn execute_full_probe(
                     }
                 }
                 Err(err) => {
-                    notes.push(format!("Colab OAuth 查询失败（将由浏览器兜底）：{}", err));
+                    notes.push(format!("Colab OAuth 查询失败：{}", err));
                     AccountColabPatch {
                         colab_compute_units: None,
                         colab_consumption_rate: None,
@@ -3336,7 +3286,7 @@ async fn execute_full_probe(
                         }
                     }
 
-                    // 3) 开启会员扫描时走纯协议探测家庭组与 Google One 套餐
+                    // 3) 可选：仅通过协议查询家庭组与 Google One 订阅资料
                     if config.enable_membership_scan
                         && !inner.stopping.load(Ordering::SeqCst)
                         && !skip_requested.load(Ordering::SeqCst)
@@ -3354,8 +3304,8 @@ async fn execute_full_probe(
                             |it| {
                                 it.status = "probing_membership".to_string();
                                 it.step = "probing_membership".to_string();
-                                it.message = Some("正在通过纯协议探测家庭组与 Google One 会员方案...".to_string());
-                                push_item_log(it, "纯协议探测家庭组与 Google One 会员...");
+                                it.message = Some("正在通过纯协议探测家庭组与 Google One 订阅资料...".to_string());
+                                push_item_log(it, "纯协议探测家庭组与 Google One 订阅资料...");
                             },
                         );
 
@@ -3370,28 +3320,12 @@ async fn execute_full_probe(
                                 if mem.family_status == "not_logged_in" {
                                     protocol_session_poisoned = true;
                                 }
-                                if let Some(patch) = membership_patch(&mem, "protocol_membership") {
+                                if let Some(patch) = membership_patch(&mem) {
                                     match persist_membership_probe_short_lock(
                                         db, account_id, email, &patch,
                                     ) {
-                                        Ok(()) => {
-                                            // 仅识别到家庭组或 Apple 渠道时，仍需按配置补查会员等级。
-                                            membership_done = patch.membership_plan.is_some();
-                                            if !membership_done && patch.has_membership() {
-                                                partial_membership = Some(patch);
-                                            }
-                                            let note = format_membership_note(&mem, true);
-                                            if membership_done || !config.protocol_fallback_to_browser {
-                                                notes.push(note);
-                                            } else {
-                                                update_item_state(
-                                                    app, inner, job_id, account_id,
-                                                    None, None, false, false,
-                                                    |it| push_item_log(it, &note),
-                                                );
-                                            }
-                                        }
-                                        Err(err) => errors.push(err),
+                                        Ok(()) => notes.push(format_membership_note(&mem)),
+                                        Err(err) => notes.push(format!("Google One 订阅资料/家庭组保存失败：{err}")),
                                     }
                                 } else {
                                     let reason = mem
@@ -3400,7 +3334,7 @@ async fn execute_full_probe(
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                         .unwrap_or("未能解析家庭组页面");
-                                    let log_msg = format!("纯协议家庭组/会员探测未完成：{}", reason);
+                                    let log_msg = format!("纯协议 Google One 订阅资料/家庭组查询未完成：{}", reason);
                                     update_item_state(
                                         app,
                                         inner,
@@ -3421,7 +3355,7 @@ async fn execute_full_probe(
                                     protocol_session_poisoned = true;
                                 }
                                 let log_msg = format!(
-                                    "纯协议家庭组/会员探测失败：{}",
+                                    "纯协议 Google One 订阅资料/家庭组查询失败：{}",
                                     err.to_user_message()
                                 );
                                 update_item_state(
@@ -3455,7 +3389,7 @@ async fn execute_full_probe(
                     }
                     // 会话核验未通过时绝不回写脏 Cookie，避免串号或失效 Cookie 覆盖本地记录
                     let log_msg = format!(
-                        "纯协议会话核验未通过（{}），将视配置决定是否回退浏览器",
+                        "纯协议会话核验未通过（{}），跳过依赖该会话的协议查询",
                         err.to_user_message()
                     );
                     update_item_state(
@@ -3474,46 +3408,6 @@ async fn execute_full_probe(
                 }
             }
         }
-    }
-
-    // 决策是否跳过浏览器：若所有目标项均已由纯 HTTP/纯协议完成，免开浏览器直接收尾
-    let all_done_without_browser =
-        agy_done && colab_done && (!config.enable_membership_scan || membership_done);
-    if all_done_without_browser {
-        let (probe, account, status_synced) =
-            read_final_account_and_probe(db, account_id, old_status);
-        let finished_at = Utc::now().to_rfc3339();
-        let final_status = if errors.is_empty() {
-            "succeeded"
-        } else {
-            "failed"
-        };
-        let final_msg = if !errors.is_empty() {
-            errors.join("；")
-        } else if !notes.is_empty() {
-            format!("免开窗直连完成（{}）", notes.join(" · "))
-        } else {
-            "免开窗直连探测完成".to_string()
-        };
-        update_item_state(
-            app,
-            inner,
-            job_id,
-            account_id,
-            probe,
-            account,
-            status_synced,
-            false,
-            |it| {
-                it.status = final_status.to_string();
-                it.step = final_status.to_string();
-                it.message = Some(final_msg.clone());
-                it.finished_at = Some(finished_at);
-                it.window_open = false;
-                push_item_log(it, &final_msg);
-            },
-        );
-        return;
     }
 
     // 先校验用户是否已点击停止/跳过，避免把 Step C1/C1.5 期间的取消误报成 browser_fallback_disabled
@@ -3542,28 +3436,18 @@ async fn execute_full_probe(
         return;
     }
 
-    // 若禁止浏览器回退且仍有缺失项，不启动浏览器，直接给出缺失提示收尾
-    if !config.protocol_fallback_to_browser {
-        let mut missing_items: Vec<&str> = Vec::new();
-        if !agy_done {
-            missing_items.push("Gemini OAuth/反重力");
-        }
+    // 只有 Colab 未完成且允许回退时才需要浏览器。
+    if colab_done || !config.protocol_fallback_to_browser {
         if !colab_done {
-            missing_items.push("Colab");
+            errors.push("Colab 查询未完成，已关闭浏览器回退".to_string());
         }
-        if config.enable_membership_scan && !membership_done {
-            missing_items.push("家庭组/会员");
-        }
-        let missing_hint = format!(
-            "已关闭浏览器回退，尚有未完成项（{}），请先登录账号补种 Cookie/OAuth 后重试",
-            missing_items.join("、")
-        );
-        let final_msg = if !notes.is_empty() {
-            format!("已完成：{}；{}", notes.join(" · "), missing_hint)
-        } else if !errors.is_empty() {
-            format!("{}；{}", errors.join("；"), missing_hint)
+        let status = if errors.is_empty() { "succeeded" } else { "failed" };
+        let step = if colab_done { status } else { "browser_fallback_disabled" };
+        let final_msg = if errors.is_empty() {
+            format!("免开窗直连完成（{}）", notes.join(" · "))
         } else {
-            missing_hint
+            errors.extend(notes);
+            errors.join("；")
         };
         let (probe, account, status_synced) =
             read_final_account_and_probe(db, account_id, old_status);
@@ -3578,8 +3462,8 @@ async fn execute_full_probe(
             status_synced,
             false,
             |it| {
-                it.status = "failed".to_string();
-                it.step = "browser_fallback_disabled".to_string();
+                it.status = status.to_string();
+                it.step = step.to_string();
                 it.human_reason = None;
                 it.message = Some(final_msg.clone());
                 it.finished_at = Some(finished_at);
@@ -3590,7 +3474,7 @@ async fn execute_full_probe(
         return;
     }
 
-    // ─── Step C2：打开单个有头可见窗口一站式完成剩余所有步骤 ───────
+    // ─── Step C2：仅为 Colab 查询回退浏览器 ───────
     update_item_state(
         app,
         inner,
@@ -3603,8 +3487,8 @@ async fn execute_full_probe(
         |it| {
             it.status = "launching".to_string();
             it.step = "launching".to_string();
-            it.message = Some("正在启动账号独立浏览器进行一站式自动探测...".to_string());
-            push_item_log(it, "正在启动账号独立浏览器");
+            it.message = Some("正在启动账号独立浏览器查询 Colab...".to_string());
+            push_item_log(it, "Colab 查询未完成，按设置回退浏览器");
         },
     );
 
@@ -3871,7 +3755,7 @@ async fn execute_full_probe(
                             |it| {
                                 push_item_log(
                                     it,
-                                    "浏览器已登录目标账号，跳过登录步骤继续执行授权与检测",
+                                    "浏览器已登录目标账号，跳过登录步骤继续查询 Colab",
                                 );
                             },
                         );
@@ -3938,349 +3822,7 @@ async fn execute_full_probe(
         )
         .await;
 
-        // ─── 阶段 2：若 !agy_done，自动完成 Gemini OAuth + 反重力 1-Token 验封 ──
-        if !agy_done && !control.is_cancelled() && !inner.stopping.load(Ordering::SeqCst) {
-            update_item_state(
-                app,
-                inner,
-                job_id,
-                account_id,
-                None,
-                None,
-                false,
-                false,
-                |it| {
-                    it.status = "oauth".to_string();
-                    it.step = "oauth".to_string();
-                    it.message = Some("正在自动完成 Gemini OAuth 授权...".to_string());
-                    push_item_log(it, "阶段 2：开始自动 Gemini OAuth 授权");
-                },
-            );
-
-            match ai_quota::start_account_oauth_session(
-                oauth,
-                "gemini",
-                account_id,
-                email,
-                gemini_override,
-            )
-            .await
-            {
-                Ok(oauth_start) => {
-                    let sid = oauth_start.session_id.clone();
-                    let oauth_login_res = google_auto_login::run_google_login_with_takeover(
-                        &cdp_client,
-                        creds,
-                        LoginGoal::OAuthAuthorize,
-                        &oauth_start.authorize_url,
-                        Some(sms),
-                        human_timeout,
-                        control,
-                        |step, msg| {
-                            update_item_state(
-                                app,
-                                inner,
-                                job_id,
-                                account_id,
-                                None,
-                                None,
-                                false,
-                                false,
-                                |it| {
-                                    if it.status != "waiting_human" {
-                                        it.status = "oauth".to_string();
-                                    }
-                                    it.step = step.to_string();
-                                    it.message = Some(msg.to_string());
-                                    push_item_log(it, msg);
-                                },
-                            );
-                        },
-                        |info| {
-                            update_item_state(
-                                app,
-                                inner,
-                                job_id,
-                                account_id,
-                                None,
-                                None,
-                                false,
-                                true,
-                                |it| {
-                                    it.status = "waiting_human".to_string();
-                                    it.step = info.reason.clone();
-                                    it.human_reason = Some(info.reason.clone());
-                                    it.current_url = if info.url.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(info.url.clone())
-                                    };
-                                    it.message = Some(info.message.clone());
-                                    push_item_log(it, &format!("OAuth 需要人工接管：{}", info.message));
-                                },
-                            );
-                            emit_human_required(app, job_id, account_id, email, &info);
-                        },
-                        |resume_msg| {
-                            update_item_state(
-                                app,
-                                inner,
-                                job_id,
-                                account_id,
-                                None,
-                                None,
-                                false,
-                                false,
-                                |it| {
-                                    it.status = "resuming".to_string();
-                                    it.step = "resuming".to_string();
-                                    it.human_reason = None;
-                                    it.message = Some(resume_msg.to_string());
-                                    push_item_log(it, resume_msg);
-                                },
-                            );
-                        },
-                    )
-                    .await;
-
-                    let new_tokens_res = match oauth_login_res {
-                        Ok(outcome) if outcome.status == "done" => {
-                            collect_and_save_oauth_tokens(
-                                db,
-                                oauth,
-                                &sid,
-                                account_id,
-                                email,
-                                outcome.oauth_callback_url.as_deref(),
-                                control,
-                            )
-                            .await
-                        }
-                        Ok(outcome) if outcome.status == "manual_action_needed" => {
-                            keep_window_open_for_human = outcome.step != "browser_not_secure";
-                            aborted_status = Some(("failed", outcome.step, outcome.message));
-                            Err(String::new())
-                        }
-                        Ok(outcome) if outcome.status == "terminal_failed" => {
-                            keep_window_open_for_human = false;
-                            aborted_status = Some(("failed", outcome.step, outcome.message));
-                            Err(String::new())
-                        }
-                        Ok(outcome) if outcome.status == "cancelled" => {
-                            aborted_status = Some((
-                                if skip_requested.load(Ordering::SeqCst) {
-                                    "skipped"
-                                } else {
-                                    "cancelled"
-                                },
-                                "cancelled".to_string(),
-                                outcome.message,
-                            ));
-                            Err(String::new())
-                        }
-                        Ok(outcome) => Err(format!("OAuth 授权未完成：{}", outcome.message)),
-                        Err(err) => Err(format!("OAuth 授权失败：{}", err)),
-                    };
-
-                    oauth.cancel(&sid);
-
-                    match new_tokens_res {
-                        Ok(mut new_tokens) => {
-                            if new_tokens.email.is_none() {
-                                new_tokens.email = Some(email.to_string());
-                            }
-                            update_item_state(
-                                app,
-                                inner,
-                                job_id,
-                                account_id,
-                                None,
-                                None,
-                                false,
-                                false,
-                                |it| {
-                                    it.status = "probing_antigravity".to_string();
-                                    it.step = "probing_antigravity".to_string();
-                                    it.message =
-                                        Some("OAuth 已完成，正在执行反重力 1-Token 验封与权益探测...".to_string());
-                                    push_item_log(it, "OAuth 已落盘，开始反重力 1-Token 验封与权益探测");
-                                },
-                            );
-
-                            let (updated_tokens, outcome) =
-                                ai_quota::fetch_gemini_cloud_code_with_options(
-                                    new_tokens,
-                                    gemini_override,
-                                    false,
-                                    config.enable_preflight,
-                                )
-                                .await;
-
-                            let persist_res = {
-                                let conn = db.0.lock().map_err(|e| e.to_string());
-                                match conn {
-                                    Ok(conn) => persist_antigravity_probe_if_consistent(
-                                        &conn,
-                                        account_id,
-                                        email,
-                                        None,
-                                        &updated_tokens,
-                                        &outcome,
-                                    ),
-                                    Err(e) => Err(e),
-                                }
-                            };
-                            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
-                                update_item_state(
-                                    app,
-                                    inner,
-                                    job_id,
-                                    account_id,
-                                    None,
-                                    None,
-                                    false,
-                                    false,
-                                    |it| {
-                                        push_item_log(it, &detail_log);
-                                    },
-                                );
-                            }
-                            match persist_res {
-                                Ok(Some(warn)) => {
-                                    notes.push(warn.clone());
-                                    update_item_state(
-                                        app,
-                                        inner,
-                                        job_id,
-                                        account_id,
-                                        None,
-                                        None,
-                                        false,
-                                        false,
-                                        |it| {
-                                            push_item_log(it, &warn);
-                                        },
-                                    );
-                                    if let Some(fail_msg) =
-                                        antigravity_probe_failure_reason(&outcome)
-                                    {
-                                        errors.push(fail_msg);
-                                    }
-                                }
-                                Ok(None) => {
-                                    if let Some(fail_msg) =
-                                        antigravity_probe_failure_reason(&outcome)
-                                    {
-                                        errors.push(fail_msg);
-                                    } else {
-                                        notes.push(format_antigravity_probe_note(&outcome));
-                                    }
-                                }
-                                Err(err) => errors.push(err),
-                            }
-                        }
-                        Err(err) => {
-                            if !err.is_empty() {
-                                errors.push(err);
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    errors.push(format_gemini_oauth_start_error(&err));
-                }
-            }
-        }
-
-        // ─── 阶段 3：Google One / 家庭组会员探测 ─────────────────────
-        if aborted_status.is_none()
-            && config.enable_membership_scan
-            && !membership_done
-            && !control.is_cancelled()
-            && !inner.stopping.load(Ordering::SeqCst)
-            && !skip_requested.load(Ordering::SeqCst)
-        {
-            update_item_state(
-                app,
-                inner,
-                job_id,
-                account_id,
-                None,
-                None,
-                false,
-                false,
-                |it| {
-                    it.status = "probing_membership".to_string();
-                    it.step = "probing_membership".to_string();
-                    it.message = Some("正在后台标签页扫描家庭组与 Google One 会员方案...".to_string());
-                    push_item_log(it, "阶段 3：开始扫描家庭组与 Google One 会员");
-                },
-            );
-
-            match membership_probe::probe_membership_on_open_cdp(
-                &cdp_client,
-                cdp_port,
-                verified_email,
-            )
-            .await
-            {
-                Ok(mem) => {
-                    if mem.family_status == "not_logged_in" {
-                        errors.push("家庭组探测提示未登录".to_string());
-                    } else if let Some(mut patch) = membership_patch(&mem, "membership_probe") {
-                        // 争议字段并非缺失，不得用前一份账单重新补回。
-                        if let Some(protocol) = partial_membership
-                            .as_ref()
-                            .filter(|_| mem.conflicts.is_empty())
-                        {
-                            supplement_membership_billing(&mut patch, protocol);
-                        }
-                        match persist_membership_probe_short_lock(db, account_id, email, &patch) {
-                            Ok(()) => {
-                                if let Some(warn_msg) = mem
-                                    .error
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let log_line =
-                                        format!("会员补充探测提示：{}", warn_msg);
-                                    update_item_state(
-                                        app,
-                                        inner,
-                                        job_id,
-                                        account_id,
-                                        None,
-                                        None,
-                                        false,
-                                        false,
-                                        |it| {
-                                            push_item_log(it, &log_line);
-                                        },
-                                    );
-                                }
-                                notes.push(format_membership_note(&mem, false));
-                            }
-                            Err(err) => errors.push(err),
-                        }
-                    } else {
-                        errors.push(format!(
-                            "家庭组/会员扫描失败：{}",
-                            mem.error
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("未能解析家庭组页面")
-                        ));
-                    }
-                }
-                Err(err) => {
-                    errors.push(format!("家庭组/会员扫描失败：{}", err));
-                }
-            }
-        }
-
-        // ─── 阶段 4：若 !colab_done，同窗后台标签页直采 Colab CU ──────
+        // ─── 阶段 2：同窗后台标签页直采 Colab CU ──────
         if aborted_status.is_none()
             && !colab_done
             && !control.is_cancelled()
@@ -4300,7 +3842,7 @@ async fn execute_full_probe(
                     it.status = "probing_colab".to_string();
                     it.step = "probing_colab".to_string();
                     it.message = Some("正在后台标签页采集 Colab 剩余计算单元...".to_string());
-                    push_item_log(it, "阶段 4：开始同窗采集 Colab 剩余计算单元");
+                    push_item_log(it, "阶段 2：开始同窗采集 Colab 剩余计算单元");
                 },
             );
 
@@ -4351,7 +3893,7 @@ async fn execute_full_probe(
                 errors.push(err);
             }
         }
-        // ─── 阶段 4.5：关闭浏览器前再次沉淀最新 Cookie（含 OAuth/探测阶段刷新的会话） ──
+        // ─── 阶段 2.5：关闭浏览器前再次沉淀最新 Cookie ──
         if aborted_status.is_none()
             && !control.is_cancelled()
             && !inner.stopping.load(Ordering::SeqCst)
@@ -4372,7 +3914,7 @@ async fn execute_full_probe(
         }
     }
 
-    // ─── 阶段 5：清理浏览器窗口与终态广播 ────────────────────────────
+    // ─── 阶段 3：清理浏览器窗口与终态广播 ────────────────────────────
     let should_keep_by_config = !keep_window_open_for_human
         && !config.close_browser_after_login
         && aborted_status.is_none()
@@ -6132,7 +5674,7 @@ async fn execute_protocol_probe(
                             }
                         }
 
-                        // 3c) 家庭组与 Google One 会员
+                        // 3c) 家庭组与 Google One 订阅资料
                         if config.enable_membership_scan
                             && !inner.stopping.load(Ordering::SeqCst)
                             && !skip_requested.load(Ordering::SeqCst)
@@ -6151,8 +5693,8 @@ async fn execute_protocol_probe(
                                     it.status = "probing_membership".to_string();
                                     it.step = "probing_membership".to_string();
                                     it.message =
-                                        Some("正在纯协议探测家庭组与 Google One 会员...".to_string());
-                                    push_item_log(it, "纯协议探测家庭组与 Google One 会员...");
+                                        Some("正在纯协议探测家庭组与 Google One 订阅资料...".to_string());
+                                    push_item_log(it, "纯协议探测家庭组与 Google One 订阅资料...");
                                 },
                             );
 
@@ -6166,17 +5708,17 @@ async fn execute_protocol_probe(
                                 Ok(mem) => {
                                     if mem.family_status == "not_logged_in" {
                                         protocol_session_poisoned = true;
-                                        errors.push("家庭组探测提示未登录".to_string());
-                                    } else if let Some(patch) = membership_patch(&mem, "protocol_membership") {
+                                        notes.push("Google One 订阅资料/家庭组未获取：未登录".to_string());
+                                    } else if let Some(patch) = membership_patch(&mem) {
                                         match persist_membership_probe_short_lock(
                                             db, account_id, email, &patch,
                                         ) {
-                                            Ok(()) => notes.push(format_membership_note(&mem, true)),
-                                            Err(err) => errors.push(err),
+                                            Ok(()) => notes.push(format_membership_note(&mem)),
+                                            Err(err) => notes.push(format!("Google One 订阅资料/家庭组保存失败：{err}")),
                                         }
                                     } else {
-                                        errors.push(format!(
-                                            "家庭组/会员探测失败：{}",
+                                        notes.push(format!(
+                                            "Google One 订阅资料/家庭组未获取：{}",
                                             mem.error
                                                 .as_deref()
                                                 .map(str::trim)
@@ -6189,8 +5731,8 @@ async fn execute_protocol_probe(
                                     if err.is_login_error() {
                                         protocol_session_poisoned = true;
                                     }
-                                    errors.push(format!(
-                                        "家庭组/会员探测失败：{}",
+                                    notes.push(format!(
+                                        "Google One 订阅资料/家庭组未获取：{}",
                                         err.to_user_message()
                                     ));
                                 }
@@ -6808,98 +6350,4 @@ async fn connect_and_prepare_cdp(
     }
     cdp_client.apply_anti_detection().await?;
     Ok(cdp_client)
-}
-
-async fn collect_and_save_oauth_tokens(
-    db: &Database,
-    oauth: &AiOAuthManager,
-    session_id: &str,
-    account_id: i64,
-    expected_email: &str,
-    callback_url: Option<&str>,
-    control: &LoginControl,
-) -> Result<ai_quota::StoredOAuthTokens, String> {
-    let started = Instant::now();
-    let deadline = started + OAUTH_CALLBACK_POLL_TIMEOUT;
-    let mut manual_tried = false;
-
-    while Instant::now() < deadline {
-        if control.is_cancelled() {
-            return Err("已取消 OAuth 授权".to_string());
-        }
-
-        let status = oauth.get_status(session_id);
-        if status.status == "connected" {
-            if let Some((tok_acc_id, provider, tokens)) = oauth.take_account_tokens(session_id) {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if !assets_db::verify_account_email_unchanged(&conn, account_id, expected_email)? {
-                    return Err("授权期间该账号邮箱已变更或已删除".to_string());
-                }
-                assets_db::save_account_oauth_tokens(&conn, tok_acc_id, &provider, &tokens)?;
-                return Ok(tokens);
-            }
-            return Err("OAuth 已连接但未获取到令牌".to_string());
-        }
-
-        if status.status == "error" || status.status == "expired" || status.status == "cancelled" {
-            return Err(if status.error.trim().is_empty() {
-                format!("OAuth 授权异常退出（{}）", status.status)
-            } else {
-                status.error
-            });
-        }
-
-        // 超过 1.5s 仍 pending 且已捕获到 localhost 回调 URL 时，主动走手动换码兜底
-        if !manual_tried
-            && status.status == "pending"
-            && started.elapsed() >= OAUTH_MANUAL_FALLBACK_AFTER
-        {
-            if let Some(cb_url) = callback_url.map(str::trim).filter(|s| !s.is_empty()) {
-                manual_tried = true;
-                match ai_quota::complete_account_oauth_manual(oauth, session_id, cb_url).await {
-                    Ok((tok_acc_id, provider, tokens)) => {
-                        let save_res = {
-                            let conn = db.0.lock().map_err(|e| e.to_string())?;
-                            if !assets_db::verify_account_email_unchanged(
-                                &conn,
-                                account_id,
-                                expected_email,
-                            )? {
-                                Err("授权期间该账号邮箱已变更或已删除".to_string())
-                            } else {
-                                assets_db::save_account_oauth_tokens(
-                                    &conn,
-                                    tok_acc_id,
-                                    &provider,
-                                    &tokens,
-                                )
-                                .map(|_| ())
-                            }
-                        };
-                        match save_res {
-                            Ok(()) => {
-                                oauth.mark_session_connected(session_id);
-                                return Ok(tokens);
-                            }
-                            Err(err) => {
-                                oauth.mark_session_error(session_id, err.clone());
-                                return Err(err);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // 若此时 loopback 监听恰好并发接管进入 exchanging/connected，继续下一轮轮询；否则报错
-                        let after = oauth.get_status(session_id);
-                        if after.status != "connected" && after.status != "exchanging" {
-                            return Err(format!("OAuth 回调换码失败：{}", err));
-                        }
-                    }
-                }
-            }
-        }
-
-        sleep(Duration::from_millis(200)).await;
-    }
-
-    Err("等待 OAuth 回调换码超时（8秒）".to_string())
 }

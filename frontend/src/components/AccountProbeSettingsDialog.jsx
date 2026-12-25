@@ -150,7 +150,7 @@ const AccountProbeSettingsDialog = ({
                         maxWaitingHuman: parseClampedInt(autoRes.data.maxWaitingHuman, DEFAULT_AUTOMATION_SETTINGS.maxWaitingHuman, 1, 8),
                         closeBrowserAfterLogin: autoRes.data.closeBrowserAfterLogin ?? DEFAULT_AUTOMATION_SETTINGS.closeBrowserAfterLogin,
                         enablePreflight: autoRes.data.enablePreflight !== false,
-                        enableMembershipScan: autoRes.data.enableMembershipScan !== false,
+                        enableMembershipScan: autoRes.data.enableMembershipScan === true,
                         skipAlreadyLoggedIn: autoRes.data.skipAlreadyLoggedIn !== false,
                     });
                 }
@@ -699,8 +699,8 @@ const AccountProbeSettingsDialog = ({
                                                     className="gm-checkbox mt-0.5"
                                                 />
                                                 <span>
-                                                    <span className="font-medium block">启用 Google One / 家庭组扫描</span>
-                                                    <span className="text-[10.5px] gm-text-3">同步识别家庭组角色、成员数与订阅方案</span>
+                                                    <span className="font-medium block">通过协议更新 Google One 订阅与家庭组</span>
+                                                    <span className="text-[10.5px] gm-text-3">仅更新订阅资料与家庭组，会员等级只使用已有反重力 OAuth</span>
                                                 </span>
                                             </label>
                                         </div>
@@ -723,7 +723,7 @@ const AccountProbeSettingsDialog = ({
                                             <span className="text-xs">
                                                 <span className="font-medium block">启用纯 HTTP 协议引擎</span>
                                                 <span className="text-[11px] gm-text-3">
-                                                    优先使用纯协议完成会话核验、Colab、Flow 积分与家庭组/会员探测，大幅减少启动浏览器
+                                                    优先使用纯协议完成会话核验、Colab、Flow 积分与可选的订阅与家庭组查询，大幅减少启动浏览器
                                                 </span>
                                             </span>
                                         </label>
@@ -737,9 +737,9 @@ const AccountProbeSettingsDialog = ({
                                                 className="gm-checkbox mt-0.5"
                                             />
                                             <span className={`text-xs ${!protocolForm.enabled ? 'opacity-50' : ''}`}>
-                                                <span className="font-medium block">协议会话失效时自动回退浏览器</span>
+                                                <span className="font-medium block">允许 Colab 在协议会话失效时回退浏览器</span>
                                                 <span className="text-[11px] gm-text-3">
-                                                    一键全检时若 Cookie 缺失或过期，自动拉起独立浏览器登录并抽取最新 Cookie 存库
+                                                    一键全检时仅 Colab 按需回退浏览器；会员等级不启动浏览器，只使用已有反重力 OAuth
                                                 </span>
                                             </span>
                                         </label>

@@ -142,6 +142,11 @@ const AppShell = () => {
         setProbeVersion(v => v + 1);
     }, []);
 
+    const updateHomeMembershipProbe = useCallback(probe => {
+        if (probe?.accountId == null) return;
+        setHomeAccountProbes(current => ({ ...current, [probe.accountId]: probe }));
+    }, []);
+
     const refreshHomeAccountProbes = useCallback(async () => {
         if (typeof api?.getAccountProbes !== 'function') return true;
         try {
@@ -1370,6 +1375,7 @@ const AppShell = () => {
                                 onBrowserStateChanged={handleBrowserStateChanged}
                                 probeVersion={probeVersion}
                                 onProbeStateChanged={bumpProbeVersion}
+                                onMembershipProbeUpdated={updateHomeMembershipProbe}
                                 pendingAction={pendingListAction}
                                 onConsumePendingAction={consumePendingListAction}
                                 pendingRotateAccountRequest={pendingRotateAccountRequest}

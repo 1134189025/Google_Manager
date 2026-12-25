@@ -3389,7 +3389,6 @@ pub struct AccountMembershipPatch {
     pub membership_auto_renew: Option<bool>,
     pub family_role: Option<String>,
     pub family_member_count: Option<i64>,
-    pub entitlement_source: Option<String>,
     pub checked_at: String,
 }
 
@@ -3667,7 +3666,7 @@ impl Default for AutomationSettings {
             max_waiting_human: 4,
             close_browser_after_login: true,
             enable_preflight: true,
-            enable_membership_scan: true,
+            enable_membership_scan: false,
             skip_already_logged_in: true,
         }
     }
@@ -4002,6 +4001,14 @@ fn find_inherited_gemini_token_for_account(
     None
 }
 
+fn is_oauth_entitlement(source: Option<&str>, status: Option<&str>) -> bool {
+    matches!(status, Some("inactive" | "pro" | "ultra_lite" | "ultra"))
+        && source.is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("cloud_code_oauth")
+                || s.trim().eq_ignore_ascii_case("ai_subscription_sync")
+        })
+}
+
 fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, String)> {
     let account_id: i64 = row.get("account_id")?;
     let account_email: String = row.get("account_email")?;
@@ -4010,7 +4017,7 @@ fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, Strin
     let (has_gemini_oauth, gemini_oauth_email) = parse_stored_oauth_email(gemini_raw.as_deref());
     let (has_colab_oauth, colab_oauth_email) = parse_stored_oauth_email(colab_raw.as_deref());
 
-    let view = AccountProbeView {
+    let mut view = AccountProbeView {
         account_id,
         has_gemini_oauth,
         gemini_oauth_email,
@@ -4074,6 +4081,14 @@ fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, Strin
         last_error: row.get("last_error")?,
         updated_at: row.get("updated_at")?,
     };
+    // 旧库及备份可能含网页推断的等级；只过滤读模型，不修改原始历史与订阅账期。
+    if !is_oauth_entitlement(view.entitlement_source.as_deref(), view.detected_status.as_deref()) {
+        view.detected_status = None;
+        view.detected_tier_id = None;
+        view.detected_tier_name = None;
+        view.detected_credits = None;
+        view.entitlement_source = None;
+    }
     Ok((view, account_email))
 }
 
@@ -4092,8 +4107,24 @@ pub fn query_account_probes(
     conn: &Connection,
     account_ids: Option<&[i64]>,
 ) -> Result<Vec<AccountProbeView>, String> {
+    query_account_probe_views(conn, account_ids, true)
+}
+
+fn query_account_probe_views(
+    conn: &Connection,
+    account_ids: Option<&[i64]>,
+    include_cookie_summary: bool,
+) -> Result<Vec<AccountProbeView>, String> {
     let mut result: Vec<AccountProbeView> = Vec::new();
-    let sql_base = "
+    // 纯 OAuth 查询不访问 Cookie 表，摘要由独立的列表刷新提供。
+    let cookie_join = if include_cookie_summary {
+        "LEFT JOIN account_cookies c ON c.account_id = a.id"
+    } else {
+        "CROSS JOIN (SELECT NULL AS account_id, NULL AS cookies_json, NULL AS cookie_count,
+            NULL AS source, NULL AS status, NULL AS verified_email, NULL AS source_path,
+            NULL AS updated_at, NULL AS last_verified_at) c"
+    };
+    let sql_base = format!("
         SELECT a.id AS account_id, a.email AS account_email,
                p.gemini_oauth_json, p.colab_oauth_json,
                p.detected_status, p.detected_tier_id, p.detected_tier_name, p.detected_credits,
@@ -4120,9 +4151,9 @@ pub fn query_account_probes(
                p.manual_status_locked, p.last_checked_at, p.last_error, p.updated_at
         FROM accounts a
         LEFT JOIN account_probes p ON p.account_id = a.id
-        LEFT JOIN account_cookies c ON c.account_id = a.id
+        {cookie_join}
         WHERE a.deleted_at IS NULL
-    ";
+    ");
 
     if let Some(ids) = account_ids {
         if ids.is_empty() {
@@ -4160,7 +4191,15 @@ pub fn get_account_probe_by_id(
     conn: &Connection,
     account_id: i64,
 ) -> Result<AccountProbeView, String> {
-    let mut items = query_account_probes(conn, Some(&[account_id]))?;
+    get_probe_snapshot(conn, account_id, true)
+}
+
+pub(crate) fn get_probe_snapshot(
+    conn: &Connection,
+    account_id: i64,
+    include_cookie_summary: bool,
+) -> Result<AccountProbeView, String> {
+    let mut items = query_account_probe_views(conn, Some(&[account_id]), include_cookie_summary)?;
     items
         .pop()
         .ok_or_else(|| "账号不存在或已删除".to_string())
@@ -4364,7 +4403,10 @@ pub fn save_account_antigravity_result(
         Some(t) => Some(serde_json::to_string(t).map_err(|e| e.to_string())?),
         None => None,
     };
-    conn.execute(
+    let detected = patch.detected_status.as_deref().filter(|status| {
+        is_oauth_entitlement(patch.entitlement_source.as_deref(), Some(*status))
+    });
+    let affected = conn.execute(
         "UPDATE account_probes
          SET gemini_oauth_json = CASE
                  WHEN gemini_oauth_json IS NOT NULL AND TRIM(gemini_oauth_json) != ''
@@ -4388,7 +4430,7 @@ pub fn save_account_antigravity_result(
          WHERE account_id = ?14",
         params![
             token_json,
-            patch.detected_status,
+            detected,
             patch.detected_tier_id,
             patch.detected_tier_name,
             patch.detected_credits,
@@ -4405,7 +4447,10 @@ pub fn save_account_antigravity_result(
     )
     .map_err(|e| e.to_string())?;
 
-    if let Some(ref detected) = patch.detected_status {
+    if affected != 1 {
+        return Err(format!("反重力检测结果写入失败：预期更新 1 行，实际更新 {affected} 行"));
+    }
+    if let Some(detected) = detected {
         let settings = get_account_probe_settings(conn)?;
         if settings.auto_sync_status {
             let _ = crate::database::apply_detected_account_status(
@@ -4417,7 +4462,7 @@ pub fn save_account_antigravity_result(
         }
     }
 
-    get_account_probe_by_id(conn, account_id)
+    get_probe_snapshot(conn, account_id, false)
 }
 
 pub fn save_account_browser_login_status(
@@ -4446,46 +4491,7 @@ pub fn save_account_membership_result(
 ) -> Result<AccountProbeView, String> {
     ensure_account_probe_row(conn, account_id)?;
 
-    let (existing_detected, existing_source): (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT detected_status, entitlement_source FROM account_probes WHERE account_id = ?1",
-            [account_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|e| e.to_string())?;
-
-    let fallback_status = AccountMembershipPatch::membership_text(&patch.membership_plan);
     let has_membership = patch.has_membership();
-    let has_detected = existing_detected
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let is_authoritative_source = existing_source
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| {
-            s.eq_ignore_ascii_case("cloud_code_oauth")
-                || s.eq_ignore_ascii_case("ai_subscription_sync")
-        });
-
-    let should_apply_fallback =
-        fallback_status.is_some() && (!has_detected || !is_authoritative_source);
-    // 新快照只有渠道或账期时，旧的会员推断不能再作为可应用的检测等级。
-    // 只清除探针中的会员推断，保留账号本身的等级和其他来源的检测结果。
-    let clear_stale_fallback = has_membership
-        && fallback_status.is_none()
-        && existing_source.as_deref().is_some_and(|source| {
-            ["membership_probe", "protocol_membership", "membership_scan"]
-                .iter()
-                .any(|name| source.trim().eq_ignore_ascii_case(name))
-        });
-
-    let fallback_source = patch
-        .entitlement_source
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("membership_scan");
 
     // 家庭组与会员是两个独立快照。未识别的整组保留旧值和原检测时间；
     // 会员有新证据则整组换新，避免沿用上个套餐的渠道、续费状态或日期。
@@ -4499,13 +4505,11 @@ pub fn save_account_membership_result(
              membership_checked_at = CASE WHEN :has_membership THEN :checked_at ELSE membership_checked_at END,
              family_role = COALESCE(:role, family_role),
              family_member_count = CASE WHEN :role IS NOT NULL THEN :members ELSE family_member_count END,
-             detected_status = CASE WHEN :update_detection THEN :plan ELSE detected_status END,
-             entitlement_source = CASE WHEN :update_detection THEN :source ELSE entitlement_source END,
              updated_at = CURRENT_TIMESTAMP
          WHERE account_id = :account_id",
         rusqlite::named_params! {
             ":has_membership": has_membership,
-            ":plan": fallback_status,
+            ":plan": AccountMembershipPatch::membership_text(&patch.membership_plan),
             ":expires": patch.membership_expires_on,
             ":renews": patch.membership_renews_on,
             ":channel": patch.membership_channel,
@@ -4513,8 +4517,6 @@ pub fn save_account_membership_result(
             ":checked_at": patch.checked_at,
             ":role": patch.family_role,
             ":members": patch.family_member_count,
-            ":update_detection": should_apply_fallback || clear_stale_fallback,
-            ":source": fallback_status.map(|_| fallback_source),
             ":account_id": account_id,
         },
     )
@@ -4522,20 +4524,6 @@ pub fn save_account_membership_result(
 
     if affected != 1 {
         return Err(format!("家庭组与会员检测结果写入失败：预期更新 1 行，实际更新 {affected} 行"));
-    }
-
-    if should_apply_fallback {
-        if let Some(detected) = fallback_status {
-            let settings = get_account_probe_settings(conn)?;
-            if settings.auto_sync_status {
-                let _ = crate::database::apply_detected_account_status(
-                    conn,
-                    account_id,
-                    detected,
-                    settings.respect_manual_status,
-                )?;
-            }
-        }
     }
 
     get_account_probe_by_id(conn, account_id)

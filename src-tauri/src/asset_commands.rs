@@ -2924,6 +2924,7 @@ pub async fn probe_account_flow(
         account,
         status_synced: false,
         membership_refreshed: false,
+        entitlement_refreshed: false,
         warnings,
     })
 }

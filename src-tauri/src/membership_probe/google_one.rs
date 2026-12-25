@@ -5,7 +5,8 @@ use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use url::Url;
 
-use super::{canonicalize_google_email, MembershipProbeResult};
+use super::MembershipProbeResult;
+use crate::browser_probe::canonicalize_google_email;
 
 pub(crate) const HOME: &str = "https://one.google.com/home";
 pub(crate) const SETTINGS: &str = "https://one.google.com/settings";
@@ -79,12 +80,6 @@ pub(crate) struct Conflicts {
     renewal: bool,
     expires: bool,
     renews: bool,
-}
-
-impl Conflicts {
-    pub(crate) fn is_empty(&self) -> bool {
-        !(self.plan || self.channel || self.renewal || self.expires || self.renews)
-    }
 }
 
 pub(crate) fn warn(result: &mut MembershipProbeResult, message: &str) {

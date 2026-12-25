@@ -12,7 +12,7 @@ export const DEFAULT_AUTOMATION_SETTINGS = Object.freeze({
     maxWaitingHuman: 4,
     closeBrowserAfterLogin: true,
     enablePreflight: true,
-    enableMembershipScan: true,
+    enableMembershipScan: false,
     skipAlreadyLoggedIn: true,
 });
 

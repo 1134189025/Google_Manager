@@ -1016,7 +1016,7 @@ export interface ColabOAuthConfigInput {
 }
 
 export interface AccountProbeOptions {
-  scope?: 'all' | 'antigravity' | 'colab' | 'flow' | 'membership';
+  scope?: 'all' | 'antigravity' | 'colab' | 'flow' | 'membership' | 'subscription';
   allowBrowserFallback?: boolean;
   allowProtocol?: boolean;
   forceRefresh?: boolean;
@@ -1024,7 +1024,9 @@ export interface AccountProbeOptions {
 }
 
 export interface AccountProbeRunResult {
-  /** 本次是否提交了会员快照（不含仅家庭组更新）；旧版后端不返回此字段。 */
+  /** 本次是否获得明确的反重力 OAuth 等级。 */
+  entitlementRefreshed?: boolean;
+  /** 本次是否更新了 Google One 订阅快照（不含仅家庭组更新）。 */
   membershipRefreshed?: boolean;
   probe: AccountProbe;
   account: Account;

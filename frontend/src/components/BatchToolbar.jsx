@@ -178,7 +178,7 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="已有 Cookie 走纯协议极速检测，缺失时自动拉起浏览器登录补种并采集权益与会员"
+                        title="仅 Colab 按需回退浏览器；会员等级不启动浏览器，缺少反重力 OAuth 请手动授权"
                     >
                         <FluentIcon name="shield" size={15} />
                         <span>批量全自动检测</span>
@@ -192,7 +192,7 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分与会员/家庭组"
+                        title="免启动 Chrome，高并发纯协议校验 Cookie 会话、反重力、Colab、Flow 积分，可选订阅与家庭组；等级仅用已有反重力 OAuth"
                     >
                         <FluentIcon name="sparkle" size={15} />
                         <span>批量协议全检</span>
@@ -248,7 +248,7 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="优先走纯协议 Cookie 与 OAuth 探测，仅对无 Cookie 且未授权 Colab 的账号启用无头浏览器兜底"
+                        title="仅 Colab 按需回退浏览器；会员等级不启动浏览器，只使用已有反重力 OAuth"
                     >
                         <FluentIcon name="sync" size={15} />
                         <span>协议+浏览器全检</span>
