@@ -202,6 +202,10 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
             browser_login_status TEXT,
             browser_login_checked_at TEXT,
             membership_plan TEXT,
+            membership_expires_on TEXT,
+            membership_renews_on TEXT,
+            membership_channel TEXT,
+            membership_auto_renew INTEGER,
             family_role TEXT,
             family_member_count INTEGER,
             membership_checked_at TEXT,
@@ -261,6 +265,10 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         ("browser_login_checked_at", "TEXT"),
         ("antigravity_preflight_status", "TEXT"),
         ("membership_plan", "TEXT"),
+        ("membership_expires_on", "TEXT"),
+        ("membership_renews_on", "TEXT"),
+        ("membership_channel", "TEXT"),
+        ("membership_auto_renew", "INTEGER"),
         ("family_role", "TEXT"),
         ("family_member_count", "INTEGER"),
         ("membership_checked_at", "TEXT"),
@@ -3220,6 +3228,10 @@ pub struct AccountProbeView {
     pub browser_login_status: Option<String>,
     pub browser_login_checked_at: Option<String>,
     pub membership_plan: Option<String>,
+    pub membership_expires_on: Option<String>,
+    pub membership_renews_on: Option<String>,
+    pub membership_channel: Option<String>,
+    pub membership_auto_renew: Option<bool>,
     pub family_role: Option<String>,
     pub family_member_count: Option<i64>,
     pub membership_checked_at: Option<String>,
@@ -3281,6 +3293,10 @@ impl AccountProbeView {
             browser_login_status: None,
             browser_login_checked_at: None,
             membership_plan: None,
+            membership_expires_on: None,
+            membership_renews_on: None,
+            membership_channel: None,
+            membership_auto_renew: None,
             family_role: None,
             family_member_count: None,
             membership_checked_at: None,
@@ -3367,11 +3383,32 @@ pub struct AccountAntigravityPatch {
 #[derive(Debug, Clone, Default)]
 pub struct AccountMembershipPatch {
     pub membership_plan: Option<String>,
+    pub membership_expires_on: Option<String>,
+    pub membership_renews_on: Option<String>,
+    pub membership_channel: Option<String>,
+    pub membership_auto_renew: Option<bool>,
     pub family_role: Option<String>,
     pub family_member_count: Option<i64>,
-    pub detected_status_fallback: Option<String>,
     pub entitlement_source: Option<String>,
     pub checked_at: String,
+}
+
+impl AccountMembershipPatch {
+    pub(crate) fn membership_text(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn has_membership(&self) -> bool {
+        self.membership_auto_renew.is_some()
+            || [
+                &self.membership_plan,
+                &self.membership_expires_on,
+                &self.membership_renews_on,
+                &self.membership_channel,
+            ]
+            .into_iter()
+            .any(|value| Self::membership_text(value).is_some())
+    }
 }
 
 #[allow(dead_code)]
@@ -4003,6 +4040,10 @@ fn map_account_probe_row(row: &Row) -> rusqlite::Result<(AccountProbeView, Strin
         browser_login_status: row.get("browser_login_status")?,
         browser_login_checked_at: row.get("browser_login_checked_at")?,
         membership_plan: row.get("membership_plan")?,
+        membership_expires_on: row.get("membership_expires_on")?,
+        membership_renews_on: row.get("membership_renews_on")?,
+        membership_channel: row.get("membership_channel")?,
+        membership_auto_renew: row.get("membership_auto_renew")?,
         family_role: row.get("family_role")?,
         family_member_count: row.get("family_member_count")?,
         membership_checked_at: row.get("membership_checked_at")?,
@@ -4063,6 +4104,7 @@ pub fn query_account_probes(
                p.colab_source, p.colab_error, p.colab_checked_at,
                p.browser_login_status, p.browser_login_checked_at,
                p.membership_plan, p.family_role, p.family_member_count, p.membership_checked_at,
+               p.membership_expires_on, p.membership_renews_on, p.membership_channel, p.membership_auto_renew,
                p.flow_credits, p.flow_subscription_credits, p.flow_topup_credits,
                p.flow_paygate_tier, p.flow_sku, p.flow_service_tier, p.flow_refresh_time,
                p.flow_status, p.flow_error, p.flow_checked_at,
@@ -4412,11 +4454,8 @@ pub fn save_account_membership_result(
         )
         .map_err(|e| e.to_string())?;
 
-    let fallback_status = patch
-        .detected_status_fallback
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let fallback_status = AccountMembershipPatch::membership_text(&patch.membership_plan);
+    let has_membership = patch.has_membership();
     let has_detected = existing_detected
         .as_deref()
         .map(str::trim)
@@ -4431,6 +4470,15 @@ pub fn save_account_membership_result(
 
     let should_apply_fallback =
         fallback_status.is_some() && (!has_detected || !is_authoritative_source);
+    // 新快照只有渠道或账期时，旧的会员推断不能再作为可应用的检测等级。
+    // 只清除探针中的会员推断，保留账号本身的等级和其他来源的检测结果。
+    let clear_stale_fallback = has_membership
+        && fallback_status.is_none()
+        && existing_source.as_deref().is_some_and(|source| {
+            ["membership_probe", "protocol_membership", "membership_scan"]
+                .iter()
+                .any(|name| source.trim().eq_ignore_ascii_case(name))
+        });
 
     let fallback_source = patch
         .entitlement_source
@@ -4439,29 +4487,44 @@ pub fn save_account_membership_result(
         .filter(|s| !s.is_empty())
         .unwrap_or("membership_scan");
 
-    if should_apply_fallback {
-        conn.execute(
-            "UPDATE account_probes
-             SET membership_plan = ?1,
-                 family_role = ?2,
-                 family_member_count = ?3,
-                 membership_checked_at = ?4,
-                 detected_status = ?5,
-                 entitlement_source = ?6,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE account_id = ?7",
-            params![
-                patch.membership_plan,
-                patch.family_role,
-                patch.family_member_count,
-                patch.checked_at,
-                fallback_status,
-                fallback_source,
-                account_id,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+    // 家庭组与会员是两个独立快照。未识别的整组保留旧值和原检测时间；
+    // 会员有新证据则整组换新，避免沿用上个套餐的渠道、续费状态或日期。
+    let affected = conn.execute(
+        "UPDATE account_probes
+         SET membership_plan = CASE WHEN :has_membership THEN :plan ELSE membership_plan END,
+             membership_expires_on = CASE WHEN :has_membership THEN :expires ELSE membership_expires_on END,
+             membership_renews_on = CASE WHEN :has_membership THEN :renews ELSE membership_renews_on END,
+             membership_channel = CASE WHEN :has_membership THEN :channel ELSE membership_channel END,
+             membership_auto_renew = CASE WHEN :has_membership THEN :auto_renew ELSE membership_auto_renew END,
+             membership_checked_at = CASE WHEN :has_membership THEN :checked_at ELSE membership_checked_at END,
+             family_role = COALESCE(:role, family_role),
+             family_member_count = CASE WHEN :role IS NOT NULL THEN :members ELSE family_member_count END,
+             detected_status = CASE WHEN :update_detection THEN :plan ELSE detected_status END,
+             entitlement_source = CASE WHEN :update_detection THEN :source ELSE entitlement_source END,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE account_id = :account_id",
+        rusqlite::named_params! {
+            ":has_membership": has_membership,
+            ":plan": fallback_status,
+            ":expires": patch.membership_expires_on,
+            ":renews": patch.membership_renews_on,
+            ":channel": patch.membership_channel,
+            ":auto_renew": patch.membership_auto_renew,
+            ":checked_at": patch.checked_at,
+            ":role": patch.family_role,
+            ":members": patch.family_member_count,
+            ":update_detection": should_apply_fallback || clear_stale_fallback,
+            ":source": fallback_status.map(|_| fallback_source),
+            ":account_id": account_id,
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
+    if affected != 1 {
+        return Err(format!("家庭组与会员检测结果写入失败：预期更新 1 行，实际更新 {affected} 行"));
+    }
+
+    if should_apply_fallback {
         if let Some(detected) = fallback_status {
             let settings = get_account_probe_settings(conn)?;
             if settings.auto_sync_status {
@@ -4473,24 +4536,6 @@ pub fn save_account_membership_result(
                 )?;
             }
         }
-    } else {
-        conn.execute(
-            "UPDATE account_probes
-             SET membership_plan = ?1,
-                 family_role = ?2,
-                 family_member_count = ?3,
-                 membership_checked_at = ?4,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE account_id = ?5",
-            params![
-                patch.membership_plan,
-                patch.family_role,
-                patch.family_member_count,
-                patch.checked_at,
-                account_id,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
     }
 
     get_account_probe_by_id(conn, account_id)

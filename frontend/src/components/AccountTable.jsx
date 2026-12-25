@@ -17,7 +17,7 @@ import {
     formatColabTierLabel,
     formatColabUnits,
     formatFamilyRoleLabel,
-    formatMembershipPlanLabel,
+    getMembershipDetails,
     formatPreflightStatusLabel,
     getAntigravityStatusMeta,
     getAutomationItemStatusMeta,
@@ -1010,7 +1010,9 @@ const AccountTable = ({
                             const autoMeta = isAutoActive ? getAutomationItemStatusMeta(autoItem.status) : null;
                             const statusMismatch = hasPendingStatusMismatch(acc, probe);
                             const isRowProbing = Boolean(probingIds?.has(acc.id));
-                            const membershipPlanLabel = formatMembershipPlanLabel(probe?.membershipPlan);
+                            const membershipTooltip = getMembershipDetails(probe)
+                                .map(([label, value]) => `${label}：${value}`)
+                                .join('｜');
                             const probeTooltipParts = [
                                 probe?.antigravityMessage
                                     ? `${agyMeta.label}：${probe.antigravityMessage}`
@@ -1018,7 +1020,7 @@ const AccountTable = ({
                             ];
                             if (probe?.antigravityReasonCode) probeTooltipParts.push(`原因码：${probe.antigravityReasonCode}`);
                             if (preflightLabel) probeTooltipParts.push(`1-Token 预检：${preflightLabel}`);
-                            if (membershipPlanLabel) probeTooltipParts.push(`会员方案：${membershipPlanLabel}`);
+                            if (membershipTooltip) probeTooltipParts.push(`Google One · ${membershipTooltip}`);
                             if (probe?.familyRole) {
                                 const roleLabel = formatFamilyRoleLabel(probe.familyRole);
                                 const memberCount = typeof probe.familyMemberCount === 'number'
@@ -1118,7 +1120,9 @@ const AccountTable = ({
                                         disabled={isRowActionLocked}
                                         onClick={() => toggleStatus(acc.id)}
                                         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-                                        title={isRowAutomating ? '浏览器自动化任务进行中，暂不可切换状态' : '点击切换状态（普通 → Pro → Ultra Lite → Ultra）'}
+                                        title={isRowAutomating
+                                            ? '浏览器自动化任务进行中，暂不可切换状态'
+                                            : `${membershipTooltip ? `Google One · ${membershipTooltip}\n` : ''}点击切换状态（普通 → Pro → Ultra Lite → Ultra）`}
                                         className={`gm-badge pro-toggle whitespace-nowrap ${statusMeta.badgeClass}`}
                                     >
                                         {statusMeta.label}
@@ -1189,7 +1193,7 @@ const AccountTable = ({
                                             {familyBadgeText && (
                                                 <span
                                                     className={`gm-family-micro-badge is-${familyRoleKey}`}
-                                                    title={`家庭组角色：${formatFamilyRoleLabel(probe?.familyRole)}${typeof probe?.familyMemberCount === 'number' ? `（${probe.familyMemberCount} 人）` : ''}${membershipPlanLabel ? ` · ${membershipPlanLabel}` : ''}`}
+                                                    title={`家庭组角色：${formatFamilyRoleLabel(probe?.familyRole)}${typeof probe?.familyMemberCount === 'number' ? `（${probe.familyMemberCount} 人）` : ''}${membershipTooltip ? `\n${membershipTooltip}` : ''}`}
                                                 >
                                                     {familyBadgeText}
                                                 </span>

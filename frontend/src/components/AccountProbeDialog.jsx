@@ -41,7 +41,7 @@ import {
     formatCookieSourceLabel,
     formatFamilyRoleLabel,
     formatFlowCredits,
-    formatMembershipPlanLabel,
+    getMembershipDetails,
     formatPreflightStatusLabel,
     formatProbeSourceLabel,
     getAntigravityStatusMeta,
@@ -423,7 +423,7 @@ const AccountProbeDialog = ({
     const hasPassword = Boolean(String(account.password ?? '').length > 0);
     const recoveryPrimary = extractPrimaryRecoveryEmail(account.recovery);
     const hasRecovery = Boolean(recoveryPrimary);
-    const membershipPlanLabel = formatMembershipPlanLabel(probe?.membershipPlan);
+    const membershipDetails = getMembershipDetails(probe);
     const hasSmsUrl = Boolean(String(account.smsUrl || '').trim());
     const phoneText = String(account.phone || '').trim();
     const hasPhone = Boolean(phoneText);
@@ -1638,6 +1638,43 @@ const AccountProbeDialog = ({
                         )}
                     </div>
 
+                    <section className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                                <Sparkles size={14} style={{ color: 'var(--primary)' }} />
+                                <h4 className="text-xs font-semibold">Google One 会员</h4>
+                                <span className="text-[10.5px] gm-text-3">
+                                    {probe?.membershipCheckedAt
+                                        ? `上次检测 ${formatDbTimestamp(probe.membershipCheckedAt)}`
+                                        : !membershipDetails.length && '未检测'}
+                                </span>
+                            </div>
+                            <button
+                                type="button"
+                                disabled={!onProbeAccount || probing || busyAction !== '' || isOauthBusy || accountAutomating}
+                                onClick={() => onProbeAccount?.(account.id, {
+                                    scope: 'membership',
+                                    allowBrowserFallback: false,
+                                })}
+                                className="gm-btn gm-btn-secondary text-xs py-1 px-2"
+                                title={accountAutomating ? '该账号正在自动化任务中' : '通过 Google 会话检测会员和家庭组'}
+                            >
+                                <RefreshCw size={12} className={probing ? 'animate-spin' : ''} />
+                                <span>检测会员</span>
+                            </button>
+                        </div>
+                        {membershipDetails.length > 0 && (
+                            <dl className="flex flex-wrap justify-between gap-x-3 gap-y-2 text-xs">
+                                {membershipDetails.map(([label, value]) => (
+                                    <div key={label}>
+                                        <dt className="text-[11px] gm-text-3">{label}</dt>
+                                        <dd className="mt-1 font-medium tabular-nums">{value}</dd>
+                                    </div>
+                                ))}
+                            </dl>
+                        )}
+                    </section>
+
                     {/* 2. 四档权益与反重力封禁状态 */}
                     <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
@@ -1667,7 +1704,9 @@ const AccountProbeDialog = ({
 
                         <div className="grid grid-cols-2 gap-2 text-xs">
                             <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
-                                <div className="text-[11px] gm-text-3">识别档位</div>
+                                <div className="text-[11px] gm-text-3">
+                                    识别档位{probe?.entitlementSource && ` · ${formatProbeSourceLabel(probe.entitlementSource)}`}
+                                </div>
                                 <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                                     {detectedMeta ? (
                                         <span className={`gm-badge ${detectedMeta.badgeClass}`}>{detectedMeta.label}</span>
@@ -1714,7 +1753,7 @@ const AccountProbeDialog = ({
                             </div>
 
                             <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">
-                                <div className="text-[11px] gm-text-3">Google One / 家庭组</div>
+                                <div className="text-[11px] gm-text-3">家庭组</div>
                                 <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                                     {probe?.familyRole ? (
                                         <span className="font-medium">
@@ -1725,16 +1764,6 @@ const AccountProbeDialog = ({
                                         <span className="gm-text-3">未识别</span>
                                     )}
                                 </div>
-                                {membershipPlanLabel && (
-                                    <div className="text-[10.5px] gm-text-3 mt-0.5 truncate" title={membershipPlanLabel}>
-                                        {membershipPlanLabel}
-                                    </div>
-                                )}
-                                {probe?.membershipCheckedAt && (
-                                    <div className="text-[10px] gm-text-3 mt-0.5">
-                                        {formatDbTimestamp(probe.membershipCheckedAt)}
-                                    </div>
-                                )}
                             </div>
 
                             <div className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)]">

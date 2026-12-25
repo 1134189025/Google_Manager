@@ -171,13 +171,42 @@ export function formatMembershipPlanLabel(plan) {
     const raw = String(plan || '').trim();
     if (!raw) return '';
     const lower = raw.toLowerCase();
-    if (lower === 'inactive' || lower === 'free' || lower === 'none') return '普通账号';
-    if (lower === 'pro') return 'Pro';
+    if (lower === 'unknown' || lower === 'none') return '';
+    if (lower === 'inactive' || lower === 'free') return '普通账号';
+    if (lower === 'pro') return 'Google AI Pro';
     if (lower === 'ultra_lite' || lower === 'ultralite' || lower === 'ultra lite' || lower === 'ultra-lite') {
-        return 'Ultra Lite';
+        return 'Google AI Ultra Lite';
     }
-    if (lower === 'ultra') return 'Ultra';
+    if (lower === 'ultra') return 'Google AI Ultra';
     return raw;
+}
+
+const MEMBERSHIP_CHANNELS = new Map([
+    ['apple_app_store', 'Apple App Store'],
+    ['google_play', 'Google Play'],
+    ['google_one', 'Google One'],
+]);
+
+export function hasMembershipData(probe) {
+    return Boolean(probe && (formatMembershipPlanLabel(probe.membershipPlan) || probe.membershipChannel
+        || probe.membershipAutoRenew != null || probe.membershipExpiresOn || probe.membershipRenewsOn));
+}
+
+export function getMembershipDetails(probe) {
+    if (!probe?.membershipCheckedAt && !hasMembershipData(probe)) return [];
+
+    const autoRenew = probe.membershipAutoRenew;
+    const details = [
+        ['会员等级', formatMembershipPlanLabel(probe.membershipPlan) || '未识别'],
+        ['订阅渠道', MEMBERSHIP_CHANNELS.get(probe.membershipChannel) || '未知'],
+        ['自动续费', autoRenew === true ? '已开启' : autoRenew === false ? '已关闭' : '未知'],
+    ];
+    // Google One 给出的是当地日历日期，直接展示，避免按时间戳换算跨日。
+    if (probe.membershipExpiresOn || !probe.membershipRenewsOn) {
+        details.push(['到期日期', probe.membershipExpiresOn || '未知']);
+    }
+    if (probe.membershipRenewsOn) details.push(['下次续订', probe.membershipRenewsOn]);
+    return details;
 }
 
 export function extractPrimaryRecoveryEmail(raw) {

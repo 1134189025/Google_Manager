@@ -5,8 +5,7 @@
 //!   解析 `AF_initDataCallback` JSON 树与成员链接（必要时同源补查首个 `family/member/` 详情页）
 //! - Layer 1.5: 无成员时查 `/family/pendinginvitations?hl=en`（保留 `/u/<n>/` 与 `authuser`）判定 `pending_invitation`
 //! - Layer 2: 检查 `/family/create` 链接或明确的 solo 文案判定 `solo`
-//! - 补充探测: 尚未识别出付费 AI 套餐时，请求 `GET https://one.google.com/settings?hl=en&authuser=<email>`，
-//!   先解析 `AF_initDataCallback` 明确订阅标识，再结合去标签后的紧凑段落严格判定，绝不误判推销卡片
+//! - 读取 Google One 主页的当前方案和管理页的渠道、到期或续费信息，优先可见文案，保留结构化方案回退
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -22,10 +21,9 @@ use super::{ProtocolError, ProtocolRuntimeConfig};
 use crate::browser_probe::{
     canonicalize_google_email, is_google_passive_auth_url, is_interactive_google_login_url,
 };
-use crate::membership_probe::{FamilyMemberInfo, MembershipProbeResult};
+use crate::membership_probe::{google_one, FamilyMemberInfo, MembershipProbeResult};
 
 const FAMILY_DETAILS_BASE_URL: &str = "https://myaccount.google.com/family/details";
-const GOOGLE_ONE_SETTINGS_BASE_URL: &str = "https://one.google.com/settings";
 const HTML_BODY_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 const AF_CALLBACK_MAX_SLICE_BYTES: usize = 512 * 1024;
 
@@ -163,6 +161,11 @@ const MANAGE_MARKERS: &[&str] = &[
 const HARD_PROMO_MARKERS: &[&str] = &[
     "upgrade to",
     "upgrade now",
+    "upgrade your plan",
+    "upgrade your current plan",
+    "your plan includes",
+    "current plan includes",
+    "member benefits",
     "try google ai",
     "try it free",
     "try it for free",
@@ -1230,24 +1233,7 @@ fn has_storage_gb_phrase(lower: &str, number: &str) -> bool {
     false
 }
 
-/// 等价于 `membership_probe.rs::FREE_MARKER_PATTERNS`
-fn matches_free_marker(lower: &str) -> bool {
-    if has_storage_gb_phrase(lower, "15")
-        || has_ascii_word_phrase(lower, "free plan")
-        || has_ascii_word_phrase(lower, "free tier")
-        || has_ascii_word_phrase(lower, "no-cost")
-        || has_ascii_word_phrase(lower, "nocost")
-        || lower.contains("免费方案")
-        || lower.contains("免费版")
-        || lower.contains("免費方案")
-        || lower.contains("免費版")
-    {
-        return true;
-    }
-    lower.lines().any(|line| line.trim() == "free")
-}
-
-/// 等价于 `membership_probe.rs::NON_AI_PLAN_PATTERNS`
+/// 仅用于排除回调里混有其他套餐的报价数组。
 fn matches_non_ai_plan_marker(lower: &str) -> bool {
     if has_storage_gb_phrase(lower, "15")
         || has_storage_gb_phrase(lower, "100")
@@ -1275,102 +1261,15 @@ fn matches_non_ai_plan_marker(lower: &str) -> bool {
     false
 }
 
-/// 从 Google One 设置页解析会员档位（先 `AF_initDataCallback` 明确单档订阅，再紧凑文本段落）
-fn parse_google_one_plan_from_html(html: &str, final_url: &url::Url) -> Option<String> {
-    let pathname = final_url.path().to_ascii_lowercase();
-    let final_lower_href = final_url.as_str().to_ascii_lowercase();
-    let is_pure_marketing = pathname.contains("/about") || pathname.contains("/getstarted");
-
-    let visible_blocks = extract_visible_text_blocks(html);
-    let body_lower = visible_blocks.join("\n").to_ascii_lowercase();
-
-    if is_pure_marketing
-        && !contains_any(&body_lower, CURRENT_MARKERS)
-        && !contains_any(&body_lower, MANAGE_MARKERS)
-    {
-        return None;
+/// HTML 文本节点可能会把标题、Google AI 和档位拆成多段，交由与浏览器相同的规则解析。
+fn parse_google_one_html(html: &str) -> google_one::Details {
+    let text = extract_visible_text_blocks(html).join("\n");
+    let mut details = google_one::parse(&text);
+    if details.plan.is_none() && details.fallback_plan.is_none() {
+        let trees = extract_af_init_data_callbacks(html);
+        details.fallback_plan = extract_google_one_plan_from_callbacks(&trees);
     }
-
-    // 1) 解析 AF_initDataCallback 中的明确已订阅结构（严格排除多档混排的报价/推销数组）
-    let trees = extract_af_init_data_callbacks(html);
-    if let Some(plan) = extract_google_one_plan_from_callbacks(&trees) {
-        return Some(plan);
-    }
-
-    // 2) 紧凑文本段落与双段滑窗校验（严格对齐 GOOGLE_ONE_PLAN_PROBE_JS）
-    let mut windows: Vec<String> = Vec::new();
-    for (idx, block) in visible_blocks.iter().enumerate() {
-        windows.push(block.clone());
-        if let Some(next) = visible_blocks.get(idx + 1) {
-            let combined = format!("{} {}", block, next);
-            if combined.chars().count() <= 420 {
-                windows.push(combined);
-            }
-        }
-    }
-
-    let mut candidates: Vec<(&'static str, u8, usize)> = Vec::new();
-    let mut has_free_current_card = false;
-
-    for raw in &windows {
-        let char_len = raw.chars().count();
-        if !(12..=900).contains(&char_len) {
-            continue;
-        }
-        let lower = raw.to_ascii_lowercase();
-        let plans = detect_google_one_plans_in_text(&lower);
-        let has_current = contains_any(&lower, CURRENT_MARKERS);
-        let has_manage = contains_any(&lower, MANAGE_MARKERS);
-        let has_hard_promo = contains_any(&lower, HARD_PROMO_MARKERS);
-        let has_soft_nav = contains_any(&lower, SOFT_NAV_MARKERS);
-        let has_free_marker = matches_free_marker(&lower);
-        let has_non_ai_marker = matches_non_ai_plan_marker(&lower);
-
-        if plans.is_empty() {
-            if has_current && has_free_marker && char_len <= 420 {
-                has_free_current_card = true;
-            }
-            continue;
-        }
-
-        if plans.len() > 1 || has_non_ai_marker || has_hard_promo {
-            continue;
-        }
-
-        let plan = plans[0];
-        if has_current && !has_soft_nav {
-            candidates.push((plan, 3, char_len));
-        } else if has_current && has_manage {
-            candidates.push((plan, 2, char_len));
-        } else if has_manage
-            && !has_soft_nav
-            && char_len <= 320
-            && final_lower_href.contains("/settings")
-        {
-            candidates.push((plan, 1, char_len));
-        }
-    }
-
-    let effective: Vec<(&'static str, u8, usize)> = if has_free_current_card {
-        candidates.into_iter().filter(|c| c.1 > 1).collect()
-    } else {
-        candidates
-    };
-
-    if effective.is_empty() {
-        let is_logged_in_settings_or_storage = !is_pure_marketing
-            && (pathname.contains("/settings")
-                || pathname.contains("/storage")
-                || pathname.contains("/home"));
-        if is_logged_in_settings_or_storage && has_free_current_card {
-            return Some("inactive".to_string());
-        }
-        return None;
-    }
-
-    let mut sorted = effective;
-    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-    Some(sorted[0].0.to_string())
+    details
 }
 
 /// 从 Google One 页面的 `AF_initDataCallback` 树提取明确订阅方案（跳过多档报价数组与促销数组）
@@ -1520,10 +1419,64 @@ pub async fn probe_membership(
     let client = build_protocol_client(jar, config)?;
     let ua = config.effective_user_agent();
 
+    let mut result = match probe_family(&client, ua, trimmed_email, &checked_at).await {
+        Ok(family) => family,
+        Err(err) if err.is_login_error() || matches!(err, ProtocolError::RateLimited(_)) => {
+            return Err(err);
+        }
+        Err(_) => MembershipProbeResult::family_error(&checked_at, "家庭组页面读取失败"),
+    };
+
+    // 即使家庭组已提供等级，也要查看本人的方案和订阅来源。每个页面仅请求一次。
+    let mut management = google_one::SETTINGS.to_owned();
+    for (home, scene) in [(true, "Google One 主页"), (false, "Google One 管理页")] {
+        let base = if home { google_one::HOME } else { &management };
+        let one_url = build_authuser_url(base, trimmed_email)?;
+        let (url, html) = match fetch_html_page(&client, ua, &one_url, scene).await {
+            Ok((url, 200, html)) if google_one::is_member_page(&url) => (url, html),
+            Ok((_, 429, _)) => {
+                google_one::warn(&mut result, "Google One 请求受限，请稍后重试");
+                break;
+            }
+            Err(err) if err.is_login_error() => return Err(err),
+            _ => {
+                google_one::warn(&mut result, &format!("{scene}读取失败"));
+                continue;
+            }
+        };
+        if google_one::account_mismatch(&url, trimmed_email) {
+            return Err(ProtocolError::AccountMismatch(
+                "Google One 页面账号与目标账号不一致".to_owned(),
+            ));
+        }
+        if home {
+            if let Some(link) = extract_matching_hrefs(&html, &["manage", "membership"])
+                .iter()
+                .find_map(|href| google_one::management_link(&url, href))
+            {
+                management = link;
+            }
+        }
+        parse_google_one_html(&html).apply(&mut result);
+    }
+    Ok(result)
+}
+
+async fn probe_family(
+    client: &reqwest::Client,
+    ua: &str,
+    trimmed_email: &str,
+    checked_at: &str,
+) -> Result<MembershipProbeResult, ProtocolError> {
     // Step 1: GET https://myaccount.google.com/family/details?hl=en&authuser=<email>
     let family_url = build_authuser_url(FAMILY_DETAILS_BASE_URL, trimmed_email)?;
     let (final_family_url, status, family_html) =
-        fetch_html_page(&client, ua, &family_url, "访问 Google 家庭组详情页").await?;
+        fetch_html_page(client, ua, &family_url, "访问 Google 家庭组详情页").await?;
+    if google_one::account_mismatch(&final_family_url, trimmed_email) {
+        return Err(ProtocolError::AccountMismatch(
+            "家庭组页面账号与目标账号不一致".to_owned(),
+        ));
+    }
     if status == 429 {
         return Err(ProtocolError::RateLimited(
             "Google 家庭组页面触发限流（HTTP 429），请稍后重试".to_string(),
@@ -1556,7 +1509,7 @@ pub async fn probe_membership(
             resolve_scoped_family_member_url(&member_links[0], &final_family_url, trimmed_email)
         {
             if let Ok((_, 200, detail_html)) =
-                fetch_html_page(&client, ua, &detail_url, "访问家庭组成员详情页").await
+                fetch_html_page(client, ua, &detail_url, "访问家庭组成员详情页").await
             {
                 let detail_trees = extract_af_init_data_callbacks(&detail_html);
                 for tree in &detail_trees {
@@ -1571,7 +1524,7 @@ pub async fn probe_membership(
     let final_lower_href = final_family_url.as_str().to_ascii_lowercase();
 
     // Step 4: 判定家庭组状态（Layer 1 -> Layer 1.5 -> Layer 2）
-    let mut result = if !members.is_empty() || !member_links.is_empty() {
+    let result = if !members.is_empty() || !member_links.is_empty() {
         let manager_email = members
             .iter()
             .find(|m| m.role == "manager")
@@ -1607,8 +1560,13 @@ pub async fn probe_membership(
             manager_email,
             members,
             membership_plan: plan_hint,
+            membership_expires_on: None,
+            membership_renews_on: None,
+            membership_channel: None,
+            membership_auto_renew: None,
+            conflicts: Default::default(),
             plan_source,
-            checked_at: checked_at.clone(),
+            checked_at: checked_at.to_owned(),
             error: None,
         }
     } else {
@@ -1616,7 +1574,7 @@ pub async fn probe_membership(
         let mut is_pending_invitation = false;
         if let Some(inv_url) = build_pending_invitations_url(&final_family_url, trimmed_email) {
             if let Ok((_, 200, inv_html)) =
-                fetch_html_page(&client, ua, &inv_url, "访问家庭组待处理邀请页").await
+                fetch_html_page(client, ua, &inv_url, "访问家庭组待处理邀请页").await
             {
                 let inv_visible_lower = extract_visible_text_blocks(&inv_html)
                     .join(" ")
@@ -1653,8 +1611,13 @@ pub async fn probe_membership(
                 manager_email: None,
                 members: Vec::new(),
                 membership_plan: None,
+                membership_expires_on: None,
+                membership_renews_on: None,
+                membership_channel: None,
+                membership_auto_renew: None,
+                conflicts: Default::default(),
                 plan_source: None,
-                checked_at: checked_at.clone(),
+                checked_at: checked_at.to_owned(),
                 error: None,
             }
         } else {
@@ -1672,43 +1635,23 @@ pub async fn probe_membership(
                     manager_email: None,
                     members: Vec::new(),
                     membership_plan: None,
+                    membership_expires_on: None,
+                    membership_renews_on: None,
+                    membership_channel: None,
+                    membership_auto_renew: None,
+                    conflicts: Default::default(),
                     plan_source: None,
-                    checked_at: checked_at.clone(),
+                    checked_at: checked_at.to_owned(),
                     error: None,
                 }
             } else {
-                MembershipProbeResult {
-                    family_status: "error".to_string(),
-                    family_role: None,
-                    family_member_count: None,
-                    manager_email: None,
-                    members: Vec::new(),
-                    membership_plan: None,
-                    plan_source: None,
-                    checked_at: checked_at.clone(),
-                    error: Some("未能从 Google 家庭组页面识别明确的家庭组状态".to_string()),
-                }
+                MembershipProbeResult::family_error(
+                    checked_at,
+                    "未能从 Google 家庭组页面识别明确的家庭组状态",
+                )
             }
         }
     };
-
-    // Step 5: 若尚未拿到明确付费档位（ultra / ultra_lite / pro），补充探测 Google One 设置页
-    let has_paid_plan = matches!(
-        result.membership_plan.as_deref(),
-        Some("ultra" | "ultra_lite" | "pro")
-    );
-    if !has_paid_plan {
-        if let Ok(one_url) = build_authuser_url(GOOGLE_ONE_SETTINGS_BASE_URL, trimmed_email) {
-            if let Ok((final_one_url, 200, one_html)) =
-                fetch_html_page(&client, ua, &one_url, "访问 Google One 设置页").await
-            {
-                if let Some(plan) = parse_google_one_plan_from_html(&one_html, &final_one_url) {
-                    result.membership_plan = Some(plan);
-                    result.plan_source = Some("google_one".to_string());
-                }
-            }
-        }
-    }
 
     Ok(result)
 }

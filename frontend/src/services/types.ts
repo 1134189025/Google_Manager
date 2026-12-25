@@ -841,6 +841,10 @@ export interface AccountProbe {
   browserLoginCheckedAt: string | null;
   antigravityPreflightStatus: string | null;
   membershipPlan: string | null;
+  membershipChannel: 'apple_app_store' | 'google_play' | 'google_one' | null;
+  membershipAutoRenew: boolean | null;
+  membershipExpiresOn: string | null;
+  membershipRenewsOn: string | null;
   familyRole: string | null;
   familyMemberCount: number | null;
   membershipCheckedAt: string | null;
@@ -1020,6 +1024,8 @@ export interface AccountProbeOptions {
 }
 
 export interface AccountProbeRunResult {
+  /** 本次是否提交了会员快照（不含仅家庭组更新）；旧版后端不返回此字段。 */
+  membershipRefreshed?: boolean;
   probe: AccountProbe;
   account: Account;
   statusSynced: boolean;

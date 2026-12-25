@@ -5,8 +5,9 @@
 //!   零额外窗口闪烁、不启动第二个浏览器进程
 //! - 通过 `TabGuard` 在成功、报错或超时路径均显式调用 `Target.closeTarget` 清理临时标签页
 //! - 完整采集 `myaccount.google.com/family/details`（Layer 1 `AF_initDataCallback` 树解析 + Layer 1.5 待确认邀请 + Layer 2 solo 判定）
-//! - 当家庭组页未识别到明确付费套餐时，在同一后台标签页补充探测 `one.google.com/settings`，
-//!   并严格限定在当前方案上下文区域匹配，避免把页面推销升级广告误判为已订阅
+//! - 在同一后台标签页读取 Google One 主页的当前方案与管理页的订阅信息，复用纯协议入口的解析规则
+
+pub(crate) mod google_one;
 
 use std::time::{Duration, Instant};
 
@@ -48,9 +49,36 @@ pub struct MembershipProbeResult {
     pub manager_email: Option<String>,
     pub members: Vec<FamilyMemberInfo>,
     pub membership_plan: Option<String>, // 映射到本应用四档："ultra" | "ultra_lite" | "pro" | "inactive"
-    pub plan_source: Option<String>,     // "family_details" | "google_one"
+    pub membership_expires_on: Option<String>, // 按页面日历日保留 YYYY-MM-DD
+    pub membership_renews_on: Option<String>,
+    pub membership_channel: Option<String>,
+    pub membership_auto_renew: Option<bool>,
+    #[serde(skip)]
+    pub(crate) conflicts: google_one::Conflicts,
+    pub plan_source: Option<String>, // "family_details" | "google_one" | "google_one_card"
     pub checked_at: String,
     pub error: Option<String>,
+}
+
+impl MembershipProbeResult {
+    pub(crate) fn family_error(checked_at: &str, message: &str) -> Self {
+        Self {
+            family_status: "error".to_owned(),
+            family_role: None,
+            family_member_count: None,
+            manager_email: None,
+            members: Vec::new(),
+            membership_plan: None,
+            membership_expires_on: None,
+            membership_renews_on: None,
+            membership_channel: None,
+            membership_auto_renew: None,
+            conflicts: Default::default(),
+            plan_source: None,
+            checked_at: checked_at.to_owned(),
+            error: Some(message.to_owned()),
+        }
+    }
 }
 
 /// 临时后台标签页清理守卫：
@@ -173,116 +201,124 @@ async fn run_probe_in_tab(
     let _ = tab_cdp.send("Page.enable", json!({})).await;
     let _ = tab_cdp.send("Runtime.enable", json!({})).await;
 
-    // 1) 等待 /family/details 完成重定向与文档初始化，再执行抗导航销毁的多层家庭组采集脚本
-    wait_for_tab_page_ready(&tab_cdp, FAMILY_EXPECTED_HOSTS, FAMILY_READY_WAIT)
-        .await
-        .map_err(|e| format!("等待 Google 家庭组页面就绪失败: {}", e))?;
+    // 家庭页内容缺失时仍可读取本人的 Google One；未登录或账号不符时则停止。
     let family_js = build_family_group_probe_js(target_email)?;
-    let family_val = eval_probe_js_with_retry(
-        &tab_cdp,
-        FAMILY_EXPECTED_HOSTS,
-        &family_js,
-        FAMILY_EVAL_TIMEOUT,
-        4,
-    )
-    .await
-    .map_err(|e| format!("采集 Google 家庭组页面失败: {}", e))?;
-
-    let mut result = parse_family_probe_payload(&family_val, target_email, checked_at);
+    let family_page = async {
+        wait_for_tab_page_ready(&tab_cdp, FAMILY_EXPECTED_HOSTS, FAMILY_READY_WAIT).await?;
+        eval_probe_js_with_retry(
+            &tab_cdp,
+            FAMILY_EXPECTED_HOSTS,
+            &family_js,
+            FAMILY_EVAL_TIMEOUT,
+            4,
+        )
+        .await
+    }
+    .await;
+    let mut result = match family_page {
+        Ok(payload) => {
+            let url = payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(|s| url::Url::parse(s).ok());
+            if url.is_some_and(|u| google_one::account_mismatch(&u, target_email)) {
+                return Err("家庭组页面账号与目标账号不一致".to_owned());
+            }
+            parse_family_probe_payload(&payload, target_email, checked_at)
+        }
+        Err(_) if !tab_cdp.is_closed() => {
+            MembershipProbeResult::family_error(checked_at, "家庭组页面读取失败")
+        }
+        Err(_) => return Err("家庭组检测标签页已关闭".to_owned()),
+    };
 
     // 若未登录，无需继续探测 Google One
     if result.family_status == "not_logged_in" {
         return Ok(result);
     }
 
-    // 2) 若从 /family/details 尚未识别到明确的付费套餐，在同一后台标签页补充探测 Google One 设置页
-    if result.membership_plan.is_none() {
-        if let Ok(one_url) =
-            build_authuser_url("https://one.google.com/settings", target_email)
-        {
-            match tab_cdp
-                .send_with_timeout(
-                    "Page.navigate",
-                    json!({ "url": one_url }),
-                    Duration::from_secs(8),
-                )
-                .await
+    // 即使已找到家庭共享等级，也需要本人的到期日和渠道。两次导航均复用当前临时标签页。
+    let mut management = google_one::SETTINGS.to_owned();
+    for (home, scene) in [(true, "Google One 主页"), (false, "Google One 管理页")] {
+        let base = if home { google_one::HOME } else { &management };
+        let one_url = build_authuser_url(base, target_email)?;
+        let page = match read_google_one_page(&tab_cdp, &one_url).await {
+            Ok(page) => page,
+            Err(_) => {
+                google_one::warn(&mut result, &format!("{scene}加载失败"));
+                if tab_cdp.is_closed() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let href = page.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+        if is_google_interactive_signin(href) {
+            google_one::warn(&mut result, "Google One 页面未登录，请重新登录");
+            break;
+        }
+        let Some(url) = url::Url::parse(href)
+            .ok()
+            .filter(google_one::is_member_page)
+        else {
+            google_one::warn(&mut result, &format!("{scene}未进入会员页面"));
+            continue;
+        };
+        if google_one::account_mismatch(&url, target_email) {
+            return Err("Google One 页面账号与目标账号不一致".to_string());
+        }
+        if home {
+            if let Some(link) = page
+                .get("links")
+                .and_then(|v| v.as_array())
+                .and_then(|links| {
+                    links
+                        .iter()
+                        .find_map(|v| google_one::management_link(&url, v.as_str()?))
+                })
             {
-                Ok(nav_res) => {
-                    let nav_err = nav_res
-                        .get("errorText")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(err_text) = nav_err {
-                        if result.error.is_none() {
-                            result.error =
-                                Some(format!("跳转 Google One 设置页失败: {}", err_text));
-                        }
-                    } else {
-                        sleep(GOOGLE_ONE_NAV_SETTLE_WAIT).await;
-                        match wait_for_tab_page_ready(
-                            &tab_cdp,
-                            GOOGLE_ONE_EXPECTED_HOSTS,
-                            GOOGLE_ONE_READY_WAIT,
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                match eval_probe_js_with_retry(
-                                    &tab_cdp,
-                                    GOOGLE_ONE_EXPECTED_HOSTS,
-                                    GOOGLE_ONE_PLAN_PROBE_JS,
-                                    GOOGLE_ONE_EVAL_TIMEOUT,
-                                    3,
-                                )
-                                .await
-                                {
-                                    Ok(one_val) => {
-                                        if one_val
-                                            .get("not_logged_in")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
-                                        {
-                                            if result.error.is_none() {
-                                                result.error = Some(
-                                                    "Google One 页面未登录，无法探测会员套餐".to_string(),
-                                                );
-                                            }
-                                        } else if let Some(plan) = parse_google_one_plan(&one_val) {
-                                            result.membership_plan = Some(plan);
-                                            result.plan_source = Some("google_one".to_string());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if result.error.is_none() {
-                                            result.error = Some(format!(
-                                                "采集 Google One 设置页失败: {}",
-                                                e
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if result.error.is_none() {
-                                    result.error =
-                                        Some(format!("等待 Google One 设置页就绪失败: {}", e));
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    if result.error.is_none() {
-                        result.error = Some(format!("跳转 Google One 设置页失败: {}", e));
-                    }
-                }
+                management = link;
             }
         }
+        let text = page
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        google_one::parse(text).apply(&mut result);
     }
 
     Ok(result)
+}
+
+async fn read_google_one_page(tab: &CdpClient, url: &str) -> Result<serde_json::Value, String> {
+    let nav = tab
+        .send_with_timeout(
+            "Page.navigate",
+            json!({ "url": url }),
+            Duration::from_secs(8),
+        )
+        .await?;
+    if nav
+        .get("errorText")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err("导航失败".to_owned());
+    }
+    sleep(GOOGLE_ONE_NAV_SETTLE_WAIT).await;
+    let href =
+        wait_for_tab_page_ready(tab, GOOGLE_ONE_EXPECTED_HOSTS, GOOGLE_ONE_READY_WAIT).await?;
+    if is_google_interactive_signin(&href) {
+        return Ok(json!({ "url": href }));
+    }
+    eval_probe_js_with_retry(
+        tab,
+        GOOGLE_ONE_EXPECTED_HOSTS,
+        GOOGLE_ONE_PAGE_JS,
+        GOOGLE_ONE_EVAL_TIMEOUT,
+        3,
+    )
+    .await
 }
 
 fn is_transient_eval_context_err(err: &str) -> bool {
@@ -1065,319 +1101,33 @@ const FAMILY_GROUP_PROBE_JS: &str = r##"(async () => {
   };
 })()"##;
 
-/// Google One 设置页补充探测脚本：
-/// 仅在包含当前方案上下文标记的区域（current plan / your plan / 当前方案 / 已订阅 / manage 等）中匹配，
-/// 严格过滤页面底部的升级/推销广告卡片与混合容器，宁可返回 null 也绝不误判已订阅。
-const GOOGLE_ONE_PLAN_PROBE_JS: &str = r##"(async () => {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  function isAccountsGoogleHost(host) {
-    const h = String(host || '').toLowerCase();
-    if (h === 'accounts.google.com') return true;
-    if (!h.startsWith('accounts.google.')) return false;
-    const suffix = h.slice('accounts.google.'.length);
-    return /^[a-z]{2}$/.test(suffix) || /^(?:co|com)\.[a-z]{2}$/.test(suffix);
+/// 只读取当前页面渲染的文字与站内导航，不触发“续订”“取消”等交互。
+const GOOGLE_ONE_PAGE_JS: &str = r##"(async () => {
+  // 两页共用侧栏及到期横幅。主页等当前套餐，管理页等渠道或账期详情；
+  // 就绪后再等两次采样，避免错过稍后注入的档位后缀、管理链接或付款说明。
+  const homeCard = /(?:current plan|active plan|your plan|当前(?:的)?(?:方案|套餐|计划)|目前(?:的)?(?:方案|訂閱|計劃))\s*[:：]?\s*(?:is\s+)?(?:(?:google\s*(?:one\s*)?)?ai\s*(?:ultra|pro|premium|超[级級]版|[进進][阶階]版|[专專][业業]版)|free\b|no-?cost\b|免[费費])/i;
+  const billing = /(?:manage your (?:plan|membership|subscription)|purchased|subscribed|billed|通过|透過|在|前往|由)[^\n.。]{0,65}\s*(?:apple\s+app\s+store|app\s+store|google\s+play|苹果应用商店|蘋果應用商店)|(?:next (?:billing|payment|renewal)|下次(?:续费|续订|續訂|付款|扣款))\s*(?:date|日期)?\s*[:：]?\s*(?:[a-z]{3,9}\s+)?\d/i;
+  const deadline = Date.now() + 3000;
+  let previous = '';
+  let stable = 0;
+  for (let i = 0; ; i++) {
+    const url = String(location.href);
+    if (location.origin !== 'https://one.google.com') return { url };
+    const path = (location.pathname || url.slice(location.origin.length))
+      .split(/[?#]/, 1)[0].replace(/^\/u\/\d+(?=\/|$)/, '').replace(/\/+$/, '');
+    const isHome = !path || path === '/home';
+    const text = (document.body?.innerText || '').slice(0, 131072);
+    const links = Array.from(document.querySelectorAll('a[href], [data-href]'))
+      .map(el => el.href || el.getAttribute('data-href') || '')
+      .filter(link => /manage|membership/i.test(link))
+      .slice(0, 24);
+    const ready = isHome ? homeCard.test(text) : billing.test(text);
+    const snapshot = ready ? [url, text, ...links].join('\n') : '';
+    stable = ready && snapshot === previous ? stable + 1 : 0;
+    if (stable >= 2 || i >= 15 || Date.now() >= deadline) return { url, text, links };
+    previous = snapshot;
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
-
-  function isPassiveAuthHop(href) {
-    try {
-      const u = new URL(String(href || ''));
-      if (u.protocol !== 'https:' || u.port) return false;
-      const host = u.hostname.toLowerCase();
-      if (!isAccountsGoogleHost(host) && host !== 'accounts.youtube.com') return false;
-      const p = u.pathname.toLowerCase();
-      if (p.includes('checkcookie') || p.includes('setsid') || p.includes('rotatecookies')
-          || p.includes('setosid') || p.includes('postmessagerelay')) {
-        return true;
-      }
-      if (p.includes('servicelogin')) {
-        for (const [k, v] of u.searchParams.entries()) {
-          if (k.toLowerCase() === 'passive') {
-            const vt = String(v || '').trim();
-            if (vt.toLowerCase() === 'true' || (/^\d+$/.test(vt) && /[1-9]/.test(vt))) return true;
-          }
-        }
-      }
-      return false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function isInteractiveSignIn(href) {
-    if (isPassiveAuthHop(href)) return false;
-    try {
-      const u = new URL(String(href || ''));
-      if (u.protocol !== 'https:' || u.port) return false;
-      if (!isAccountsGoogleHost(u.hostname)) return false;
-      const p = u.pathname.toLowerCase();
-      return p.includes('/v3/signin') || p.includes('/servicelogin')
-        || p.includes('/interactive/') || p.includes('/signin')
-        || p.includes('/accountchooser') || p.includes('/interactivelogin');
-    } catch (_) {
-      return false;
-    }
-  }
-
-  for (let i = 0; i < 6; i++) {
-    const curHref = String(window.location.href || '');
-    if (isPassiveAuthHop(curHref)) {
-      await sleep(400);
-      continue;
-    }
-    break;
-  }
-
-  const href = String(window.location.href || '');
-  const lowerHref = href.toLowerCase();
-  if (isInteractiveSignIn(href)) {
-    return { not_logged_in: true, plan: null };
-  }
-
-  let pathname = '';
-  try {
-    pathname = new URL(href).pathname.toLowerCase();
-  } catch (_) {}
-
-  function isVisible(el) {
-    if (!el) return false;
-    const st = window.getComputedStyle(el);
-    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) {
-      return false;
-    }
-    const r = el.getBoundingClientRect();
-    return r.width > 10 && r.height > 10;
-  }
-
-  const CURRENT_MARKERS = [
-    'current plan',
-    'your plan',
-    'your current plan',
-    'active plan',
-    '当前方案',
-    '当前套餐',
-    '您的方案',
-    '已订阅',
-    '已訂閱',
-    '目前方案',
-    '目前的方案',
-    '目前的訂閱',
-    '目前計劃'
-  ];
-
-  const MANAGE_MARKERS = [
-    'manage',
-    'manage membership',
-    'active member',
-    'member since',
-    'renews',
-    'next billing',
-    'cancel membership',
-    '管理',
-    '管理方案',
-    '活跃',
-    '有效',
-    '续订',
-    '取消会员',
-    '續訂',
-    '取消會員'
-  ];
-
-  // 使用精准拉新/促销短语，严禁放入宽泛词「订阅 / 訂閱 / 升级 / 升級 / 获取」误杀「已订阅 / 管理订阅 / 取消订阅」
-  const HARD_PROMO_MARKERS = [
-    'upgrade to',
-    'upgrade now',
-    'try google ai',
-    'get offer',
-    'start trial',
-    'free trial',
-    'get started',
-    'buy now',
-    'get plan',
-    'subscribe now',
-    'subscribe to',
-    '立即升级',
-    '升级到',
-    '升级至',
-    '立即升級',
-    '升級到',
-    '升級至',
-    '免费试用',
-    '免費試用',
-    '立即购买',
-    '立即購買',
-    '立即订阅',
-    '立即訂閱',
-    '订阅即可',
-    '訂閱即可',
-    '获取方案',
-    '取得方案'
-  ];
-
-  const SOFT_NAV_MARKERS = [
-    'switch plan',
-    'explore plans',
-    'choose plan',
-    'learn more',
-    '查看方案',
-    '选择方案',
-    '選擇方案',
-    '了解更多'
-  ];
-
-  // 使用精确短语与词边界正则，避免把付费卡片中的 "0/2 TB used"、"Free up space"、"basic/standard" 说明文字误杀
-  const FREE_MARKER_PATTERNS = [
-    /\b15\s*gb\b/i,
-    /\bfree\s+plan\b/i,
-    /\bfree\s+tier\b/i,
-    /\bno-?cost\b/i,
-    /免费方案|免费版|免費方案|免費版/,
-    /^\s*free\s*$/im,
-    /\b0(?:\.\d+)?\s*(?:mb|gb|tb)?\s*\/\s*15\s*gb\b/i
-  ];
-
-  const NON_AI_PLAN_PATTERNS = [
-    /\b15\s*gb\b/i,
-    /\b100\s*gb\b/i,
-    /\b200\s*gb\b/i,
-    /\bbasic\s*(?:\(\s*100\s*gb\s*\)|plan|tier|100\s*gb)\b/i,
-    /\bstandard\s*(?:\(\s*200\s*gb\s*\)|plan|tier|200\s*gb)\b/i,
-    /\bfree\s+plan\b/i,
-    /\bfree\s+tier\b/i,
-    /基础方案|基本方案|标准方案|基礎方案|標準方案|免费方案|免費方案/
-  ];
-
-  function matchesAnyPattern(text, patterns) {
-    return patterns.some((re) => re.test(text));
-  }
-
-  const bodyLower = ((document.body && document.body.innerText) ? String(document.body.innerText) : '').toLowerCase();
-  const isPureMarketingPath = pathname.includes('/about') || pathname.includes('/getstarted');
-  if (isPureMarketingPath) {
-    const pageHasCurrentOrManage = CURRENT_MARKERS.some((m) => bodyLower.includes(m))
-      || MANAGE_MARKERS.some((m) => bodyLower.includes(m));
-    if (!pageHasCurrentOrManage) {
-      return { not_logged_in: false, plan: null };
-    }
-  }
-
-  function detectPlansInBlock(textLower) {
-    const matched = [];
-    if (textLower.includes('google ai ultra lite') || textLower.includes('google ai ultra-lite') || textLower.includes('ai ultra lite')) {
-      matched.push('ultra_lite');
-    }
-    // 排除 ultra lite 命中后再判断 ultra，避免重复误报两个套餐
-    const withoutUltraLite = textLower
-      .replace(/google ai ultra[\s-]*lite/g, '')
-      .replace(/ai ultra[\s-]*lite/g, '');
-    if (withoutUltraLite.includes('google ai ultra')
-        || withoutUltraLite.includes('ai 超级版')
-        || withoutUltraLite.includes('ai 超級版')) {
-      matched.push('ultra');
-    }
-    if (textLower.includes('google ai pro')
-        || textLower.includes('ai premium')
-        || textLower.includes('google one ai 進階版')
-        || textLower.includes('google ai 專業版')
-        || textLower.includes('ai 进阶版')
-        || textLower.includes('ai 進階版')) {
-      matched.push('pro');
-    }
-    return matched;
-  }
-
-  function isSplitMultiPlanContainer(container) {
-    if (!container || container.tagName !== 'DIV') return false;
-    const directChildren = Array.from(container.children || []).filter((child) => isVisible(child));
-    if (directChildren.length < 2) return false;
-    let hasCurrentOnlyChild = false;
-    let hasPlanOnlyChild = false;
-    for (const child of directChildren) {
-      const cText = (child.innerText || '').trim().toLowerCase();
-      if (!cText) continue;
-      const cHasCurrent = CURRENT_MARKERS.some((m) => cText.includes(m));
-      const cPlans = detectPlansInBlock(cText);
-      if (cHasCurrent && cPlans.length === 0) {
-        hasCurrentOnlyChild = true;
-      } else if (!cHasCurrent && cPlans.length > 0) {
-        hasPlanOnlyChild = true;
-      }
-    }
-    return hasCurrentOnlyChild && hasPlanOnlyChild;
-  }
-
-  // 只扫描语义块与不含子 section/article 的紧凑 div，彻底避免宽泛祖先容器打包免费卡与推广卡
-  const semanticBlocks = Array.from(document.querySelectorAll('section, article, [role="region"], [role="listitem"], [role="article"]'));
-  const compactDivs = Array.from(document.querySelectorAll('div')).filter((el) => {
-    if (el.querySelector('section, article')) return false;
-    const len = (el.innerText || '').trim().length;
-    return len >= 12 && len <= 420;
-  });
-  const blockSet = new Set([...semanticBlocks, ...compactDivs]);
-  const blocks = Array.from(blockSet);
-
-  const candidates = [];
-  let hasFreeCurrentCard = false;
-
-  for (const el of blocks) {
-    if (!isVisible(el)) continue;
-    const raw = (el.innerText || '').trim();
-    if (raw.length < 12 || raw.length > 900) continue;
-    const lower = raw.toLowerCase();
-
-    const plans = detectPlansInBlock(lower);
-    const hasCurrent = CURRENT_MARKERS.some((m) => lower.includes(m));
-    const hasManage = MANAGE_MARKERS.some((m) => lower.includes(m));
-    const hasHardPromo = HARD_PROMO_MARKERS.some((m) => lower.includes(m));
-    const hasSoftNav = SOFT_NAV_MARKERS.some((m) => lower.includes(m));
-    const hasFreeMarker = matchesAnyPattern(lower, FREE_MARKER_PATTERNS);
-    const hasNonAiPlanMarker = matchesAnyPattern(lower, NON_AI_PLAN_PATTERNS);
-
-    // 检测当前免费方案卡片（无付费套餐名，含当前方案标记与免费存储标记）
-    if (plans.length === 0) {
-      if (hasCurrent && hasFreeMarker && raw.length <= 420) {
-        hasFreeCurrentCard = true;
-      }
-      continue;
-    }
-
-    // 排除同时出现多个不同方案名、混合非 AI 存储档标记，或将当前方案与 AI 方案分裂在不同兄弟子树的父容器
-    if (plans.length > 1 || hasNonAiPlanMarker || isSplitMultiPlanContainer(el)) {
-      continue;
-    }
-
-    // 命中纯拉新推销词绝不采信
-    if (hasHardPromo) {
-      continue;
-    }
-
-    const plan = plans[0];
-
-    if (hasCurrent && !hasSoftNav) {
-      candidates.push({ plan, score: 3, len: raw.length });
-    } else if (hasCurrent && hasManage) {
-      candidates.push({ plan, score: 2, len: raw.length });
-    } else if (hasManage && !hasSoftNav && raw.length <= 320 && lowerHref.includes('/settings')) {
-      candidates.push({ plan, score: 1, len: raw.length });
-    }
-  }
-
-  const effectiveCandidates = hasFreeCurrentCard
-    ? candidates.filter((c) => c.score > 1)
-    : candidates;
-
-  if (effectiveCandidates.length === 0) {
-    const isLoggedInSettingsOrStorage = !isPureMarketingPath
-      && (pathname.includes('/settings') || pathname.includes('/storage') || pathname.includes('/home'));
-    if (isLoggedInSettingsOrStorage && hasFreeCurrentCard) {
-      return { not_logged_in: false, plan: 'inactive' };
-    }
-    return { not_logged_in: false, plan: null };
-  }
-
-  // 优先取置信度最高、上下文块最紧凑（更贴近当前方案卡片）的结果
-  effectiveCandidates.sort((a, b) => (b.score - a.score) || (a.len - b.len));
-  return { not_logged_in: false, plan: effectiveCandidates[0].plan };
 })()"##;
 
 fn parse_family_probe_payload(
@@ -1489,23 +1239,15 @@ fn parse_family_probe_payload(
         manager_email,
         members,
         membership_plan,
+        membership_expires_on: None,
+        membership_renews_on: None,
+        membership_channel: None,
+        membership_auto_renew: None,
+        conflicts: Default::default(),
         plan_source,
         checked_at: checked_at.to_string(),
         error,
     }
-}
-
-fn parse_google_one_plan(val: &serde_json::Value) -> Option<String> {
-    if val
-        .get("not_logged_in")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    val.get("plan")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_plan_str)
 }
 
 fn normalize_role_str(raw: &str) -> String {

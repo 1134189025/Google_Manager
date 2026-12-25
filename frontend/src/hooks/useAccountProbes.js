@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import api from '../services/api';
+import { formatMembershipPlanLabel, hasMembershipData } from '../utils/accountProbeUtils';
 
 const DEFAULT_SETTINGS = {
     autoSyncStatus: true,
@@ -35,14 +36,72 @@ function stripErrorCodePrefix(text) {
     return String(text || '').replace(/^[A-Z0-9_]+:/, '').trim();
 }
 
+const MEMBERSHIP_FIELDS = [
+    'membershipPlan', 'membershipChannel', 'membershipAutoRenew', 'membershipExpiresOn', 'membershipRenewsOn',
+];
+
+function membershipChanged(next, prev) {
+    return MEMBERSHIP_FIELDS.some(key => (next?.[key] ?? null) !== (prev?.[key] ?? null));
+}
+
+// Date.parse 统一时区，但只精确到毫秒；Rust RFC3339 还可能携带微秒、纳秒。
+function compareMembershipTime(next, prev) {
+    const a = next?.membershipCheckedAt;
+    const b = prev?.membershipCheckedAt;
+    if (a === b) return 0;
+    const msA = Date.parse(a);
+    const msB = Date.parse(b);
+    if (!Number.isFinite(msA)) return Number.isFinite(msB) ? -1 : 0;
+    if (!Number.isFinite(msB)) return 1;
+    const fraction = value => Number((value.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0'));
+    return msA - msB || fraction(a) - fraction(b);
+}
+
+function membershipSource(source) {
+    return /^(membership_probe|protocol_membership|membership_scan)$/i.test(source || '');
+}
+
+function canReplaceMembership(next, current, atStart = current) {
+    if (!current) return true;
+    if (!hasMembershipData(next) && hasMembershipData(current)) return false;
+    const order = compareMembershipTime(next, current);
+    if (order !== 0) return order > 0;
+    return !membershipChanged(current, atStart) || !membershipChanged(next, current);
+}
+
+// 只保留较新的会员快照及其推断等级，家庭组、额度、手动锁等仍按各自的更新处理。
+function mergeProbe(next, current, acceptMembership = canReplaceMembership(next, current)) {
+    if (!current || !next || acceptMembership) return next;
+    const merged = { ...next, membershipCheckedAt: current.membershipCheckedAt };
+    for (const key of MEMBERSHIP_FIELDS) merged[key] = current[key];
+    if (!next.entitlementSource || membershipSource(next.entitlementSource)) {
+        merged.detectedStatus = current.detectedStatus;
+        merged.entitlementSource = current.entitlementSource;
+    }
+    return merged;
+}
+
+function accountEmail(account) {
+    return account?.email?.trim().toLowerCase();
+}
+
+function probeScope(options) {
+    return String(options?.scope || 'all').trim().toLowerCase() || 'all';
+}
+
+function checksMembership(scope) {
+    return scope === 'all' || scope === 'membership';
+}
+
 /**
  * 综合评估单次 probeAccount 结果：区分全部成功、部分失败与全部失败，
  * 避免后端返回 Ok(AccountProbeRunResult) 但实际探测出错时误报绿色成功。
  */
-function analyzeProbeOutcome(data, options = {}, prevProbe = null) {
-    const scope = String(options?.scope || 'all').trim().toLowerCase();
-    const runAgy = scope === '' || scope === 'all' || scope === 'antigravity';
-    const runColab = scope === '' || scope === 'all' || scope === 'colab';
+function analyzeProbeOutcome(data, options = {}, prevProbe = null, current = prevProbe) {
+    const scope = probeScope(options);
+    const runAgy = scope === 'all' || scope === 'antigravity';
+    const runColab = scope === 'all' || scope === 'colab';
+    const runMembership = checksMembership(scope);
     const probe = data?.probe || {};
     const rawWarnings = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
     const colabSkippedWarn = rawWarnings.find(w => w.startsWith('COLAB_OAUTH_REQUIRED:'));
@@ -89,7 +148,29 @@ function analyzeProbeOutcome(data, options = {}, prevProbe = null) {
         }
     }
 
-    const errors = [agyErrorMsg, colabErrorMsg].filter(Boolean);
+    let membershipSucceeded = false;
+    let membershipError = '';
+    if (runMembership) {
+        const warnings = actionableWarnings.filter(w => scope === 'membership' || /会员|家庭组|Google One/i.test(w));
+        // 旧接口也会在失败时带回历史快照。仅家庭组异常或已取得部分订阅信息不否定会员更新。
+        const failure = warnings.find(w => !/已获取部分订阅信息/.test(w)
+            && (!w.includes('家庭组') || /保留上次|仅获取到家庭组|家庭组\/会员纯协议探测失败|会员检测失败|无法执行/.test(w)));
+        // 与点击时的快照比较刷新证据；等待期间列表可能已先收到同一份结果。
+        const refreshed = data.membershipRefreshed ?? (!failure && Number.isFinite(Date.parse(probe.membershipCheckedAt))
+            && (compareMembershipTime(probe, prevProbe) > 0 || membershipChanged(probe, prevProbe)));
+        membershipSucceeded = refreshed === true && hasMembershipData(probe)
+            && canReplaceMembership(probe, current, prevProbe);
+        const warning = failure || warnings[0];
+        if (warning) {
+            membershipError = stripErrorCodePrefix(warning);
+        } else if (!membershipSucceeded) {
+            membershipError = '本次未获取到新的 Google One 会员信息';
+        } else if (membershipSucceeded && !formatMembershipPlanLabel(probe.membershipPlan)) {
+            membershipError = '本次未识别到 Google One 会员等级';
+        }
+    }
+
+    const errors = [agyErrorMsg, colabErrorMsg, membershipError].filter(Boolean);
     if (errors.length === 0 && actionableWarnings.length > 0) {
         errors.push(stripErrorCodePrefix(actionableWarnings[0]));
     }
@@ -111,10 +192,11 @@ function analyzeProbeOutcome(data, options = {}, prevProbe = null) {
         errors.push(stripErrorCodePrefix(probe.antigravityMessage || probe.lastError || '未获取到有效检测结果'));
     }
 
-    const anySucceeded = agySucceeded || colabSucceeded;
-    const colabSkippedOnly = colabSkipped && !anySucceeded && !agyFailed && !colabFailed && !agyUnknownWithoutSuccess;
+    const anySucceeded = agySucceeded || colabSucceeded || membershipSucceeded;
+    const colabSkippedOnly = colabSkipped && !anySucceeded && !agyFailed && !colabFailed && !agyUnknownWithoutSuccess && !membershipError;
     const anyFailed = agyFailed
         || colabFailed
+        || Boolean(membershipError)
         || agyUnknownWithoutSuccess
         || agyStaleWithStaleColab
         || (!anySucceeded && actionableWarnings.length > 0);
@@ -123,6 +205,7 @@ function analyzeProbeOutcome(data, options = {}, prevProbe = null) {
 
     return {
         anySucceeded,
+        membershipSucceeded: runMembership ? membershipSucceeded : undefined,
         anyFailed,
         allFailed,
         warnOnly,
@@ -167,7 +250,12 @@ export default function useAccountProbes({
     const settingsRef = useRef(settings);
     settingsRef.current = settings;
     const probesRef = useRef(probesById);
-    probesRef.current = probesById;
+    // 异步响应可能在同一轮渲染前连续到达，提交时同步更新比较基准。
+    const publishProbes = useCallback(map => {
+        probesRef.current = map;
+        setProbesById(map);
+    }, []);
+    const identitiesRef = useRef(new Map());
     const accountsRef = useRef(accounts);
     accountsRef.current = accounts;
     const onAccountSyncedRef = useRef(onAccountSynced);
@@ -177,17 +265,27 @@ export default function useAccountProbes({
 
     const refreshProbes = useCallback(async () => {
         if (typeof api?.getAccountProbes !== 'function') return;
+        const atStart = probesRef.current;
+        const identities = identitiesRef.current;
         const res = await api.getAccountProbes();
         if (res?.success && Array.isArray(res.data)) {
+            const current = probesRef.current;
             const map = {};
             for (const item of res.data) {
-                if (item && item.accountId != null) {
-                    map[item.accountId] = item;
-                }
+                const id = item?.accountId;
+                if (!identities.has(id) || !identitiesRef.current.has(id)
+                    || identities.get(id) !== identitiesRef.current.get(id)) continue;
+                if (atStart[id] && !current[id]) continue;
+                const accept = canReplaceMembership(item, current[id], atStart[id] ?? null);
+                map[id] = mergeProbe(item, current[id], accept);
             }
-            setProbesById(map);
+            // 列表缺行表示删除，但不覆盖请求发出后才收到的更新。
+            for (const [id, probe] of Object.entries(current)) {
+                if (!map[id] && probe !== atStart[id]) map[id] = probe;
+            }
+            publishProbes(map);
         }
-    }, []);
+    }, [publishProbes]);
 
     const refreshSettings = useCallback(async () => {
         if (typeof api?.getAccountProbeSettings !== 'function') return;
@@ -197,6 +295,19 @@ export default function useAccountProbes({
         }
     }, []);
 
+    // 删除或换邮箱后，在下一帧展示前解除旧快照与账号 ID 的关联。
+    useLayoutEffect(() => {
+        const identities = new Map(accounts.map(account => [account.id, accountEmail(account)]));
+        let retained;
+        for (const [id, email] of identitiesRef.current) {
+            if (identities.has(id) && identities.get(id) === email) continue;
+            retained ??= { ...probesRef.current };
+            delete retained[id];
+        }
+        identitiesRef.current = identities;
+        if (retained) publishProbes(retained);
+    }, [accounts, publishProbes]);
+
     useEffect(() => {
         refreshProbes();
     }, [refreshProbes, probeVersion, accounts.length]);
@@ -205,10 +316,13 @@ export default function useAccountProbes({
         refreshSettings();
     }, [refreshSettings]);
 
-    const upsertProbe = useCallback((probe) => {
-        if (!probe || probe.accountId == null) return;
-        setProbesById(prev => ({ ...prev, [probe.accountId]: probe }));
-    }, []);
+    const upsertProbe = useCallback((probe, acceptMembership) => {
+        if (!probe || !identitiesRef.current.has(probe.accountId)) return;
+        const current = probesRef.current;
+        const merged = mergeProbe(probe, current[probe.accountId], acceptMembership);
+        publishProbes({ ...current, [probe.accountId]: merged });
+        return merged;
+    }, [publishProbes]);
 
     const setRowProbing = useCallback((accountId, active) => {
         setProbingIds(prev => {
@@ -228,16 +342,37 @@ export default function useAccountProbes({
             return { success: false, message: '当前环境不支持账号自动探测' };
         }
         setRowProbing(accountId, true);
-        const prevProbe = probesRef.current?.[accountId] || null;
+        const prevProbe = probesRef.current[accountId] || null;
+        const identities = identitiesRef.current;
+        const email = identities.get(accountId);
         try {
             const res = await api.probeAccount(accountId, options);
             if (res?.success && res.data) {
-                if (res.data.probe) upsertProbe(res.data.probe);
-                if (res.data.account) {
-                    onAccountSyncedRef.current?.(res.data.account);
+                const current = probesRef.current[accountId];
+                const returnedEmail = accountEmail(res.data.account);
+                if (!identities.has(accountId) || !identitiesRef.current.has(accountId)
+                    || email !== identitiesRef.current.get(accountId) || (email && returnedEmail && email !== returnedEmail)
+                    || (prevProbe && !current)) {
+                    const message = '账号或检测记录已变更，请重新检测';
+                    if (!silent) onNotifyRef.current?.(message, 'error');
+                    return { success: false, message };
                 }
+                // 先判断原始结果，避免把失败时携带的历史会员写入缓存，或把缓存误认成本次结果。
+                const summary = analyzeProbeOutcome(res.data, options, prevProbe, current);
+                const probe = upsertProbe(res.data.probe, summary.membershipSucceeded);
+                let data = res.data;
+                if (summary.membershipSucceeded === false || probe !== data.probe) {
+                    const source = data.probe?.entitlementSource;
+                    data = { ...data, probe, membershipRefreshed: false };
+                    // 全面检测仍可同步独立通道确认的等级。
+                    if (membershipSource(source) || probeScope(options) === 'membership'
+                        || (summary.membershipSucceeded === false && !source)) {
+                        data.statusSynced = false;
+                        data.account = null;
+                    }
+                }
+                if (data.account) onAccountSyncedRef.current?.(data.account);
                 if (!silent) {
-                    const summary = analyzeProbeOutcome(res.data, options, prevProbe);
                     if (summary.allFailed) {
                         onNotifyRef.current?.(summary.firstError || '账号检测失败', 'error');
                     } else if (summary.colabSkippedOnly) {
@@ -253,17 +388,18 @@ export default function useAccountProbes({
                     } else if (summary.anyFailed) {
                         const detail = summary.firstError || '部分通道未返回有效结果';
                         onNotifyRef.current?.(
-                            res.data.statusSynced
+                            data.statusSynced
                                 ? `状态已同步，但部分检测异常：${detail}`
                                 : `部分检测异常：${detail}`,
                             'warning',
                         );
-                    } else if (res.data.statusSynced) {
+                    } else if (data.statusSynced) {
                         onNotifyRef.current?.('检测完成，账号状态已自动同步');
                     } else {
                         onNotifyRef.current?.('账号检测完成');
                     }
                 }
+                return { ...res, data, summary };
             } else if (!silent) {
                 onNotifyRef.current?.(res?.message || '账号检测失败', 'error');
             }
@@ -320,7 +456,6 @@ export default function useAccountProbes({
                 });
 
                 const runOpts = { scope, allowBrowserFallback: Boolean(allowBrowserFallback) };
-                const prevProbe = probesRef.current?.[accountId] || null;
                 const res = await probeAccountRef.current(
                     accountId,
                     runOpts,
@@ -328,7 +463,7 @@ export default function useAccountProbes({
                 );
                 if (res?.success && res.data) {
                     if (res.data.statusSynced) synced += 1;
-                    const summary = analyzeProbeOutcome(res.data, runOpts, prevProbe);
+                    const { summary } = res;
                     if (summary.colabSkipped) {
                         colabOauthSkipped += 1;
                     }

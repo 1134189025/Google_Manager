@@ -2923,6 +2923,7 @@ pub async fn probe_account_flow(
         probe,
         account,
         status_synced: false,
+        membership_refreshed: false,
         warnings,
     })
 }

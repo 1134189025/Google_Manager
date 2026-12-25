@@ -71,6 +71,8 @@ pub struct AccountProbeRunResult {
     pub probe: AccountProbeView,
     pub account: Account,
     pub status_synced: bool,
+    #[serde(default)]
+    pub membership_refreshed: bool,
     pub warnings: Vec<String>,
 }
 
@@ -352,45 +354,61 @@ pub(crate) fn persist_flow_probe_if_consistent(
     Ok(None)
 }
 
-/// 在写回家庭组与 Google One 会员纯协议探测结果前执行账号邮箱一致性校验。
-/// 仅当 `family_status` 为 `"in_family" | "solo" | "pending_invitation"` 或识别到 `membership_plan` 时才落库。
+/// 各探测入口共享的写入条件。家庭组页面未能解析时，仍可保存本人 Google One 的独立证据。
+pub(crate) fn membership_patch(
+    result: &MembershipProbeResult,
+    source: &str,
+) -> Option<AccountMembershipPatch> {
+    let (family_role, family_member_count) = match result.family_status.as_str() {
+        "in_family" | "solo" | "pending_invitation" => {
+            (result.family_role.clone(), result.family_member_count)
+        }
+        "error" => (None, None),
+        _ => return None, // 未登录或非预期状态禁止写入
+    };
+    let text = |value: &Option<String>| AccountMembershipPatch::membership_text(value).map(str::to_owned);
+    let patch = AccountMembershipPatch {
+        membership_plan: text(&result.membership_plan),
+        membership_expires_on: text(&result.membership_expires_on),
+        membership_renews_on: text(&result.membership_renews_on),
+        membership_channel: text(&result.membership_channel),
+        membership_auto_renew: result.membership_auto_renew,
+        family_role,
+        family_member_count,
+        entitlement_source: Some(source.to_string()),
+        checked_at: result.checked_at.clone(),
+    };
+    (patch.family_role.is_some() || patch.has_membership()).then_some(patch)
+}
+
+/// 写回家庭组与 Google One 会员探测结果前执行账号邮箱一致性校验。
 pub(crate) fn persist_membership_probe_if_consistent(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
     result: &MembershipProbeResult,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<AccountProbeView>, Option<String>), String> {
     if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
     }
 
-    let valid_family_status = matches!(
-        result.family_status.as_str(),
-        "in_family" | "solo" | "pending_invitation"
-    );
-    if !valid_family_status && result.membership_plan.is_none() {
-        return Ok(None);
-    }
-
-    let patch = AccountMembershipPatch {
-        membership_plan: result.membership_plan.clone(),
-        family_role: if valid_family_status {
-            result.family_role.clone()
-        } else {
-            None
-        },
-        family_member_count: if valid_family_status {
-            result.family_member_count
-        } else {
-            None
-        },
-        detected_status_fallback: result.membership_plan.clone(),
-        entitlement_source: Some("protocol_membership".to_string()),
-        checked_at: result.checked_at.clone(),
+    let Some(patch) = membership_patch(result, "protocol_membership") else {
+        return Ok((
+            None,
+            Some("未取得有效的家庭组或会员信息，保留上次检测结果".to_string()),
+        ));
     };
 
-    let _ = assets_db::save_account_membership_result(conn, account_id, &patch)?;
-    Ok(None)
+    let saved = assets_db::save_account_membership_result(conn, account_id, &patch)?;
+    let has_membership = patch.has_membership();
+    let warning = if patch.membership_plan.is_some() {
+        None
+    } else if has_membership {
+        Some("已获取部分订阅信息，未识别到 Google One 当前会员等级".to_string())
+    } else {
+        Some("仅获取到家庭组信息，保留上次会员检测结果".to_string())
+    };
+    Ok((has_membership.then_some(saved), warning))
 }
 
 pub async fn probe_single_account(
@@ -1007,6 +1025,7 @@ pub async fn probe_single_account(
     }
 
     // 阶段 E：家庭组 & Google One 会员纯协议探测
+    let mut saved_membership = None;
     if run_membership {
         if effective_allow_protocol && protocol_session_valid {
             if let Some(ref jar) = cookie_jar_opt {
@@ -1025,12 +1044,14 @@ pub async fn probe_single_account(
                             }
                         }
                         let conn = db.0.lock().map_err(|e| e.to_string())?;
-                        if let Some(skip_warn) = persist_membership_probe_if_consistent(
+                        let (saved, warning) = persist_membership_probe_if_consistent(
                             &conn,
                             account_id,
                             &account_before.email,
                             &res,
-                        )? {
+                        )?;
+                        saved_membership = saved;
+                        if let Some(skip_warn) = warning {
                             warnings.push(skip_warn);
                         }
                     }
@@ -1094,11 +1115,22 @@ pub async fn probe_single_account(
     let account_after = database::get_account_by_id(&conn, account_id)?;
     let probe = assets_db::get_account_probe_by_id(&conn, account_id)?;
     let status_synced = account_after.status != old_status;
+    // 写入与最终读取之间已释放数据库锁，只核对本次写入的会员快照。
+    let membership_refreshed = saved_membership.is_some_and(|saved| {
+        saved.account_id == probe.account_id
+            && saved.membership_checked_at == probe.membership_checked_at
+            && saved.membership_plan == probe.membership_plan
+            && saved.membership_expires_on == probe.membership_expires_on
+            && saved.membership_renews_on == probe.membership_renews_on
+            && saved.membership_channel == probe.membership_channel
+            && saved.membership_auto_renew == probe.membership_auto_renew
+    });
 
     Ok(AccountProbeRunResult {
         probe,
         account: account_after,
         status_synced,
+        membership_refreshed,
         warnings,
     })
 }

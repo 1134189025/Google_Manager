@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 
 use crate::account_probe::{
-    AccountProbeInFlight, persist_antigravity_probe_if_consistent,
+    AccountProbeInFlight, membership_patch, persist_antigravity_probe_if_consistent,
     persist_colab_probe_if_consistent,
 };
 use crate::ai_quota::{self, AiOAuthManager};
@@ -1509,7 +1509,45 @@ fn persist_flow_probe_short_lock(
     assets_db::save_account_flow_result(&conn, account_id, patch).map(|_| ())
 }
 
-/// 短锁将纯协议会员/家庭组探测结果写入 `account_probes`（核对邮箱未变）
+/// 仅在同一次检测中，用协议端已读到的订阅信息补齐浏览器结果。不同渠道或相反续费状态不能混用。
+fn supplement_membership_billing(
+    browser: &mut AccountMembershipPatch,
+    protocol: &AccountMembershipPatch,
+) {
+    if !browser.has_membership() || browser.membership_plan.as_deref() == Some("inactive") {
+        return;
+    }
+    // 先核对全部证据，不能在发现账期冲突前就将旧渠道拼入浏览器结果。
+    let conflicts = |a: &Option<String>, b: &Option<String>| {
+        matches!((a, b), (Some(left), Some(right)) if left != right)
+    };
+    let snapshots = [&*browser, protocol];
+    let ends = snapshots.iter().any(|p| {
+        p.membership_expires_on.is_some() || p.membership_auto_renew == Some(false)
+    });
+    let renews = snapshots.iter().any(|p| {
+        p.membership_renews_on.is_some() || p.membership_auto_renew == Some(true)
+    });
+    if (ends && renews)
+        || conflicts(&browser.membership_channel, &protocol.membership_channel)
+        || conflicts(&browser.membership_expires_on, &protocol.membership_expires_on)
+        || conflicts(&browser.membership_renews_on, &protocol.membership_renews_on)
+    {
+        return;
+    }
+    if browser.membership_channel.is_none() {
+        browser.membership_channel.clone_from(&protocol.membership_channel);
+    }
+    if browser.membership_expires_on.is_none() {
+        browser.membership_expires_on.clone_from(&protocol.membership_expires_on);
+    }
+    if browser.membership_renews_on.is_none() {
+        browser.membership_renews_on.clone_from(&protocol.membership_renews_on);
+    }
+    browser.membership_auto_renew = browser.membership_auto_renew.or(protocol.membership_auto_renew);
+}
+
+/// 短锁将会员/家庭组探测结果写入 `account_probes`（核对邮箱未变）
 fn persist_membership_probe_short_lock(
     db: &Database,
     account_id: i64,
@@ -1943,6 +1981,7 @@ fn format_family_role_label(raw: &str) -> &str {
         "parent" => "家长",
         "invited" | "pending_invitation" => "待接受邀请",
         "in_family" => "家庭组中",
+        "error" => "未识别家庭组",
         other => other,
     }
 }
@@ -1956,6 +1995,19 @@ fn format_membership_plan_label(raw: Option<&str>) -> &str {
         Some(other) if !other.is_empty() => other,
         _ => "未识别套餐",
     }
+}
+
+fn format_membership_note(mem: &membership_probe::MembershipProbeResult, protocol: bool) -> String {
+    let plan = format_membership_plan_label(mem.membership_plan.as_deref());
+    let role = format_family_role_label(mem.family_role.as_deref().unwrap_or(&mem.family_status));
+    let mut label = format!("会员：{plan} / 家庭：{role}");
+    if protocol {
+        label.push_str("（协议）");
+    }
+    if let Some(warning) = mem.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        label.push_str(&format!("（补充提示：{warning}）"));
+    }
+    label
 }
 
 fn format_antigravity_probe_note(outcome: &ai_quota::CloudCodeProbeOutcome) -> String {
@@ -2856,6 +2908,7 @@ async fn execute_full_probe(
     let mut agy_done = false;
     let mut colab_done = false;
     let mut membership_done = false;
+    let mut partial_membership = None;
     let mut notes: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -3317,9 +3370,30 @@ async fn execute_full_probe(
                                 if mem.family_status == "not_logged_in" {
                                     protocol_session_poisoned = true;
                                 }
-                                if mem.family_status == "not_logged_in"
-                                    || mem.family_status == "error"
-                                {
+                                if let Some(patch) = membership_patch(&mem, "protocol_membership") {
+                                    match persist_membership_probe_short_lock(
+                                        db, account_id, email, &patch,
+                                    ) {
+                                        Ok(()) => {
+                                            // 仅识别到家庭组或 Apple 渠道时，仍需按配置补查会员等级。
+                                            membership_done = patch.membership_plan.is_some();
+                                            if !membership_done && patch.has_membership() {
+                                                partial_membership = Some(patch);
+                                            }
+                                            let note = format_membership_note(&mem, true);
+                                            if membership_done || !config.protocol_fallback_to_browser {
+                                                notes.push(note);
+                                            } else {
+                                                update_item_state(
+                                                    app, inner, job_id, account_id,
+                                                    None, None, false, false,
+                                                    |it| push_item_log(it, &note),
+                                                );
+                                            }
+                                        }
+                                        Err(err) => errors.push(err),
+                                    }
+                                } else {
                                     let reason = mem
                                         .error
                                         .as_deref()
@@ -3340,49 +3414,6 @@ async fn execute_full_probe(
                                             push_item_log(it, &log_msg);
                                         },
                                     );
-                                } else {
-                                    let patch = AccountMembershipPatch {
-                                        membership_plan: mem.membership_plan.clone(),
-                                        family_role: mem.family_role.clone(),
-                                        family_member_count: mem.family_member_count,
-                                        detected_status_fallback: mem.membership_plan.clone(),
-                                        entitlement_source: Some(
-                                            "protocol_membership".to_string(),
-                                        ),
-                                        checked_at: mem.checked_at.clone(),
-                                    };
-                                    match persist_membership_probe_short_lock(
-                                        db, account_id, email, &patch,
-                                    ) {
-                                        Ok(()) => {
-                                            membership_done = true;
-                                            let role_raw = mem
-                                                .family_role
-                                                .as_deref()
-                                                .unwrap_or(mem.family_status.as_str());
-                                            let role_label = format_family_role_label(role_raw);
-                                            let plan_label = format_membership_plan_label(
-                                                mem.membership_plan.as_deref(),
-                                            );
-                                            if let Some(warn_msg) = mem
-                                                .error
-                                                .as_deref()
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                notes.push(format!(
-                                                    "会员：{} / 家庭：{}（协议；补充提示：{}）",
-                                                    plan_label, role_label, warn_msg
-                                                ));
-                                            } else {
-                                                notes.push(format!(
-                                                    "会员：{} / 家庭：{}（协议）",
-                                                    plan_label, role_label
-                                                ));
-                                            }
-                                        }
-                                        Err(err) => errors.push(err),
-                                    }
                                 }
                             }
                             Err(err) => {
@@ -4196,57 +4227,16 @@ async fn execute_full_probe(
                 Ok(mem) => {
                     if mem.family_status == "not_logged_in" {
                         errors.push("家庭组探测提示未登录".to_string());
-                    } else if mem.family_status == "error" {
-                        errors.push(format!(
-                            "家庭组/会员扫描失败：{}",
-                            mem.error
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("未能解析家庭组页面")
-                        ));
-                    } else {
-                        let patch = AccountMembershipPatch {
-                            membership_plan: mem.membership_plan.clone(),
-                            family_role: mem.family_role.clone(),
-                            family_member_count: mem.family_member_count,
-                            detected_status_fallback: mem.membership_plan.clone(),
-                            entitlement_source: Some("membership_probe".to_string()),
-                            checked_at: mem.checked_at.clone(),
-                        };
-                        let save_res = {
-                            let conn = db.0.lock().map_err(|e| e.to_string());
-                            match conn {
-                                Ok(conn) => {
-                                    match assets_db::verify_account_email_unchanged(
-                                        &conn,
-                                        account_id,
-                                        email,
-                                    ) {
-                                        Ok(true) => assets_db::save_account_membership_result(
-                                            &conn,
-                                            account_id,
-                                            &patch,
-                                        )
-                                        .map(|_| ()),
-                                        Ok(false) => {
-                                            Err("检测期间该账号邮箱已变更或已删除".to_string())
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                Err(e) => Err(e),
-                            }
-                        };
-                        match save_res {
+                    } else if let Some(mut patch) = membership_patch(&mem, "membership_probe") {
+                        // 争议字段并非缺失，不得用前一份账单重新补回。
+                        if let Some(protocol) = partial_membership
+                            .as_ref()
+                            .filter(|_| mem.conflicts.is_empty())
+                        {
+                            supplement_membership_billing(&mut patch, protocol);
+                        }
+                        match persist_membership_probe_short_lock(db, account_id, email, &patch) {
                             Ok(()) => {
-                                let role_raw = mem
-                                    .family_role
-                                    .as_deref()
-                                    .unwrap_or(mem.family_status.as_str());
-                                let role_label = format_family_role_label(role_raw);
-                                let plan_label =
-                                    format_membership_plan_label(mem.membership_plan.as_deref());
                                 if let Some(warn_msg) = mem
                                     .error
                                     .as_deref()
@@ -4268,19 +4258,20 @@ async fn execute_full_probe(
                                             push_item_log(it, &log_line);
                                         },
                                     );
-                                    notes.push(format!(
-                                        "会员：{} / 家庭：{}（补充提示：{}）",
-                                        plan_label, role_label, warn_msg
-                                    ));
-                                } else {
-                                    notes.push(format!(
-                                        "会员：{} / 家庭：{}",
-                                        plan_label, role_label
-                                    ));
                                 }
+                                notes.push(format_membership_note(&mem, false));
                             }
                             Err(err) => errors.push(err),
                         }
+                    } else {
+                        errors.push(format!(
+                            "家庭组/会员扫描失败：{}",
+                            mem.error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("未能解析家庭组页面")
+                        ));
                     }
                 }
                 Err(err) => {
@@ -6176,7 +6167,14 @@ async fn execute_protocol_probe(
                                     if mem.family_status == "not_logged_in" {
                                         protocol_session_poisoned = true;
                                         errors.push("家庭组探测提示未登录".to_string());
-                                    } else if mem.family_status == "error" {
+                                    } else if let Some(patch) = membership_patch(&mem, "protocol_membership") {
+                                        match persist_membership_probe_short_lock(
+                                            db, account_id, email, &patch,
+                                        ) {
+                                            Ok(()) => notes.push(format_membership_note(&mem, true)),
+                                            Err(err) => errors.push(err),
+                                        }
+                                    } else {
                                         errors.push(format!(
                                             "家庭组/会员探测失败：{}",
                                             mem.error
@@ -6185,48 +6183,6 @@ async fn execute_protocol_probe(
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or("未能解析家庭组页面")
                                         ));
-                                    } else {
-                                        let patch = AccountMembershipPatch {
-                                            membership_plan: mem.membership_plan.clone(),
-                                            family_role: mem.family_role.clone(),
-                                            family_member_count: mem.family_member_count,
-                                            detected_status_fallback: mem.membership_plan.clone(),
-                                            entitlement_source: Some(
-                                                "protocol_membership".to_string(),
-                                            ),
-                                            checked_at: mem.checked_at.clone(),
-                                        };
-                                        match persist_membership_probe_short_lock(
-                                            db, account_id, email, &patch,
-                                        ) {
-                                            Ok(()) => {
-                                                let role_raw = mem
-                                                    .family_role
-                                                    .as_deref()
-                                                    .unwrap_or(mem.family_status.as_str());
-                                                let role_label = format_family_role_label(role_raw);
-                                                let plan_label = format_membership_plan_label(
-                                                    mem.membership_plan.as_deref(),
-                                                );
-                                                if let Some(warn_msg) = mem
-                                                    .error
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                {
-                                                    notes.push(format!(
-                                                        "会员：{} / 家庭：{}（补充提示：{}）",
-                                                        plan_label, role_label, warn_msg
-                                                    ));
-                                                } else {
-                                                    notes.push(format!(
-                                                        "会员：{} / 家庭：{}",
-                                                        plan_label, role_label
-                                                    ));
-                                                }
-                                            }
-                                            Err(err) => errors.push(err),
-                                        }
                                     }
                                 }
                                 Err(err) => {
