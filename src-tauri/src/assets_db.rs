@@ -4403,9 +4403,32 @@ pub fn save_account_antigravity_result(
         Some(t) => Some(serde_json::to_string(t).map_err(|e| e.to_string())?),
         None => None,
     };
-    let detected = patch.detected_status.as_deref().filter(|status| {
-        is_oauth_entitlement(patch.entitlement_source.as_deref(), Some(*status))
+    let status = patch.detected_status.as_deref().filter(|_| {
+        !crate::account_probe::invalid_entitlement_auth(
+            &patch.antigravity_status,
+            patch.antigravity_reason_code.as_deref(),
+        )
     });
+    // 仅缺省来源的内部增量结果可沿用已过滤的权益来源，明确来源绝不回退。
+    let source = match patch.entitlement_source.as_deref() {
+        Some(source) => Some(source.trim().to_ascii_lowercase()),
+        None if status.is_some() => {
+            let previous = get_probe_snapshot(conn, account_id, false)?;
+            // 不可信的无来源增量不能覆盖撤销状态，否则下一次增量会误获信任。
+            if !previous.has_gemini_oauth
+                || previous.entitlement_source.is_none()
+                || crate::account_probe::invalid_entitlement_auth(
+                    &previous.antigravity_status,
+                    previous.antigravity_reason_code.as_deref(),
+                )
+            {
+                return Ok(previous);
+            }
+            previous.entitlement_source.map(|s| s.trim().to_ascii_lowercase())
+        }
+        None => None,
+    };
+    let detected = status.filter(|s| is_oauth_entitlement(source.as_deref(), Some(*s)));
     let affected = conn.execute(
         "UPDATE account_probes
          SET gemini_oauth_json = CASE
@@ -4434,7 +4457,7 @@ pub fn save_account_antigravity_result(
             patch.detected_tier_id,
             patch.detected_tier_name,
             patch.detected_credits,
-            patch.entitlement_source,
+            source,
             patch.antigravity_status,
             patch.antigravity_reason_code,
             patch.antigravity_message,
@@ -5045,7 +5068,12 @@ pub fn sync_account_probe_from_ai_subscription(
     };
     // 不把 AI 订阅令牌拷贝写入 account_probes.gemini_oauth_json，保持继承关系清晰，
     // 防止后续断开 AI 订阅 OAuth 时在账号侧残留旧令牌。
-    let _ = save_account_antigravity_result(conn, account_id, None, patch, err_msg)?;
+    // 本次权益来自已匹配账号的 Gemini OAuth 额度刷新，不沿用账号上次的来源。
+    let mut synced = patch.clone();
+    if synced.detected_status.is_some() && synced.entitlement_source.is_none() {
+        synced.entitlement_source = Some("ai_subscription_sync".to_string());
+    }
+    let _ = save_account_antigravity_result(conn, account_id, None, &synced, err_msg)?;
     Ok(Some(account_id))
 }
 
