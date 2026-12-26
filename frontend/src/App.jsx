@@ -27,6 +27,7 @@ const TerminalView = lazy(() => import('./components/TerminalView'));
 import useAppUpdater from './hooks/useAppUpdater';
 import useBrowserStatus from './hooks/useBrowserStatus';
 import useBrowserAutomation from './hooks/useBrowserAutomation';
+import { getAutomationLocks } from './utils/automationState';
 import { normalizePhoneNumber } from './utils/phoneUtils';
 import { normalizeSmsUrlInput } from './utils/smsUtils';
 import {
@@ -507,20 +508,10 @@ const AppShell = () => {
         onBrowserStateChanged: handleBrowserStateChanged,
     });
 
-    const globalAutomatingAccountIds = useMemo(() => {
-        const set = new Set();
-        const jobStatus = globalAutomation.job?.status;
-        const jobActive = jobStatus === 'running' || jobStatus === 'paused' || jobStatus === 'stopping';
-        const items = Array.isArray(globalAutomation.job?.items) ? globalAutomation.job.items : [];
-        for (const item of items) {
-            const st = item?.status;
-            if (item?.accountId == null || !st) continue;
-            if (st === 'succeeded' || st === 'skipped' || st === 'failed' || st === 'cancelled') continue;
-            if (st === 'pending' && !jobActive) continue;
-            set.add(item.accountId);
-        }
-        return set;
-    }, [globalAutomation.job?.items, globalAutomation.job?.status]);
+    const globalAutomatingAccountIds = useMemo(
+        () => getAutomationLocks(globalAutomation.job?.status, globalAutomation.job?.items).ids,
+        [globalAutomation.job?.items, globalAutomation.job?.status],
+    );
 
     const openAutomationCenterFromPill = useCallback(() => {
         listActionSeqRef.current += 1;

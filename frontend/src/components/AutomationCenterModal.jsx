@@ -31,6 +31,7 @@ import {
     Zap,
 } from 'lucide-react';
 import api from '../services/api';
+import useBrowserStatus from '../hooks/useBrowserStatus';
 import { DEFAULT_AUTOMATION_SETTINGS } from '../hooks/useBrowserAutomation';
 import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
@@ -228,6 +229,7 @@ const QUEUE_FILTERS = [
 ];
 
 const RUNNING_STATUS_SET = new Set([
+    'preparing',
     'launching',
     'logging_in',
     'resuming',
@@ -519,6 +521,7 @@ const AutomationCenterModal = ({
         resumeJob,
         stopJob,
         focusWindow,
+        refreshState,
         scanResumeItem,
         skipItem,
     } = automation || {};
@@ -628,6 +631,80 @@ const AutomationCenterModal = ({
         };
     }, [isOpen, clampProtocolConcurrency]);
 
+    const hasFinishedJob = Boolean(job && (job.status === 'completed' || job.status === 'stopped'));
+    const showMonitor = viewMode === 'monitor'
+        || (viewMode === 'auto' && (isRunning || waitingHumanItems.length > 0 || hasFinishedJob));
+    const activeJobMode = job?.mode || mode;
+    const isMonitorProtocolOnlyMode = isProtocolOnlyJobMode(activeJobMode);
+    const focusTargets = useMemo(() => {
+        if (!isOpen || !showMonitor || isMonitorProtocolOnlyMode || activeJobMode === 'probe_fast_oauth') return [];
+        const emails = new Set();
+        for (const item of job?.items || []) {
+            if (item.windowOpen === true && item.email?.trim() && !/[\r\n]/.test(item.email)) {
+                emails.add(item.email);
+            }
+        }
+        return Array.from(emails, email => ({ email }));
+    }, [isOpen, showMonitor, isMonitorProtocolOnlyMode, activeJobMode, job?.items]);
+    // 轮询、恢复焦点和目标变更都可能接管手动查询；被取代的 null 不是查询失败。
+    const windowReadRef = useRef(0);
+    const readWindowStatuses = useCallback(emails => {
+        windowReadRef.current++;
+        return api.getBrowserStatuses(emails);
+    }, []);
+    const { browserStatuses, refresh: refreshWindows } = useBrowserStatus({
+        accounts: focusTargets,
+        getBrowserStatuses: readWindowStatuses,
+        enabled: focusTargets.length > 0,
+    });
+    const canFocus = item => !isMonitorProtocolOnlyMode && activeJobMode !== 'probe_fast_oauth'
+        && item.windowOpen === true && browserStatuses[item.email] === 'running';
+    const handleFocus = async item => {
+        if (!canFocus(item)) return;
+        try {
+            const result = await focusWindow?.(item.accountId);
+            if (result?.success && result.data !== false) return;
+        } catch {
+            onNotify?.('未能聚焦浏览器窗口，正在重新查询窗口状态', 'warning');
+        }
+        await refreshWindows();
+    };
+
+    const [refreshing, setRefreshing] = useState(false);
+    const refreshIdRef = useRef(0);
+    const targetKey = JSON.stringify(focusTargets);
+    const currentTargetKeyRef = useRef(targetKey);
+    currentTargetKeyRef.current = targetKey;
+    useEffect(() => {
+        setRefreshing(false);
+        return () => { refreshIdRef.current++; };
+    }, [isOpen, openSeq, job?.jobId, showMonitor]);
+    const refreshPanel = useCallback(async ({ manual = false, includeWindows = true } = {}) => {
+        const id = ++refreshIdRef.current;
+        const checkWindows = includeWindows && focusTargets.length > 0;
+        setRefreshing(true);
+        let failed = false;
+        try {
+            const windowRead = windowReadRef.current + 1;
+            const [snapshot, windowFailed] = await Promise.all([
+                refreshState?.(),
+                checkWindows && refreshWindows().then(statuses =>
+                    windowReadRef.current === windowRead
+                    && document.visibilityState !== 'hidden'
+                    && focusTargets.some(({ email }) => !statuses?.[email])),
+            ]);
+            failed = !Array.isArray(snapshot?.items)
+                || (windowFailed && currentTargetKeyRef.current === targetKey);
+        } catch {
+            failed = true;
+        } finally {
+            if (refreshIdRef.current === id) {
+                setRefreshing(false);
+                if (manual && failed) onNotify?.('未能刷新全部状态，请重试', 'warning');
+            }
+        }
+    }, [refreshState, refreshWindows, focusTargets, targetKey, onNotify]);
+
     // 在弹窗关闭沿清空敏感明文密码输入；在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
     useEffect(() => {
         const closedNow = wasOpenRef.current && !isOpen;
@@ -642,6 +719,8 @@ const AutomationCenterModal = ({
             return;
         }
         if (!openedNow && !seqChanged) return;
+        // 首次启用时窗口轮询会立即查询；面板保持打开时才需要主动补查。
+        void refreshPanel({ includeWindows: !openedNow });
 
         userEditedConfigRef.current = false;
         userEditedConcurrencyRef.current = false;
@@ -680,6 +759,7 @@ const AutomationCenterModal = ({
     }, [
         isOpen,
         openSeq,
+        refreshPanel,
         initialMode,
         initialScope,
         initialViewMode,
@@ -793,11 +873,6 @@ const AutomationCenterModal = ({
             return mutated ? next : prev;
         });
     }, [smsCodes]);
-
-    // 展示监控面板还是配置面板
-    const hasFinishedJob = Boolean(job && (job.status === 'completed' || job.status === 'stopped'));
-    const showMonitor = viewMode === 'monitor'
-        || (viewMode === 'auto' && (isRunning || waitingHumanItems.length > 0 || hasFinishedJob));
 
     const singleTargetAccount = useMemo(() => {
         if (lockedSingleAccountId == null) return null;
@@ -937,7 +1012,7 @@ const AutomationCenterModal = ({
         const list = Array.isArray(job?.items) ? job.items : [];
         if (queueFilter === 'all') return list;
         if (queueFilter === 'running') {
-            return list.filter(it => RUNNING_STATUS_SET.has(it.status) || it.status === 'pending');
+            return list.filter(it => RUNNING_STATUS_SET.has(it.status));
         }
         if (queueFilter === 'waiting_human') {
             return list.filter(it => it.status === 'waiting_human');
@@ -1336,14 +1411,14 @@ const AutomationCenterModal = ({
 
     if (!isOpen) return null;
 
-    const activeJobMode = job?.mode || mode;
-    const isMonitorProtocolOnlyMode = isProtocolOnlyJobMode(activeJobMode);
     const isCurrentContextProtocol = showMonitor ? isMonitorProtocolOnlyMode : isProtocolOnlyMode;
     const modalTitle = isCurrentContextProtocol ? '协议与浏览器自动化任务中心' : '浏览器自动化任务中心';
 
     const total = Number(job?.total || 0);
     const doneCount = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
-    const progressPct = total > 0 ? Math.min(100, Math.round((doneCount / total) * 100)) : 0;
+    const cancelledCount = job?.items?.filter(item => item.status === 'cancelled').length || 0;
+    const failedCount = Math.max(0, Number(job?.failed || 0) - cancelledCount);
+    const progressPct = total <= 0 ? 0 : doneCount >= total ? 100 : Math.min(99, Math.round((doneCount / total) * 100));
 
     return renderInBody(
         <div
@@ -2070,11 +2145,26 @@ const AutomationCenterModal = ({
                                             已跳过 <strong className="font-mono">{job?.skipped || 0}</strong>
                                         </span>
                                         <span className="gm-auto-count-badge is-error">
-                                            失败 <strong className="font-mono">{job?.failed || 0}</strong>
+                                            失败 <strong className="font-mono">{failedCount}</strong>
                                         </span>
+                                        {cancelledCount > 0 && (
+                                            <span className="gm-auto-count-badge is-muted">
+                                                已取消 <strong className="font-mono">{cancelledCount}</strong>
+                                            </span>
+                                        )}
                                     </div>
 
                                     <div className="flex items-center gap-1.5 flex-wrap">
+                                        <button
+                                            type="button"
+                                            onClick={() => refreshPanel({ manual: true })}
+                                            disabled={refreshing}
+                                            className="gm-btn gm-btn-secondary text-xs py-1 px-2.5"
+                                            title="刷新任务与窗口状态"
+                                        >
+                                            <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
+                                            <span>刷新</span>
+                                        </button>
                                         {isRunning && (
                                             <>
                                                 <button
@@ -2190,10 +2280,10 @@ const AutomationCenterModal = ({
                                                         </div>
 
                                                         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                                                            {item.windowOpen !== false && !isMonitorProtocolOnlyMode && (
+                                                            {canFocus(item) && (
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => focusWindow?.(item.accountId)}
+                                                                    onClick={() => handleFocus(item)}
                                                                     className="gm-btn gm-btn-primary text-xs py-1 px-2.5"
                                                                     title="将对应独立浏览器窗口置顶聚焦"
                                                                 >
@@ -2349,7 +2439,8 @@ const AutomationCenterModal = ({
                                             const showDeadEndPasswordSavedBadge = Boolean(
                                                 deadEndBadgeLabel && rawStatusMessage.includes('密码已修改并保存'),
                                             );
-                                            const cleanedMessage = cleanAutomationLogText(item.message || item.step);
+                                            const message = cleanAutomationLogText(item.message || item.step);
+                                            const cleanedMessage = /^(pending|preparing)$/i.test(message.trim()) ? '' : message;
                                             return (
                                                 <div
                                                     key={item.accountId}
@@ -2427,10 +2518,10 @@ const AutomationCenterModal = ({
                                                                     <span>{probe.antigravityStatus === 'banned' ? '打开申诉页' : '打开验证页'}</span>
                                                                 </button>
                                                             )}
-                                                            {item.windowOpen && item.status !== 'waiting_human' && (
+                                                            {canFocus(item) && item.status !== 'waiting_human' && (
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => focusWindow?.(item.accountId)}
+                                                                    onClick={() => handleFocus(item)}
                                                                     className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
                                                                     title="聚焦当前保留的账号独立浏览器窗口以核对状态"
                                                                 >
@@ -2439,10 +2530,10 @@ const AutomationCenterModal = ({
                                                             )}
                                                             {item.status === 'waiting_human' && (
                                                                 <>
-                                                                    {item.windowOpen !== false && !isMonitorProtocolOnlyMode && (
+                                                                    {canFocus(item) && (
                                                                         <button
                                                                             type="button"
-                                                                            onClick={() => focusWindow?.(item.accountId)}
+                                                                            onClick={() => handleFocus(item)}
                                                                             className="gm-btn gm-btn-secondary text-[11px] py-0.5 px-2"
                                                                         >
                                                                             聚焦

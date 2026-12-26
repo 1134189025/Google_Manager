@@ -327,11 +327,10 @@ export class TauriAdapter implements ApiAdapter {
   async getBrowserStatuses(emails: string[]): Promise<BrowserStatusMap> {
     if (emails.length === 0) return {};
     const result = await this.invokeCommand<Record<string, unknown>>('get_browser_statuses', { emails });
-    const allowed: BrowserStatus[] = ['none', 'created', 'running'];
+    const allowed: BrowserStatus[] = ['none', 'created', 'background', 'running', 'unknown'];
     const statuses: BrowserStatusMap = {};
     for (const [email, value] of Object.entries(result || {})) {
-      const status = String(value) as BrowserStatus;
-      statuses[email] = allowed.includes(status) ? status : 'none';
+      statuses[email] = allowed.find(status => status === value) ?? 'unknown';
     }
     return statuses;
   }

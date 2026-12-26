@@ -5,9 +5,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
  *
  * - 只查当前页账号（一次批量请求），默认 3 秒一轮
  * - 页面隐藏时暂停，恢复可见时立即刷新一次
- * - 状态表以原始邮箱为键：none / created / running
+ * - 状态表以原始邮箱为键；缺项表示未知，不能推断配置不存在
  */
 const DEFAULT_INTERVAL_MS = 3000;
+const REQUEST_TIMEOUT_MS = 8000;
+const EMPTY = Object.freeze({});
+const VALID = new Set(['none', 'created', 'running', 'background']);
+
+// 跨页批量操作也需要有时限的即时查询，不依赖当前页快照。
+export async function queryBrowserStatuses(fetcher, emails) {
+    let timer;
+    try {
+        const result = await Promise.race([
+            fetcher(emails),
+            new Promise(resolve => { timer = setTimeout(() => resolve(null), REQUEST_TIMEOUT_MS); }),
+        ]);
+        if (!result?.success || !result.data) return null;
+        return Object.fromEntries(emails.flatMap(email => {
+            const status = result.data[email];
+            return VALID.has(status) ? [[email, status]] : [];
+        }));
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 const sameStatuses = (a, b) => {
     const aKeys = Object.keys(a);
@@ -21,100 +44,67 @@ const useBrowserStatus = ({
     intervalMs = DEFAULT_INTERVAL_MS,
     enabled = true,
 } = {}) => {
-    const [statuses, setStatuses] = useState({});
-
-    const emailsKey = useMemo(
-        () => (accounts || []).map(account => account?.email).filter(Boolean).join('\n'),
-        [accounts]
-    );
-
-    const emailsRef = useRef([]);
+    const [snapshot, setSnapshot] = useState(null);
+    const key = useMemo(() => enabled && JSON.stringify(
+        (accounts || []).filter(a => a?.email).map(a => [a.id, a.email]),
+    ), [enabled, accounts]);
     const fetcherRef = useRef(getBrowserStatuses);
-    const enabledRef = useRef(Boolean(enabled));
-    const requestIdRef = useRef(0);
-    const inFlightRef = useRef(false);
-    const visibleRef = useRef(typeof document === 'undefined' ? true : document.visibilityState !== 'hidden');
-    const mountedRef = useRef(true);
-    const lastEmailsKeyRef = useRef(emailsKey);
-
-    emailsRef.current = emailsKey ? emailsKey.split('\n') : [];
     fetcherRef.current = getBrowserStatuses;
-    enabledRef.current = Boolean(enabled);
-
-    /** 立即查询一次；较新的请求会让较早的响应作废 */
-    const refresh = useCallback(async () => {
-        if (!enabledRef.current) return null;
-        const emails = emailsRef.current;
-        const fetcher = fetcherRef.current;
-        if (emails.length === 0 || typeof fetcher !== 'function') return null;
-
-        const requestId = ++requestIdRef.current;
-        inFlightRef.current = true;
-        try {
-            const result = await fetcher(emails);
-            if (!mountedRef.current || !enabledRef.current || requestId !== requestIdRef.current) return null;
-            if (result?.success && result.data) {
-                setStatuses(prev => (sameStatuses(prev, result.data) ? prev : result.data));
-            }
-            return result?.data ?? null;
-        } catch (error) {
-            console.error('查询浏览器状态失败:', error);
-            return null;
-        } finally {
-            if (requestId === requestIdRef.current) inFlightRef.current = false;
-        }
-    }, []);
-
-    // 当前页或启用状态变化：先作废上一轮在途请求，再按可见性决定立即刷新或清空旧页状态
-    useEffect(() => {
-        const emailsChanged = lastEmailsKeyRef.current !== emailsKey;
-        lastEmailsKeyRef.current = emailsKey;
-
-        requestIdRef.current += 1;
-        inFlightRef.current = false;
-
-        if (!enabled || !emailsKey) {
-            setStatuses(prev => (Object.keys(prev).length === 0 ? prev : {}));
-            return undefined;
-        }
-
-        if (visibleRef.current) {
-            refresh();
-        } else if (emailsChanged) {
-            setStatuses(prev => (Object.keys(prev).length === 0 ? prev : {}));
-        }
-
-        const timer = setInterval(() => {
-            if (!visibleRef.current || inFlightRef.current) return;
-            refresh();
-        }, Number(intervalMs) > 0 ? Number(intervalMs) : DEFAULT_INTERVAL_MS);
-
-        return () => clearInterval(timer);
-    }, [enabled, emailsKey, intervalMs, refresh]);
+    const refreshRef = useRef(null);
+    const refresh = useCallback(async () => refreshRef.current?.() ?? null, []);
 
     useEffect(() => {
-        if (typeof document === 'undefined') return undefined;
-
-        visibleRef.current = document.visibilityState !== 'hidden';
-        const handleVisibilityChange = () => {
-            visibleRef.current = document.visibilityState !== 'hidden';
-            if (visibleRef.current) refresh();
+        setSnapshot(null);
+        if (!key || key === '[]') return undefined;
+        const emails = JSON.parse(key).map(([, email]) => email);
+        const period = Number(intervalMs) > 0 ? Number(intervalMs) : DEFAULT_INTERVAL_MS;
+        let requestId = 0;
+        let inFlight = false;
+        let expiry;
+        const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const read = async () => {
+            if (hidden()) return null;
+            const id = ++requestId;
+            inFlight = true;
+            const result = await queryBrowserStatuses(fetcherRef.current, emails);
+            if (id !== requestId) return null;
+            inFlight = false;
+            const statuses = result ?? EMPTY;
+            setSnapshot(prev => prev?.key === key && sameStatuses(prev.statuses, statuses)
+                ? prev : { key, statuses });
+            // 连续手动刷新也不能无限延长上一次快照的有效期。
+            clearTimeout(expiry);
+            if (result) expiry = setTimeout(() => setSnapshot({ key, statuses: EMPTY }), period + REQUEST_TIMEOUT_MS);
+            return result;
         };
-
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-        return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }, [refresh]);
-
-    useEffect(() => {
-        mountedRef.current = true;
+        const onVisibility = () => {
+            requestId++;
+            inFlight = false;
+            clearTimeout(expiry);
+            setSnapshot(null);
+            if (!hidden()) read();
+        };
+        refreshRef.current = read;
+        read();
+        const timer = setInterval(() => { if (!inFlight) read(); }, period);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+        if (typeof window !== 'undefined') window.addEventListener('focus', read);
         return () => {
-            mountedRef.current = false;
-            requestIdRef.current += 1;
-            inFlightRef.current = false;
+            requestId++;
+            refreshRef.current = null;
+            clearInterval(timer);
+            clearTimeout(expiry);
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+            if (typeof window !== 'undefined') window.removeEventListener('focus', read);
         };
-    }, []);
+    }, [key, intervalMs]);
 
-    return { browserStatuses: statuses, refresh };
+    const current = snapshot?.key === key ? snapshot : null;
+    return {
+        browserStatuses: current?.statuses ?? EMPTY,
+        loading: Boolean(key && key !== '[]' && !current),
+        refresh,
+    };
 };
 
 export { DEFAULT_INTERVAL_MS };

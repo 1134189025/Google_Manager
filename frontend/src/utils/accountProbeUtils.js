@@ -350,6 +350,7 @@ export function generateClientPreviewStrongPassword(length = 16) {
 
 export const AUTOMATION_ITEM_STATUS_META = {
     pending: { label: '排队中', tone: 'muted', spinning: false },
+    preparing: { label: '准备中', tone: 'running', spinning: true },
     launching: { label: '启动浏览器', tone: 'running', spinning: true },
     logging_in: { label: '自动登录中', tone: 'running', spinning: true },
     waiting_human: { label: '待人工验证', tone: 'human', spinning: false },

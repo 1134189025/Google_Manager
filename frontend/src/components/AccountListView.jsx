@@ -12,9 +12,10 @@ import useInlineEdit from '../hooks/useInlineEdit';
 import useAccountSelection from '../hooks/useAccountSelection';
 import useTwoFA from '../hooks/useTwoFA';
 import useSmsCodes from '../hooks/useSmsCodes';
-import useBrowserStatus from '../hooks/useBrowserStatus';
+import useBrowserStatus, { queryBrowserStatuses } from '../hooks/useBrowserStatus';
 import useAccountProbes from '../hooks/useAccountProbes';
 import useBrowserAutomation from '../hooks/useBrowserAutomation';
+import { getAutomationLocks } from '../utils/automationState';
 import HistoryDrawer from './HistoryDrawer';
 import ExportDialog from './ExportDialog';
 import PromptDialog from './PromptDialog';
@@ -461,7 +462,7 @@ const AccountListView = ({
     }, [accountProbes.upsertProbe, accountsById, scheduleSilentRefreshAccounts, onProbeStateChanged]);
 
     // 账号独立浏览器：只查当前页账号的配置目录状态（默认 3 秒一轮）
-    const { browserStatuses, refresh: refreshBrowserStatus } = useBrowserStatus({
+    const { browserStatuses, loading: browserStatusLoading, refresh: refreshBrowserStatus } = useBrowserStatus({
         accounts: pagination.paginatedData,
         getBrowserStatuses: api.getBrowserStatuses,
     });
@@ -515,20 +516,10 @@ const AccountListView = ({
     const automationRunning = Boolean(automation.isRunning || automation.waitingHumanItems.length > 0);
 
     // 将当前活跃任务中所有非终态账号（含排队 pending）统一纳入锁定集合，防止排队期间打开编辑窗与后续改密冲突
-    const automatingAccountIds = useMemo(() => {
-        const set = new Set();
-        const jobStatus = automation.job?.status;
-        const jobActive = jobStatus === 'running' || jobStatus === 'paused' || jobStatus === 'stopping';
-        const items = Array.isArray(automation.job?.items) ? automation.job.items : [];
-        for (const item of items) {
-            const st = item?.status;
-            if (item?.accountId == null || !st) continue;
-            if (st === 'succeeded' || st === 'skipped' || st === 'failed' || st === 'cancelled') continue;
-            if (st === 'pending' && !jobActive) continue;
-            set.add(item.accountId);
-        }
-        return set;
-    }, [automation.job?.items, automation.job?.status]);
+    const { ids: automatingAccountIds, itemsById: activeAutomationItems } = useMemo(
+        () => getAutomationLocks(automation.job?.status, automation.job?.items),
+        [automation.job?.items, automation.job?.status],
+    );
     const automatingAccountIdsRef = useRef(automatingAccountIds);
     automatingAccountIdsRef.current = automatingAccountIds;
 
@@ -701,14 +692,18 @@ const AccountListView = ({
         setResettingBrowserIds(new Set(resettingBrowserIdsRef.current));
     }, []);
 
-    const handleOpenBrowser = useCallback(async (acc) => {
-        if (automatingAccountIdsRef.current.has(acc.id)) {
-            const autoItem = automation.itemsByAccountId?.[acc.id];
-            if (autoItem?.status === 'pending') {
-                onNotify?.('该账号正在浏览器自动化队列中排队等待执行，请稍候', 'info');
-                return;
-            }
-            await automation.focusWindow?.(acc.id);
+    const canFocusAutomation = useCallback((acc) => {
+        const item = activeAutomationItems[acc.id];
+        return browserStatuses[acc.email] === 'running'
+            && ['login_only', 'full_probe', 'rotate_security'].includes(automation.job?.mode)
+            && item?.windowOpen === true && item.status !== 'pending'
+            && typeof automation.focusWindow === 'function';
+    }, [activeAutomationItems, automation.job?.mode, automation.focusWindow, browserStatuses]);
+
+    const handleOpenBrowser = useCallback(async (acc, taskLocked = false) => {
+        if (taskLocked || automatingAccountIdsRef.current.has(acc.id)) {
+            if (canFocusAutomation(acc)) await automation.focusWindow(acc.id);
+            else openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
             return;
         }
         if (
@@ -740,8 +735,12 @@ const AccountListView = ({
                 }
             };
 
-            const expectFirstLaunch = (browserStatuses[acc.email] || 'none') === 'none';
+            const expectFirstLaunch = browserStatuses[acc.email] === 'none';
             if (expectFirstLaunch) await copyEmail();
+            if (automatingAccountIdsRef.current.has(acc.id)) {
+                openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered');
+                return;
+            }
 
             const result = await api.openAccountBrowser(acc.id);
             if (!result.success) {
@@ -759,7 +758,19 @@ const AccountListView = ({
         } finally {
             setBrowserOpening(acc.id, false);
         }
-    }, [automation.focusWindow, automation.itemsByAccountId, browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+    }, [automation.focusWindow, automation.job?.mode, canFocusAutomation, openAutomationCenter, browserStatuses, copyToClipboard, isInlineSaving, notifyError, onNotify, openBrowserSettings, refreshBrowserStatus, setBrowserOpening]);
+
+    // 确认框和即时查询期间，列表可能换页、卸载或收到最新任务状态。
+    const resetContextRef = useRef(null);
+    useEffect(() => {
+        resetContextRef.current = {
+            rows: pagination.paginatedData,
+            statuses: browserStatuses,
+            batchProbing: accountProbes.batchProgress.running,
+            probingIds: accountProbes.probingIds,
+        };
+        return () => { resetContextRef.current = null; };
+    }, [pagination.paginatedData, browserStatuses, accountProbes.batchProgress.running, accountProbes.probingIds]);
 
     const handleResetBrowser = useCallback(async (acc) => {
         if (automatingAccountIdsRef.current.has(acc.id)) {
@@ -779,10 +790,11 @@ const AccountListView = ({
             notifyError('该账号正在行内编辑，请先完成或取消编辑后再操作');
             return;
         }
-        const isRunning = browserStatuses[acc.email] === 'running';
-        const runningHint = isRunning
-            ? '\n该账号的浏览器当前正在运行，重置前将自动关闭其窗口（不影响其他账号与系统默认浏览器）。'
-            : '';
+        const status = browserStatuses[acc.email];
+        if (!['created', 'running', 'background'].includes(status)) return;
+        const runningHint = status === 'background'
+            ? '\n浏览器当前在后台驻留，重置前将自动关闭该账号的后台实例。'
+            : '\n如有运行中的窗口或后台驻留实例，重置前将自动关闭（不影响其他账号与系统默认浏览器）。';
 
         setBrowserResetting(acc.id, true);
         try {
@@ -809,6 +821,19 @@ const AccountListView = ({
                 return;
             }
 
+            const latest = await queryBrowserStatuses(api.getBrowserStatuses, [acc.email]);
+            const context = resetContextRef.current;
+            if (!context) return;
+            if (latest?.[acc.email] !== status || context.statuses[acc.email] !== status
+                || !context.rows.some(row => row.id === acc.id && row.email === acc.email)
+                || context.batchProbing || context.probingIds?.has(acc.id)
+                || isBatchProcessingRef.current || openingBrowserIdsRef.current.has(acc.id)
+                || !resettingBrowserIdsRef.current.has(acc.id) || automatingAccountIdsRef.current.has(acc.id)
+                || isInlineSaving(acc.id) || inlineEditRef.current.editingCell?.accountId === acc.id) {
+                refreshBrowserStatus();
+                notifyError('浏览器状态已变化、无法确认或账号正忙，已取消重置，请核对后重试');
+                return;
+            }
             const result = await api.resetBrowserProfiles([acc.id], true);
             if (!result.success) {
                 notifyError(result.message || '完全重置浏览器失败');
@@ -821,7 +846,7 @@ const AccountListView = ({
         } finally {
             setBrowserResetting(acc.id, false);
         }
-    }, [browserStatuses, isInlineSaving, notifyError, onNotify, setBrowserResetting, syncBrowserStatusAfterMutation]);
+    }, [browserStatuses, isInlineSaving, notifyError, onNotify, refreshBrowserStatus, setBrowserResetting, syncBrowserStatusAfterMutation]);
 
     // 可复用列的最近 5 条值（用于行内编辑自动补全）
     const accountRecentValuesByField = useMemo(() => {
@@ -1595,6 +1620,24 @@ const AccountListView = ({
         handleOpenSingleRotateSecurity,
     ]);
 
+    // 选中项可能跨页，仅对刚确认过状态且未被任务占用的配置执行操作。
+    const resolveBatchProfiles = async (ids, cacheOnly) => {
+        const byId = new Map(accounts.map(acc => [acc.id, acc.email]));
+        const emails = ids.map(id => byId.get(id));
+        const latest = await queryBrowserStatuses(api.getBrowserStatuses, emails.filter(Boolean));
+        if (!latest || emails.some(email => !email || !Object.prototype.hasOwnProperty.call(latest, email))
+            || ids.some(id => automatingAccountIdsRef.current.has(id))) {
+            notifyError('部分浏览器状态无法确认或账号已被任务占用，请稍后重试');
+            return null;
+        }
+        const eligible = ids.filter(id => cacheOnly ? latest[byId.get(id)] === 'created' : latest[byId.get(id)] !== 'none');
+        if (!eligible.length) {
+            onNotify?.(cacheOnly ? '没有可清理的配置，请先退出运行中或后台驻留的浏览器' : '选中的账号均未创建浏览器配置，无需重置');
+            return null;
+        }
+        return eligible;
+    };
+
     const handleBatchClearBrowserCache = async () => {
         if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const targetIds = Array.from(selection.selectedIds);
@@ -1614,12 +1657,15 @@ const AccountListView = ({
 
         setBatchProcessing(true);
         try {
-            const result = await api.clearBrowserCache(targetIds);
+            const eligible = await resolveBatchProfiles(targetIds, true);
+            if (!eligible) return;
+            const result = await api.clearBrowserCache(eligible);
             if (!result.success) {
                 notifyError(result.message || '清理浏览器缓存失败');
                 return;
             }
-            onNotify?.(describeClearCacheResult(result.data));
+            const skipped = targetIds.length - eligible.length;
+            onNotify?.(describeClearCacheResult(result.data) + (skipped ? `；另跳过 ${skipped} 个未创建、运行中或后台驻留的配置` : ''));
         } finally {
             setBatchProcessing(false);
         }
@@ -1669,7 +1715,7 @@ const AccountListView = ({
         try {
             const count = targetIds.length;
             const confirmed = await confirmDialog(
-                `确定完全重置选中的 ${count} 个账号的独立浏览器吗？\n\n此操作将彻底删除所选账号的浏览器配置目录（包含登录状态、Cookie、书签、扩展与全部本地数据），恢复为首次打开时的全新状态；正在运行的对应浏览器窗口将被自动关闭（不影响其他账号与系统默认浏览器）。\n账号记录本身不受影响，此操作不可撤销。`,
+                `确定完全重置选中的 ${count} 个账号的独立浏览器吗？\n\n此操作将彻底删除所选账号的浏览器配置目录（包含登录状态、Cookie、书签、扩展与全部本地数据），恢复为首次打开时的全新状态；对应的浏览器窗口或后台驻留实例将被自动关闭（不影响其他账号与系统默认浏览器）。\n账号记录本身不受影响，此操作不可撤销。`,
                 {
                     title: '批量完全重置浏览器',
                     kind: 'warning',
@@ -1679,7 +1725,9 @@ const AccountListView = ({
             );
             if (!confirmed) return;
 
-            const result = await api.resetBrowserProfiles(targetIds, true);
+            const eligible = await resolveBatchProfiles(targetIds, false);
+            if (!eligible) return;
+            const result = await api.resetBrowserProfiles(eligible, true);
             if (!result.success) {
                 notifyError(result.message || '批量重置浏览器失败');
                 return;
@@ -2006,6 +2054,8 @@ const AccountListView = ({
                     onSmsRefresh={handleSmsRefresh}
                     onSmsCopy={handleSmsCopy}
                     browserStatuses={browserStatuses}
+                    browserStatusLoading={browserStatusLoading}
+                    canFocusAutomation={canFocusAutomation}
                     openingBrowserIds={openingBrowserIds}
                     resettingBrowserIds={resettingBrowserIds}
                     isBatchProcessing={isBatchProcessing || accountProbes.batchProgress.running}
@@ -2015,7 +2065,7 @@ const AccountListView = ({
                     knownCategoryNames={knownCategoryNames}
                     accountProbes={accountProbes.probesById}
                     probingIds={accountProbes.probingIds}
-                    automationItemsById={automation.itemsByAccountId}
+                    automationItemsById={activeAutomationItems}
                     automatingAccountIds={automatingAccountIds}
                     onOpenAutomationCenter={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered')}
                     onProbeAccount={handleQuickProbeAccount}

@@ -55,6 +55,10 @@ static RESET_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const STATUS_NONE: &str = "none";
 pub const STATUS_CREATED: &str = "created";
+#[cfg(windows)]
+pub const STATUS_BACKGROUND: &str = "background";
+#[cfg(windows)]
+pub const STATUS_UNKNOWN: &str = "unknown";
 pub const STATUS_RUNNING: &str = "running";
 
 pub const ACTION_LAUNCHED: &str = "launched";
@@ -1657,14 +1661,38 @@ pub fn is_running(profile_dir: &Path) -> bool {
     find_running_pid(profile_dir).is_some()
 }
 
-pub fn profile_status(profile_dir: &Path) -> &'static str {
-    if !profile_dir.is_dir() {
-        STATUS_NONE
-    } else if is_running(profile_dir) {
-        STATUS_RUNNING
-    } else {
-        STATUS_CREATED
+/// 只用于展示；配置占用仍以 is_running 为准。每批首次发现进程时才枚举桌面。
+#[derive(Default)]
+struct ProfileStatusQuery {
+    #[cfg(windows)]
+    visible_pids: std::cell::OnceCell<Option<HashSet<u32>>>,
+}
+
+impl ProfileStatusQuery {
+    fn status(&mut self, profile_dir: &Path) -> &'static str {
+        if !profile_dir.is_dir() {
+            return STATUS_NONE;
+        }
+        match find_running_pid(profile_dir) {
+            None => STATUS_CREATED,
+            #[cfg(windows)]
+            Some(pid) => {
+                // 枚举失败时只确定进程占用，无法判断是否有可见主窗口。
+                match self.visible_pids.get_or_init(win::visible_browser_pids) {
+                    Some(visible) if visible.contains(&pid) => STATUS_RUNNING,
+                    Some(_) => STATUS_BACKGROUND,
+                    None => STATUS_UNKNOWN,
+                }
+            }
+            #[cfg(not(windows))]
+            Some(_) => STATUS_RUNNING,
+        }
     }
+}
+
+#[allow(dead_code)]
+pub fn profile_status(profile_dir: &Path) -> &'static str {
+    ProfileStatusQuery::default().status(profile_dir)
 }
 
 /// 批量查询状态，键为调用方传入的原始邮箱；可排除正在进行临时无头探测的配置目录键
@@ -1673,6 +1701,7 @@ pub fn statuses_excluding(
     emails: &[String],
     hidden_probe_keys: &HashSet<String>,
 ) -> HashMap<String, String> {
+    let mut query = ProfileStatusQuery::default();
     emails
         .iter()
         .map(|email| {
@@ -1685,7 +1714,7 @@ pub fn statuses_excluding(
                     STATUS_NONE
                 }
             } else {
-                profile_status(&dir)
+                query.status(&dir)
             };
             (email.clone(), status.to_string())
         })
@@ -1706,6 +1735,9 @@ fn spawn_detached(browser: &Path, args: &[OsString]) -> Result<(), String> {
     }
 
     let mut command = Command::new(browser);
+    // 仅限制 Windows 手动启动实例的扩展后台驻留，不改配置目录里的用户偏好。
+    #[cfg(windows)]
+    command.arg("--disable-background-mode");
     command
         .args(args)
         .stdin(Stdio::null())
@@ -2639,21 +2671,44 @@ mod win {
         found: HWND,
     }
 
+    unsafe fn is_visible_browser_window(hwnd: HWND) -> bool {
+        // 最小化仍有可见标志；排除「要恢复页面吗？」等同类名但有所有者的气泡。
+        if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        len > 0 && buf[..len as usize].iter().copied().eq(BROWSER_WINDOW_CLASS.encode_utf16())
+    }
+
+    unsafe extern "system" fn collect_visible_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if is_visible_browser_window(hwnd) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                (*(lparam as *mut super::HashSet<u32>)).insert(pid);
+            }
+        }
+        1
+    }
+
+    pub(super) fn visible_browser_pids() -> Option<super::HashSet<u32>> {
+        let mut pids = super::HashSet::new();
+        // SAFETY: EnumWindows 同步调用回调，集合在整个枚举期间有效且仅由回调写入。
+        let complete = unsafe {
+            EnumWindows(
+                Some(collect_visible_pid),
+                &mut pids as *mut super::HashSet<u32> as LPARAM,
+            )
+        };
+        (complete != 0).then_some(pids)
+    }
+
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut FindContext);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        // 跳过有所有者的窗口：「要恢复页面吗？」等气泡也是 Chrome_WidgetWin_1，
-        // 且 Z 序在浏览器窗口之上；真正的浏览器窗口没有所有者
-        if !GetWindow(hwnd, GW_OWNER).is_null() {
-            return 1;
-        }
-        let mut buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == BROWSER_WINDOW_CLASS {
+        if pid == ctx.pid && is_visible_browser_window(hwnd) {
             // EnumWindows 按 Z 序从上到下枚举，第一个命中的就是最上层窗口
             ctx.found = hwnd;
             return 0;

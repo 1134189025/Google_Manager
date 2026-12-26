@@ -313,6 +313,9 @@
 .gm-browser-btn { position: relative; }
 .gm-browser-btn[data-status="none"] { color: var(--text-3); }
 .gm-browser-btn[data-status="created"] { color: var(--text); }
+.gm-browser-btn[data-status="background"] { color: var(--warning); }
+.gm-browser-btn[data-status="unknown"],
+.gm-browser-btn[data-status="loading"] { color: var(--text-3); }
 .gm-browser-btn[data-status="running"] {
   color: var(--accent) !important;
   background: var(--accent-soft) !important;

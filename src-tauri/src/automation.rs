@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,7 +90,7 @@ pub struct StartAutomationJobRequest {
 pub struct AutomationItemSnapshot {
     pub account_id: i64,
     pub email: String,
-    pub status: String, // "pending" | "launching" | "logging_in" | "waiting_human" | "resuming" | "verifying_cookie" | "probing_antigravity" | "probing_membership" | "probing_colab" | "probing_flow" | "appealing" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
+    pub status: String, // "pending" | "preparing" | "launching" | "logging_in" | "waiting_human" | "resuming" | "verifying_cookie" | "probing_antigravity" | "probing_membership" | "probing_colab" | "probing_flow" | "appealing" | "rotating_password" | "rotating_totp" | "succeeded" | "skipped" | "failed" | "cancelled"
     pub step: String,
     pub message: Option<String>,
     pub human_reason: Option<String>,
@@ -104,6 +104,7 @@ pub struct AutomationItemSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct AutomationJobSnapshot {
     pub job_id: String,
+    pub revision: u64,
     pub mode: String,
     pub status: String, // "idle" | "running" | "paused" | "stopping" | "completed" | "stopped"
     pub concurrency: u32,
@@ -121,9 +122,22 @@ pub struct AutomationJobSnapshot {
     pub items: Vec<AutomationItemSnapshot>,
 }
 
+impl AutomationJobSnapshot {
+    // 只在持有 job 锁时分配，跨任务共享，且不超过 JS 安全整数范围。
+    fn advance_revision(&mut self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < (1_u64 << 53)).then_some(n + 1)
+            })
+            .expect("任务快照版本号已耗尽");
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct AutomationItemUpdatedEvent {
     job_id: String,
+    revision: u64,
     item: AutomationItemSnapshot,
     probe: Option<AccountProbeView>,
     account: Option<Account>,
@@ -444,6 +458,7 @@ impl BrowserAutomationManager {
             .collect();
 
         let mut initial_snapshot = AutomationJobSnapshot {
+            revision: 0,
             job_id: job_id.clone(),
             mode: config.mode.clone(),
             status: "running".to_string(),
@@ -476,6 +491,7 @@ impl BrowserAutomationManager {
             self.inner.paused.store(false, Ordering::SeqCst);
             self.inner.stopping.store(false, Ordering::SeqCst);
             advance_breaker_epoch(&self.inner);
+            initial_snapshot.advance_revision();
             *guard = Some(initial_snapshot.clone());
         }
         emit_job_updated(&app, &initial_snapshot);
@@ -496,6 +512,7 @@ impl BrowserAutomationManager {
                 if job.status == "running" {
                     self.inner.paused.store(true, Ordering::SeqCst);
                     job.status = "paused".to_string();
+                    job.advance_revision();
                 }
                 Some(job.clone())
             } else {
@@ -518,6 +535,7 @@ impl BrowserAutomationManager {
                     job.status = "running".to_string();
                     job.pause_reason = None;
                     job.pause_message = None;
+                    job.advance_revision();
                 }
                 Some(job.clone())
             } else {
@@ -541,6 +559,7 @@ impl BrowserAutomationManager {
                     job.status = "stopping".to_string();
                     job.pause_reason = None;
                     job.pause_message = None;
+                    job.advance_revision();
                 }
                 (active_job || job.status == "stopping", Some(job.clone()))
             } else {
@@ -566,6 +585,7 @@ impl BrowserAutomationManager {
                     job.status = "stopping".to_string();
                     job.pause_reason = None;
                     job.pause_message = None;
+                    job.advance_revision();
                 }
             }
         }
@@ -646,14 +666,17 @@ impl BrowserAutomationManager {
                         found_item = Some(item.clone());
                     }
                 }
-                found_item.map(|item| (job_id, item))
+                found_item.map(|item| {
+                    job.advance_revision();
+                    (job_id, job.revision, item)
+                })
             } else {
                 None
             }
         };
 
-        if let Some((job_id, item)) = emitted {
-            emit_item_updated(app, job_id, item, None, None, false, false);
+        if let Some((job_id, revision, item)) = emitted {
+            emit_item_updated(app, job_id, revision, item, None, None, false, false);
         }
         Ok(true)
     }
@@ -716,7 +739,8 @@ fn resolve_target_accounts(
 fn is_running_item_status(status: &str) -> bool {
     matches!(
         status,
-        "launching"
+        "preparing"
+            | "launching"
             | "logging_in"
             | "resuming"
             | "verifying_cookie"
@@ -801,6 +825,7 @@ fn record_risk_signal_and_maybe_trip_breaker(
                     "连续 {} 个账号触发 Google 身份验证/风控拦截（{}），已自动暂停队列保护剩余账号。请更换代理 IP 后点击「恢复」继续",
                     count, reason_label
                 ));
+                job.advance_revision();
                 Some(job.clone())
             } else {
                 None
@@ -868,6 +893,7 @@ fn emit_job_updated(app: &AppHandle, snapshot: &AutomationJobSnapshot) {
 fn emit_item_updated(
     app: &AppHandle,
     job_id: String,
+    revision: u64,
     item: AutomationItemSnapshot,
     probe: Option<AccountProbeView>,
     account: Option<Account>,
@@ -876,6 +902,7 @@ fn emit_item_updated(
 ) {
     let payload = AutomationItemUpdatedEvent {
         job_id,
+        revision,
         item,
         probe,
         account,
@@ -920,7 +947,7 @@ fn update_item_state<F>(
 ) where
     F: FnOnce(&mut AutomationItemSnapshot),
 {
-    let updated_item = {
+    let (revision, updated_item) = {
         let mut guard = inner.job.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut job) = *guard else {
             return;
@@ -934,12 +961,14 @@ fn update_item_state<F>(
         mutate(item);
         let cloned = item.clone();
         recompute_job_counts(job);
-        cloned
+        job.advance_revision();
+        (job.revision, cloned)
     };
 
     emit_item_updated(
         app,
         job_id.to_string(),
+        revision,
         updated_item,
         probe,
         account,
@@ -1083,29 +1112,52 @@ async fn run_scheduler_loop(
                     }
                 }
 
-                // 派发前统一复查停止 / 耗尽 / 暂停 / 待人工上限，避免刚离开门控就被暂停或熔断时多拉起一个窗口
-                if inner_w.stopping.load(Ordering::SeqCst)
-                    || cursor_w.load(Ordering::SeqCst) >= total_accounts
-                {
-                    break;
-                }
-                if inner_w.paused.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if !is_non_browser_mode(&config_w.mode)
-                    && current_waiting_human_count(&inner_w, &job_id_w)
-                        >= config_w.max_waiting_human as usize
-                {
-                    continue;
-                }
+                // 门控复查、出队与准备状态在同一把锁内完成，避免暂停或停止时多派发。
+                let (revision, item) = {
+                    let mut guard = inner_w.job.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(job) = guard.as_mut() else {
+                        break;
+                    };
+                    if job.job_id != job_id_w
+                        || inner_w.stopping.load(Ordering::SeqCst)
+                        || cursor_w.load(Ordering::SeqCst) >= total_accounts
+                    {
+                        break;
+                    }
+                    if inner_w.paused.load(Ordering::SeqCst)
+                        || (!is_non_browser_mode(&config_w.mode)
+                            && job.waiting_human >= config_w.max_waiting_human as usize)
+                    {
+                        continue;
+                    }
 
-                let idx = cursor_w.fetch_add(1, Ordering::SeqCst);
-                let Some((account_id, _email)) = accounts_w.get(idx) else {
-                    break;
+                    // items 按目标队列顺序创建，派发后不再重置开始时间。
+                    let idx = cursor_w.fetch_add(1, Ordering::SeqCst);
+                    let Some(item) = job.items.get_mut(idx) else {
+                        break;
+                    };
+                    item.status = "preparing".to_string();
+                    item.step = "preparing".to_string();
+                    item.started_at = Some(Utc::now().to_rfc3339());
+                    item.message = Some("正在准备任务".to_string());
+                    let dispatched = item.clone();
+                    recompute_job_counts(job);
+                    job.advance_revision();
+                    (job.revision, dispatched)
                 };
-
+                let account_id = item.account_id;
+                emit_item_updated(
+                    &app_w,
+                    job_id_w.clone(),
+                    revision,
+                    item,
+                    None,
+                    None,
+                    false,
+                    false,
+                );
                 handled_any = true;
-                execute_automation_item(&app_w, &inner_w, &job_id_w, &config_w, *account_id).await;
+                execute_automation_item(&app_w, &inner_w, &job_id_w, &config_w, account_id).await;
             }
         }));
     }
@@ -1154,6 +1206,7 @@ async fn run_scheduler_loop(
                 job.pause_reason = None;
                 job.pause_message = None;
                 job.finished_at = Some(finished_at);
+                job.advance_revision();
                 Some(job.clone())
             } else {
                 None
@@ -1702,7 +1755,6 @@ async fn execute_automation_item(
         return;
     }
 
-    let started_at = Utc::now().to_rfc3339();
     update_item_state(
         app,
         inner,
@@ -1713,7 +1765,6 @@ async fn execute_automation_item(
         false,
         false,
         |it| {
-            it.started_at = Some(started_at);
             it.human_reason = None;
             it.current_url = None;
             it.message = None;

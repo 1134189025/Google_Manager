@@ -31,13 +31,19 @@ import { CountdownBar, EmptyState, FluentIcon } from './glass';
 
 const BROWSER_STATUS_LABELS = {
     none: '未创建',
-    created: '已创建',
+    created: '已关闭',
     running: '运行中',
+    background: '后台驻留',
+    loading: '读取中…',
+    unknown: '状态未知',
 };
 
 const BROWSER_STATUS_TITLES = {
     none: '打开浏览器（首次打开会新建独立配置并进入 Google 登录页）',
-    created: '打开浏览器（使用该账号的独立配置）',
+    created: '浏览器已关闭，点击使用该账号的独立配置打开',
+    background: '浏览器后台驻留，点击打开新窗口',
+    loading: '正在读取浏览器状态…',
+    unknown: '浏览器状态未知，点击尝试打开浏览器',
     running: '浏览器运行中，点击切换到该窗口',
 };
 
@@ -50,10 +56,11 @@ const BrowserButton = ({
     resetting,
     disabled = false,
     automating = false,
+    canFocus = false,
     onOpen,
 }) => {
-    const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
-    const busy = Boolean(opening || resetting || disabled);
+    const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'unknown';
+    const busy = Boolean(opening || resetting || disabled || (!automating && browserStatus === 'loading'));
     const loginLabel = formatBrowserLoginStatusLabel(loginStatus);
     const baseTitle = resetting
         ? '正在重置浏览器…'
@@ -62,7 +69,7 @@ const BrowserButton = ({
             : disabled
                 ? '批量操作进行中，请稍候…'
                 : automating
-                    ? '浏览器自动化运行中，点击聚焦当前自动化窗口'
+                    ? (canFocus ? '点击聚焦自动化浏览器窗口' : `浏览器：${BROWSER_STATUS_LABELS[browserStatus]}｜账号有任务，点击查看任务中心`)
                     : BROWSER_STATUS_TITLES[browserStatus];
     const title = loginLabel && !resetting && !opening && !disabled && !automating
         ? `${baseTitle}｜上次登录态：${loginLabel}`
@@ -70,12 +77,12 @@ const BrowserButton = ({
     return (
         <button
             type="button"
-            onClick={() => onOpen(account)}
+            onClick={() => onOpen(account, automating)}
             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="gm-icon-btn gm-row-action-btn gm-browser-btn"
-            data-status={automating ? 'running' : browserStatus}
+            data-status={browserStatus}
             title={title}
-            aria-label={automating ? '聚焦自动化浏览器窗口' : `打开浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
+            aria-label={baseTitle}
             disabled={busy}
         >
             <FluentIcon name="browser" size={15} />
@@ -85,20 +92,25 @@ const BrowserButton = ({
 
 /** 单账号完全重置独立浏览器按钮 */
 const ResetBrowserButton = ({ account, status, resetting, busy, automating = false, onReset }) => {
-    const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'none';
-    const hasProfile = browserStatus !== 'none';
+    const browserStatus = BROWSER_STATUS_LABELS[status] ? status : 'unknown';
+    const hasProfile = ['created', 'running', 'background'].includes(browserStatus);
+    const missingHint = {
+        loading: '正在读取浏览器状态…',
+        unknown: '浏览器状态未知，暂不可重置',
+        none: '尚未创建浏览器配置，无需重置',
+    }[browserStatus];
     const disabled = !hasProfile || Boolean(resetting || busy || automating);
     const title = resetting
         ? '正在完全重置浏览器…'
         : automating
-            ? '浏览器自动化任务进行中，暂不可重置'
+            ? '账号有任务，暂不可重置'
             : !hasProfile
-                ? '尚未创建浏览器配置，无需重置'
+                ? missingHint
                 : busy
                     ? '浏览器或批量操作进行中，请稍候…'
-                    : browserStatus === 'running'
-                        ? '完全重置浏览器（将自动关闭运行中的窗口，彻底清空登录态、Cookie 与全部本地数据）'
-                        : '完全重置浏览器（彻底删除配置目录，清空登录态、Cookie 与全部本地数据）';
+                    : browserStatus === 'background'
+                        ? '完全重置浏览器（将关闭后台驻留实例并清空全部本地数据）'
+                        : '完全重置浏览器（将关闭该账号的浏览器并清空登录态、Cookie 与全部本地数据）';
     return (
         <button
             type="button"
@@ -107,7 +119,7 @@ const ResetBrowserButton = ({ account, status, resetting, busy, automating = fal
             className="gm-icon-btn gm-row-action-btn gm-browser-reset-btn"
             data-status={browserStatus}
             title={title}
-            aria-label={`重置浏览器（${BROWSER_STATUS_LABELS[browserStatus]}）`}
+            aria-label={title}
             disabled={disabled}
         >
             {resetting ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
@@ -514,6 +526,8 @@ const AccountTable = ({
     onSmsCopy,
     // 账号独立浏览器
     browserStatuses,
+    browserStatusLoading = false,
+    canFocusAutomation,
     openingBrowserIds,
     resettingBrowserIds,
     isBatchProcessing = false,
@@ -1000,15 +1014,9 @@ const AccountTable = ({
                                     : familyRoleKey === 'member'
                                         ? '成员'
                                         : '';
-                            const autoItem = automationItemsById?.[acc.id] || null;
-                            const isAutoActive = Boolean(
-                                autoItem
-                                && autoItem.status !== 'pending'
-                                && autoItem.status !== 'succeeded'
-                                && autoItem.status !== 'skipped'
-                                && autoItem.status !== 'failed'
-                                && autoItem.status !== 'cancelled',
-                            );
+                            const isRowAutomating = Boolean(automatingAccountIds?.has(acc.id));
+                            const autoItem = isRowAutomating ? automationItemsById?.[acc.id] : null;
+                            const isAutoActive = Boolean(autoItem && autoItem.status !== 'pending');
                             const autoMeta = isAutoActive ? getAutomationItemStatusMeta(autoItem.status) : null;
                             const statusMismatch = hasPendingStatusMismatch(acc, probe);
                             const isRowProbing = Boolean(probingIds?.has(acc.id));
@@ -1038,7 +1046,6 @@ const AccountTable = ({
                             const probeTooltip = probeTooltipParts.join('｜');
                             const isRowOpening = Boolean(openingBrowserIds?.has(acc.id));
                             const isRowResetting = Boolean(resettingBrowserIds?.has(acc.id));
-                            const isRowAutomating = Boolean(automatingAccountIds?.has(acc.id) || isAutoActive);
                             const isRowActionLocked = Boolean(
                                 isBatchProcessing || isRowOpening || isRowResetting || isRowAutomating,
                             );
@@ -1128,7 +1135,7 @@ const AccountTable = ({
                                         onClick={() => toggleStatus(acc.id)}
                                         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                         title={isRowAutomating
-                                            ? '浏览器自动化任务进行中，暂不可切换状态'
+                                            ? '账号有任务，暂不可切换状态'
                                             : `${entitlementTooltip}\n${membershipTooltip ? `Google One 订阅 · ${membershipTooltip}\n` : ''}点击切换状态（普通 → Pro → Ultra Lite → Ultra）`}
                                         className={`gm-badge pro-toggle whitespace-nowrap ${statusMeta.badgeClass}`}
                                     >
@@ -1222,19 +1229,20 @@ const AccountTable = ({
                                         {onOpenBrowser && (
                                             <BrowserButton
                                                 account={acc}
-                                                status={browserStatuses?.[acc.email]}
+                                                status={browserStatuses?.[acc.email] ?? (browserStatusLoading ? 'loading' : 'unknown')}
                                                 loginStatus={probe?.browserLoginStatus}
                                                 opening={isRowOpening}
                                                 resetting={isRowResetting}
                                                 disabled={Boolean(isBatchProcessing)}
                                                 automating={isRowAutomating}
+                                                canFocus={isRowAutomating && canFocusAutomation?.(acc)}
                                                 onOpen={onOpenBrowser}
                                             />
                                         )}
                                         {onResetBrowser && (
                                             <ResetBrowserButton
                                                 account={acc}
-                                                status={browserStatuses?.[acc.email]}
+                                                status={browserStatuses?.[acc.email] ?? (browserStatusLoading ? 'loading' : 'unknown')}
                                                 resetting={isRowResetting}
                                                 busy={Boolean(isBatchProcessing || isRowOpening)}
                                                 automating={isRowAutomating}
@@ -1250,7 +1258,7 @@ const AccountTable = ({
                                                 className="gm-icon-btn gm-row-action-btn"
                                                 title={
                                                     isRowAutomating
-                                                        ? '浏览器自动化任务进行中，请在任务中心查看进度'
+                                                        ? '账号有任务，请在任务中心查看进度'
                                                         : isRowProbing
                                                             ? '正在检测权益 / 反重力 / Colab…'
                                                             : '自动检测账号权益、反重力与 Colab 计算单元'
@@ -1268,7 +1276,7 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            title={isRowAutomating ? '浏览器自动化任务进行中，暂不可编辑' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑')}
+                                            title={isRowAutomating ? '账号有任务，暂不可编辑' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '编辑')}
                                         >
                                             <FluentIcon name="edit" size={14} />
                                         </button>
@@ -1278,7 +1286,7 @@ const AccountTable = ({
                                             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                                             disabled={isRowActionLocked}
                                             className="gm-icon-btn gm-row-action-btn"
-                                            title={isRowAutomating ? '浏览器自动化任务进行中，暂不可删除' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除')}
+                                            title={isRowAutomating ? '账号有任务，暂不可删除' : (isRowActionLocked ? '浏览器或批量操作进行中，请稍候…' : '删除')}
                                         >
                                             <FluentIcon name="trash" size={14} />
                                         </button>

@@ -74,9 +74,11 @@ export interface BackupInfo {
  * 账号独立浏览器的配置目录状态：
  * - none     还没有配置目录（从未打开过）
  * - created  有配置目录，浏览器未运行
- * - running  浏览器正在运行
+ * - background  Windows 下进程仍占用配置，但没有可见主窗口
+ * - running  浏览器正在运行（Windows 下有主窗口，含最小化）
+ * - unknown  无法核对窗口或状态值无效，不能据此判断配置空闲
  */
-export type BrowserStatus = 'none' | 'created' | 'running';
+export type BrowserStatus = 'none' | 'created' | 'background' | 'running' | 'unknown';
 
 /** 以邮箱为键的状态表（键是原始邮箱，不能做大小写/命名转换） */
 export type BrowserStatusMap = Record<string, BrowserStatus>;
@@ -890,6 +892,7 @@ export type AutomationJobStatus = 'idle' | 'running' | 'paused' | 'stopping' | '
 
 export type AutomationItemStatus =
   | 'pending'
+  | 'preparing'
   | 'launching'
   | 'logging_in'
   | 'waiting_human'
@@ -968,6 +971,7 @@ export interface AutomationItemSnapshot {
 
 export interface AutomationJobSnapshot {
   jobId: string;
+  revision?: number;
   mode: AutomationJobMode;
   status: AutomationJobStatus;
   concurrency: number;

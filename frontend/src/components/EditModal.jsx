@@ -8,8 +8,8 @@ import {
     describeClearCacheResult,
     describeResetProfilesResult,
     hasResetProfilesIssue,
-    toNonNegativeInt,
 } from '../utils/browserUtils';
+import useBrowserStatus, { queryBrowserStatuses } from '../hooks/useBrowserStatus';
 import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import {
@@ -24,11 +24,11 @@ const inputClassName = 'gm-input';
 const BROWSER_STATUS_META = {
     loading: { label: '读取中…', color: 'var(--text-3)' },
     none: { label: '未创建', color: 'var(--text-3)' },
-    created: { label: '已创建', color: 'var(--text)' },
+    created: { label: '已关闭', color: 'var(--text)' },
     running: { label: '运行中', color: 'var(--accent)' },
+    background: { label: '后台驻留', color: 'var(--warning)' },
+    unknown: { label: '状态未知，正在重试', color: 'var(--text-2)' },
 };
-
-const VALID_BROWSER_STATUSES = new Set(['none', 'created', 'running']);
 
 const EditModal = ({
     account,
@@ -83,12 +83,11 @@ const EditModal = ({
     const [quickCatName, setQuickCatName] = useState('');
     const [quickCatError, setQuickCatError] = useState('');
     const [addingQuickCat, setAddingQuickCat] = useState(false);
-    const [browserStatusState, setBrowserStatusState] = useState(() => ({
-        session: currentSession,
-        accountId: currentAccountId,
-        email: currentEmail,
-        status: (currentEmail && typeof api?.getBrowserStatuses === 'function') ? 'loading' : 'none',
-    }));
+    const { browserStatuses, loading, refresh: refreshModalBrowserStatus } = useBrowserStatus({
+        accounts: [account],
+        enabled: Boolean(currentEmail),
+        getBrowserStatuses: api.getBrowserStatuses,
+    });
     const [browserBusyState, setBrowserBusyState] = useState(null);
     const [externalCredNotice, setExternalCredNotice] = useState('');
 
@@ -132,13 +131,11 @@ const EditModal = ({
         setExternalCredNotice('');
     }, [account?.id]);
 
-    const browserStatus = (
-        browserStatusState.session === currentSession
-        && browserStatusState.accountId === currentAccountId
-        && browserStatusState.email === currentEmail
-    )
-        ? browserStatusState.status
-        : (currentEmail && typeof api?.getBrowserStatuses === 'function' ? 'loading' : 'none');
+    const browserStatus = browserStatuses[currentEmail] ?? (loading ? 'loading' : 'unknown');
+    const hasProfile = ['created', 'running', 'background'].includes(browserStatus);
+    const canReset = hasProfile && !isAutomating;
+    const resetStatusRef = useRef(null);
+    resetStatusRef.current = canReset ? browserStatus : null;
 
     const emailInput = (
         emailDraft.session === currentSession
@@ -186,47 +183,6 @@ const EditModal = ({
         setSmsError('');
     }, [account?.id, account?.groupName]);
 
-    useEffect(() => {
-        const targetSession = modalSessionRef.current;
-        const targetAccountId = account?.id ?? null;
-        const targetEmail = account?.email ?? '';
-        const updateStatus = (nextStatus) => {
-            setBrowserStatusState(prev => (
-                prev.session === targetSession
-                && prev.accountId === targetAccountId
-                && prev.email === targetEmail
-                && prev.status === nextStatus
-                    ? prev
-                    : {
-                        session: targetSession,
-                        accountId: targetAccountId,
-                        email: targetEmail,
-                        status: nextStatus,
-                    }
-            ));
-        };
-
-        if (!targetEmail || typeof api?.getBrowserStatuses !== 'function') {
-            updateStatus('none');
-            return undefined;
-        }
-        let cancelled = false;
-        updateStatus('loading');
-        Promise.resolve()
-            .then(() => api.getBrowserStatuses([targetEmail]))
-            .then(result => {
-                if (cancelled || !mountedRef.current || modalSessionRef.current !== targetSession) return;
-                const status = result?.success ? (result.data?.[targetEmail] || 'none') : 'none';
-                const next = VALID_BROWSER_STATUSES.has(status) ? status : 'none';
-                updateStatus(next);
-            })
-            .catch(() => {
-                if (cancelled || !mountedRef.current || modalSessionRef.current !== targetSession) return;
-                updateStatus('none');
-            });
-        return () => { cancelled = true; };
-    }, [account?.id, account?.email]);
-
     const activeTags = useMemo(
         () => splitDelimitedGroupNames(groupText),
         [groupText],
@@ -239,26 +195,6 @@ const EditModal = ({
         && activeAccountIdRef.current === targetAccountId
         && modalSessionRef.current === targetSession
         && (targetEmail === undefined || activeEmailRef.current === targetEmail);
-
-    const refreshModalBrowserStatus = async (targetAccountId, targetEmail, targetSession) => {
-        if (!targetEmail || typeof api?.getBrowserStatuses !== 'function') return;
-        try {
-            const statusRes = await api.getBrowserStatuses([targetEmail]);
-            if (!isActiveTarget(targetAccountId, targetSession, targetEmail)) return;
-            if (statusRes?.success) {
-                const status = statusRes.data?.[targetEmail] || 'none';
-                const next = VALID_BROWSER_STATUSES.has(status) ? status : 'none';
-                setBrowserStatusState({
-                    session: targetSession,
-                    accountId: targetAccountId,
-                    email: targetEmail,
-                    status: next,
-                });
-            }
-        } catch {
-            // 忽略状态刷新异常
-        }
-    };
 
     const handleOpenProfileDir = async () => {
         if (browserBusyRef.current || browserBusyAction) return;
@@ -300,7 +236,7 @@ const EditModal = ({
             }
             onNotify?.(describeClearCacheResult(result.data));
             if (isActiveTarget(targetAccountId, targetSession, targetEmail)) {
-                await refreshModalBrowserStatus(targetAccountId, targetEmail, targetSession);
+                await refreshModalBrowserStatus();
             }
         } catch (err) {
             if (isActiveTarget(targetAccountId, targetSession, targetEmail)) {
@@ -315,7 +251,7 @@ const EditModal = ({
     };
 
     const handleResetAccountBrowser = async () => {
-        if (browserBusyRef.current || browserBusyAction) return;
+        if (!canReset || browserBusyRef.current || browserBusyAction) return;
         const targetAccountId = account.id;
         const targetEmail = account.email;
         const targetSession = modalSessionRef.current;
@@ -323,9 +259,9 @@ const EditModal = ({
         browserBusyRef.current = confirmToken;
         setBrowserBusyState(confirmToken);
         try {
-            const runningHint = browserStatus === 'running'
-                ? '\n该账号浏览器当前正在运行，重置前将自动关闭其窗口（不影响其他账号与系统默认浏览器）。'
-                : '';
+            const runningHint = browserStatus === 'background'
+                ? '\n浏览器当前在后台驻留，重置前将自动关闭该账号的后台实例。'
+                : '\n如有运行中的窗口或后台驻留实例，重置前将自动关闭（不影响其他账号与系统默认浏览器）。';
             const confirmed = await confirmDialog(
                 `确定完全重置账号「${targetEmail}」的独立浏览器吗？\n\n此操作将彻底删除其浏览器配置目录（包含登录状态、Cookie、书签、扩展与全部本地数据），恢复为首次打开时的全新状态；账号记录本身不受影响。${runningHint}\n此操作不可撤销。`,
                 {
@@ -336,6 +272,13 @@ const EditModal = ({
                 },
             );
             if (!confirmed || !isActiveTarget(targetAccountId, targetSession, targetEmail)) return;
+            const latest = await queryBrowserStatuses(api.getBrowserStatuses, [targetEmail]);
+            if (!isActiveTarget(targetAccountId, targetSession, targetEmail) || browserBusyRef.current !== confirmToken) return;
+            if (resetStatusRef.current !== browserStatus || latest?.[targetEmail] !== browserStatus) {
+                refreshModalBrowserStatus();
+                onNotify?.('浏览器状态已变化、无法确认或账号有任务，已取消重置，请核对后重试', 'warning');
+                return;
+            }
 
             const resetToken = { accountId: targetAccountId, session: targetSession, action: 'reset' };
             browserBusyRef.current = resetToken;
@@ -350,15 +293,7 @@ const EditModal = ({
                 const hasIssue = hasResetProfilesIssue(data);
                 onNotify?.(describeResetProfilesResult(data), hasIssue ? 'error' : 'success');
                 if (isActiveTarget(targetAccountId, targetSession, targetEmail)) {
-                    if (toNonNegativeInt(data.reset) > 0) {
-                        setBrowserStatusState({
-                            session: targetSession,
-                            accountId: targetAccountId,
-                            email: targetEmail,
-                            status: 'none',
-                        });
-                    }
-                    await refreshModalBrowserStatus(targetAccountId, targetEmail, targetSession);
+                    await refreshModalBrowserStatus();
                 }
                 onBrowserStateChanged?.();
             } finally {
@@ -379,8 +314,16 @@ const EditModal = ({
         }
     };
 
-    const statusMeta = BROWSER_STATUS_META[browserStatus] || BROWSER_STATUS_META.none;
-    const hasProfile = browserStatus === 'created' || browserStatus === 'running';
+    const statusMeta = BROWSER_STATUS_META[browserStatus] || BROWSER_STATUS_META.unknown;
+    const statusHint = loading ? '正在读取浏览器状态…'
+        : browserStatus === 'unknown' ? '浏览器状态未知，请等待自动重试' : '';
+    const blockedHint = isAutomating ? '账号有任务，请在任务结束后再操作' : statusHint;
+    const cacheHint = blockedHint || ({
+        running: '浏览器运行中，请先关闭再清理缓存',
+        background: '浏览器后台驻留，请完全退出后再清理缓存',
+        none: '尚未创建浏览器配置，无需清理缓存',
+        created: '仅清理缓存，保留登录状态与扩展',
+    })[browserStatus];
     const hasUnsavedEmailChange = emailInput.trim().toLowerCase() !== (account.email || '').trim().toLowerCase();
 
     const hasTag = (catName) => {
@@ -734,11 +677,7 @@ const EditModal = ({
                                         onClick={handleOpenProfileDir}
                                         disabled={!hasProfile || Boolean(browserBusyAction)}
                                         className="gm-btn gm-btn-secondary gm-btn-sm"
-                                        title={browserStatus === 'loading'
-                                            ? '正在读取浏览器状态…'
-                                            : hasProfile
-                                                ? '在系统文件管理器中打开该账号的配置目录'
-                                                : '尚未创建浏览器配置目录'}
+                                        title={statusHint || (hasProfile ? '在系统文件管理器中打开该账号的配置目录' : '尚未创建浏览器配置目录')}
                                     >
                                         <FolderOpen size={13} />
                                         <span>打开配置目录</span>
@@ -746,15 +685,9 @@ const EditModal = ({
                                     <button
                                         type="button"
                                         onClick={handleClearAccountCache}
-                                        disabled={!hasProfile || browserStatus === 'running' || Boolean(browserBusyAction)}
+                                        disabled={browserStatus !== 'created' || isAutomating || Boolean(browserBusyAction)}
                                         className="gm-btn gm-btn-secondary gm-btn-sm"
-                                        title={browserStatus === 'loading'
-                                            ? '正在读取浏览器状态…'
-                                            : browserStatus === 'running'
-                                                ? '浏览器运行中，请先关闭再清理缓存'
-                                                : !hasProfile
-                                                    ? '尚未创建浏览器配置，无需清理缓存'
-                                                    : '仅清理缓存，保留登录状态与扩展'}
+                                        title={cacheHint}
                                     >
                                         <Eraser size={13} />
                                         <span>{browserBusyAction === 'clearCache' ? '清理中…' : '清理缓存'}</span>
@@ -762,13 +695,11 @@ const EditModal = ({
                                     <button
                                         type="button"
                                         onClick={handleResetAccountBrowser}
-                                        disabled={!hasProfile || Boolean(browserBusyAction)}
+                                        disabled={!canReset || Boolean(browserBusyAction)}
                                         className="gm-btn gm-btn-danger-outline gm-btn-sm"
-                                        title={browserStatus === 'loading'
-                                            ? '正在读取浏览器状态…'
-                                            : hasProfile
-                                                ? '彻底删除该账号的浏览器配置目录（清空登录态、Cookie 与全部本地数据；运行中会自动关闭）'
-                                                : '尚未创建浏览器配置，无需重置'}
+                                        title={blockedHint || (hasProfile
+                                            ? '彻底删除该账号的浏览器配置目录（自动关闭窗口或后台驻留实例，清空登录态、Cookie 与全部本地数据）'
+                                            : '尚未创建浏览器配置，无需重置')}
                                     >
                                         {browserBusyAction === 'reset'
                                             ? <Loader2 size={13} className="animate-spin" />
@@ -783,7 +714,7 @@ const EditModal = ({
                                 </p>
                             )}
                             <p className="text-[11px] gm-text-3 leading-5">
-                                「清理缓存」保留登录态与 Cookie；「完全重置浏览器」会彻底删除配置目录（运行中将自动关闭），下次打开回到首次登录状态，不影响上方账号记录。
+                                「清理缓存」保留登录态与 Cookie；「完全重置浏览器」会彻底删除配置目录（自动关闭窗口或后台驻留实例），下次打开回到首次登录状态，不影响上方账号记录。
                             </p>
                         </div>
                     </div>
