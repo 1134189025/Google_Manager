@@ -137,6 +137,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
             let _ = window.unminimize();
         }
         let _ = window.set_focus();
+        let _ = window.emit("main-window-visibility-changed", ());
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             force_foreground_window(hwnd.0);
@@ -147,6 +148,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 pub fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        let _ = window.emit("main-window-visibility-changed", ());
     }
 }
 
@@ -227,6 +229,7 @@ pub fn handle_window_close_requested(window: &Window, api: &CloseRequestApi) {
         CLOSE_BEHAVIOR_MINIMIZE => {
             api.prevent_close();
             let _ = window.hide();
+            let _ = window.emit("main-window-visibility-changed", ());
         }
         CLOSE_BEHAVIOR_QUIT => {
             quit_app(app);

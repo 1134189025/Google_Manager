@@ -1272,8 +1272,9 @@ pub fn get_account_categories(db: State<Database>) -> Result<Vec<AccountCategory
 pub fn create_account_category(
     db: State<Database>,
     category: AccountCategoryInput,
+    generation: u64,
 ) -> Result<AccountCategory, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::create_account_category(&conn, &category)
 }
 
@@ -1282,14 +1283,15 @@ pub fn update_account_category(
     db: State<Database>,
     id: i64,
     category: AccountCategoryInput,
+    generation: u64,
 ) -> Result<AccountCategory, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::update_account_category(&conn, id, &category)
 }
 
 #[tauri::command]
-pub fn delete_account_category(db: State<Database>, id: i64) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn delete_account_category(db: State<Database>, generation: u64, id: i64) -> Result<(), String> {
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::delete_account_category(&conn, id)
 }
 
@@ -1468,7 +1470,9 @@ pub async fn probe_account(
     browser_coord: State<'_, BrowserProbeCoordinator>,
     account_id: i64,
     options: Option<AccountProbeOptions>,
+    generation: u64,
 ) -> Result<AccountProbeRunResult, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     account_probe::probe_single_account(
         &db,
         &in_flight,
@@ -1482,9 +1486,10 @@ pub async fn probe_account(
 #[tauri::command]
 pub fn apply_detected_account_status(
     db: State<Database>,
+    generation: u64,
     account_id: i64,
 ) -> Result<ApplyDetectedStatusResult, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     let (account, probe) = assets_db::apply_detected_account_status_manual(&conn, account_id)?;
     Ok(ApplyDetectedStatusResult { account, probe })
 }
@@ -1494,8 +1499,9 @@ pub fn set_account_manual_status_lock(
     db: State<Database>,
     account_id: i64,
     locked: bool,
+    generation: u64,
 ) -> Result<AccountProbeView, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::set_account_manual_status_lock(&conn, account_id, locked)
 }
 
@@ -1521,9 +1527,10 @@ pub async fn start_automation_job(
     app: AppHandle,
     mgr: State<'_, BrowserAutomationManager>,
     request: StartAutomationJobRequest,
+    generation: u64,
 ) -> Result<AutomationJobSnapshot, String> {
     let inner_mgr = (*mgr).clone();
-    tauri::async_runtime::spawn_blocking(move || inner_mgr.start_job(app, request))
+    tauri::async_runtime::spawn_blocking(move || inner_mgr.start_job(app, request, generation))
         .await
         .map_err(|e| format!("启动自动化任务线程异常：{}", e))?
 }
@@ -2045,7 +2052,9 @@ pub async fn import_account_cookies(
     db: State<'_, Database>,
     account_id: i64,
     input: ImportAccountCookiesInput,
+    generation: u64,
 ) -> Result<AccountCookieSummary, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     let raw_cookies_opt = input
         .raw_cookies
         .as_deref()
@@ -2218,7 +2227,9 @@ pub async fn import_account_cookies(
 pub async fn sync_firefox_profile_cookies(
     db: State<'_, Database>,
     root_dir: Option<String>,
+    generation: u64,
 ) -> Result<SyncFirefoxCookiesResult, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     let (settings, accounts) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let settings = assets_db::get_protocol_settings(&conn)?;
@@ -2510,7 +2521,9 @@ pub async fn sync_firefox_profile_cookies(
 pub async fn verify_account_cookie_session(
     db: State<'_, Database>,
     account_id: i64,
+    generation: u64,
 ) -> Result<ProtocolSessionVerifyCommandResult, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     let (email, stored, runtime_cfg) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let account = database::get_account_by_id(&conn, account_id)?;
@@ -2616,8 +2629,9 @@ pub async fn verify_account_cookie_session(
 pub fn clear_account_cookies(
     db: State<Database>,
     account_id: i64,
+    generation: u64,
 ) -> Result<AccountCookieSummary, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::clear_account_cookies(&conn, account_id)?;
     assets_db::get_account_cookie_summary(&conn, account_id)
 }
@@ -2627,7 +2641,9 @@ pub async fn submit_antigravity_appeal(
     db: State<'_, Database>,
     account_id: i64,
     mode: Option<String>,
+    generation: u64,
 ) -> Result<AntigravityAppealCommandResult, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     let (email, stored, runtime_cfg) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let account = database::get_account_by_id(&conn, account_id)?;
@@ -2814,7 +2830,9 @@ pub async fn probe_account_flow(
     db: State<'_, Database>,
     in_flight: State<'_, AccountProbeInFlight>,
     account_id: i64,
+    generation: u64,
 ) -> Result<AccountProbeRunResult, String> {
+    let _operation = crate::commands::account_operation(generation)?;
     let _guard = in_flight.try_acquire(account_id)?;
 
     let (email, stored, runtime_cfg) = {

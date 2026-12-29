@@ -40,13 +40,6 @@ const getGreetingByHour = (hour) => {
     return '晚上好，今天还顺利吗？';
 };
 
-const parseDbTimeMs = (value) => {
-    const raw = formatDbTimestamp(value);
-    if (!raw) return 0;
-    const ts = Date.parse(raw.replace(' ', 'T'));
-    return Number.isNaN(ts) ? 0 : ts;
-};
-
 const mapBadgeTone = (tone) => {
     if (tone === 'danger') return 'bad';
     if (tone === 'warning') return 'warn';
@@ -61,7 +54,9 @@ const mapBadgeTone = (tone) => {
  * - 即将到期续费与待办备忘双栏 + 8 大数字资产工作区磁贴 + 活跃浏览器与最近更新
  */
 const HomeView = ({
-    accounts = [],
+    summary,
+    summaryFailed,
+    onRetrySummary,
     accountCategories = [],
     browserStatuses = {},
     accountProbes = {},
@@ -92,16 +87,9 @@ const HomeView = ({
     }, []);
 
     const stats = useMemo(() => {
-        let proCount = 0;
-        let ultraLiteCount = 0;
-        let ultraCount = 0;
-        let smsCount = 0;
+        const accounts = summary?.browserAccounts ?? [];
         let agyIssueCount = 0;
         for (const acc of accounts) {
-            if (acc.status === 'pro') proCount += 1;
-            else if (acc.status === 'ultra_lite') ultraLiteCount += 1;
-            else if (acc.status === 'ultra') ultraCount += 1;
-            if (acc.smsUrl && String(acc.smsUrl).trim()) smsCount += 1;
             const probeStatus = accountProbes?.[acc.id]?.antigravityStatus;
             if (probeStatus === 'banned' || probeStatus === 'verify_required') {
                 agyIssueCount += 1;
@@ -109,27 +97,19 @@ const HomeView = ({
         }
         const runningAccounts = accounts.filter(acc => browserStatuses[acc.email] === 'running');
         return {
-            total: accounts.length,
-            pro: proCount,
-            ultraLite: ultraLiteCount,
-            ultra: ultraCount,
-            sms: smsCount,
+            total: summary?.total ?? '—',
+            pro: summary?.pro ?? '—',
+            ultraLite: summary?.ultraLite,
+            ultra: summary?.ultra,
+            sms: summary?.sms ?? '—',
             agyIssues: agyIssueCount,
             runningAccounts,
-            runningCount: runningAccounts.length,
+            runningCount: summary ? runningAccounts.length : '—',
         };
-    }, [accounts, browserStatuses, accountProbes]);
+    }, [summary, browserStatuses, accountProbes]);
 
-    const recentAccounts = useMemo(() => {
-        if (accounts.length === 0) return [];
-        return [...accounts]
-            .sort((a, b) => {
-                const diff = parseDbTimeMs(b.updatedAt || b.createdAt) - parseDbTimeMs(a.updatedAt || a.createdAt);
-                if (diff !== 0) return diff;
-                return (Number(b.id) || 0) - (Number(a.id) || 0);
-            })
-            .slice(0, 5);
-    }, [accounts]);
+    const recentAccounts = summary?.recentAccounts ?? [];
+    const summaryMessage = summaryFailed ? '账号摘要加载失败' : loading ? '正在加载账号数据…' : '';
 
     const effectiveFx = fxInfo || {
         rate: DEFAULT_USD_CNY_RATE,
@@ -284,7 +264,12 @@ const HomeView = ({
             <div className="page page-in">
                 <h2 className="hello">{greeting}</h2>
                 <p className="hello-sub">
-                    当前管理 <b>{stats.total}</b> 个谷歌账号，本月周期费用折合{' '}
+                    {summaryMessage ? (
+                        <span role="status">
+                            {summaryMessage}
+                            {summaryFailed && <button type="button" className="btn link" onClick={onRetrySummary}>重试</button>}
+                        </span>
+                    ) : <>当前管理 <b>{stats.total}</b> 个谷歌账号</>}，本月周期费用折合{' '}
                     <b>{formatCnyAmount(unifiedSpend.monthlyCny)}</b>，90 天内有{' '}
                     <b>{upcomingRenewals.length}</b> 项待续费、<b>{pendingRemindersCount}</b> 条待办提醒。
                 </p>
@@ -571,7 +556,7 @@ const HomeView = ({
                                 </div>
                             ) : (
                                 <div className="gm-home-empty" style={{ padding: '4px 2px' }}>
-                                    暂无运行中的独立浏览器
+                                    {summaryMessage || '暂无运行中的独立浏览器'}
                                 </div>
                             )}
                         </div>
@@ -632,7 +617,7 @@ const HomeView = ({
                                 </ul>
                             ) : (
                                 <div className="gm-home-empty">
-                                    {loading ? '正在加载账号数据…' : '暂无账号记录，可点击导入账号'}
+                                    {summaryMessage || '暂无账号记录，可点击导入账号'}
                                 </div>
                             )}
                         </div>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isWindowVisible, subscribeVisibility } from './windowVisibility';
 
 /**
  * 账号独立浏览器的配置目录状态轮询
@@ -61,9 +62,13 @@ const useBrowserStatus = ({
         let requestId = 0;
         let inFlight = false;
         let expiry;
-        const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        let timer;
+        let disposed = false;
+        let queued;
+        let lastStart = -Infinity;
         const read = async () => {
-            if (hidden()) return null;
+            if (disposed || !isWindowVisible()) return null;
+            lastStart = performance.now();
             const id = ++requestId;
             inFlight = true;
             const result = await queryBrowserStatuses(fetcherRef.current, emails);
@@ -77,25 +82,39 @@ const useBrowserStatus = ({
             if (result) expiry = setTimeout(() => setSnapshot({ key, statuses: EMPTY }), period + REQUEST_TIMEOUT_MS);
             return result;
         };
+        // 合并同轮刷新；显式操作后的刷新仍须使操作前已发出的查询失效。
+        const enqueue = () => {
+            if (!queued) queued = Promise.resolve().then(() => {
+                queued = undefined;
+                return read();
+            });
+            return queued;
+        };
+        const poll = () => {
+            if (!inFlight && performance.now() - lastStart >= Math.min(250, period / 2)) enqueue();
+        };
         const onVisibility = () => {
             requestId++;
             inFlight = false;
+            clearInterval(timer);
             clearTimeout(expiry);
             setSnapshot(null);
-            if (!hidden()) read();
+            if (!isWindowVisible()) return;
+            enqueue();
+            timer = setInterval(poll, period);
         };
-        refreshRef.current = read;
-        read();
-        const timer = setInterval(() => { if (!inFlight) read(); }, period);
-        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
-        if (typeof window !== 'undefined') window.addEventListener('focus', read);
+        refreshRef.current = enqueue;
+        const unsubscribe = subscribeVisibility(onVisibility);
+        onVisibility();
+        window.addEventListener('focus', poll);
         return () => {
+            disposed = true;
             requestId++;
             refreshRef.current = null;
             clearInterval(timer);
             clearTimeout(expiry);
-            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
-            if (typeof window !== 'undefined') window.removeEventListener('focus', read);
+            unsubscribe();
+            window.removeEventListener('focus', poll);
         };
     }, [key, intervalMs]);
 

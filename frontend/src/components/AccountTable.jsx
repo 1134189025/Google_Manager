@@ -27,7 +27,31 @@ import {
 } from '../utils/accountProbeUtils';
 import { renderInBody } from '../utils/portal';
 import SmsCodeCell from './SmsCodeCell';
+import { useDisplayedTwoFA } from '../hooks/useTwoFA';
 import { CountdownBar, EmptyState, FluentIcon } from './glass';
+
+const TwoFACodeButton = ({ secret, info, onCopy, onEdit, flashed }) => {
+    const { activeTwoFA, getCurrentCode } = useDisplayedTwoFA(secret, info);
+    return (
+        <button
+            type="button"
+            onClick={() => {
+                const code = getCurrentCode();
+                if (code) onCopy(code);
+            }}
+            onDoubleClick={onEdit}
+            onMouseDown={(e) => e.stopPropagation()}
+            className={`gm-cell gm-code-pill select-none flex flex-col items-stretch gap-1 ${flashed ? 'gm-copy-flash' : ''}`}
+            title="单击复制2FA验证码，双击编辑密钥"
+        >
+            <span className="flex items-baseline justify-between gap-1 w-full min-w-0">
+                <span className="gm-code-text otp truncate min-w-0">{activeTwoFA?.code || '生成中…'}</span>
+                <span className="text-[10px] font-mono gm-text-3 tabular-nums shrink-0">{activeTwoFA ? `${activeTwoFA.expiry}s` : ''}</span>
+            </span>
+            <CountdownBar remaining={activeTwoFA?.expiry ?? 0} period={30} />
+        </button>
+    );
+};
 
 const BROWSER_STATUS_LABELS = {
     none: '未创建',
@@ -884,20 +908,13 @@ const AccountTable = ({
                     {acc.secret}
                 </button>
                 {codeInfo ? (
-                    <button
-                        type="button"
-                        onClick={() => handleCopyCell(codeKey, codeInfo.code, '2FA验证码')}
-                        onDoubleClick={(e) => onCellDoubleClick(e, acc.id, 'secret', acc.secret)}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        className={`gm-cell gm-code-pill select-none flex flex-col items-stretch gap-1 ${flashedCellKey === codeKey ? 'gm-copy-flash' : ''}`}
-                        title="单击复制2FA验证码，双击编辑密钥"
-                    >
-                        <span className="flex items-baseline justify-between gap-1 w-full min-w-0">
-                            <span className="gm-code-text otp truncate min-w-0">{codeInfo.code}</span>
-                            <span className="text-[10px] font-mono gm-text-3 tabular-nums shrink-0">{codeInfo.expiry}s</span>
-                        </span>
-                        <CountdownBar remaining={codeInfo.expiry} period={30} />
-                    </button>
+                    <TwoFACodeButton
+                        secret={acc.secret}
+                        info={codeInfo}
+                        flashed={flashedCellKey === codeKey}
+                        onCopy={(code) => handleCopyCell(codeKey, code, '2FA验证码')}
+                        onEdit={(e) => onCellDoubleClick(e, acc.id, 'secret', acc.secret)}
+                    />
                 ) : (
                     <span className="gm-text-3 text-[11px] px-1.5 py-1">
                         生成中…

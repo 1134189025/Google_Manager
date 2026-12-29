@@ -50,7 +50,31 @@ pub const EVENT_AUTOMATION_ITEM_UPDATED: &str = "automation-item-updated";
 pub const EVENT_AUTOMATION_HUMAN_REQUIRED: &str = "automation-human-required";
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RerunTarget {
+    id: i64,
+    email: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RerunGuard {
+    job_id: String,
+    targets: Vec<RerunTarget>,
+}
+
+// 普通任务不带此字段；显式传 null 或拼错字段名不能降级成普通任务。
+fn deserialize_rerun_guard<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RerunGuard>, D::Error> {
+    RerunGuard::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartAutomationJobRequest {
+    #[serde(default, deserialize_with = "deserialize_rerun_guard")]
+    rerun_guard: Option<RerunGuard>,
     pub mode: String, // "login_only" | "full_probe" | "probe_fast_oauth" | "rotate_security" | "protocol_probe" | "protocol_appeal"
     #[serde(default)]
     pub account_ids: Option<Vec<i64>>,
@@ -265,11 +289,26 @@ impl BrowserAutomationManager {
         guard.clone()
     }
 
+    // 调用方持有恢复写许可，检查至清理期间不会有新任务占位。
+    pub(crate) fn ensure_restore_idle(&self) -> Result<(), String> {
+        if self.inner.job_running.load(Ordering::SeqCst) {
+            return Err("自动化任务尚未结束，请停止并等待结束后再恢复备份".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_restored_job(&self) {
+        *self.inner.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub fn start_job(
         &self,
         app: AppHandle,
         request: StartAutomationJobRequest,
+        generation: u64,
     ) -> Result<AutomationJobSnapshot, String> {
+        // 先核对代际并阻止恢复，再占位；调度器接手后由 job_running 继续互斥。
+        let _operation = crate::commands::account_operation(generation)?;
         let mode = request.mode.trim().to_ascii_lowercase();
         if !matches!(
             mode.as_str(),
@@ -297,11 +336,52 @@ impl BrowserAutomationManager {
         }
 
         let init_result = (|| -> Result<(EffectiveJobConfig, Vec<(i64, String)>), String> {
+            // CAS 占位后报告不再被其他启动替换。先释放报告锁，再取数据库锁。
+            let rerun = if let Some(guard) = &request.rerun_guard {
+                let report = self.get_job_state().filter(|job| {
+                    !guard.job_id.trim().is_empty()
+                        && job.job_id == guard.job_id
+                        && matches!(job.status.as_str(), "completed" | "stopped")
+                }).ok_or("原报告已失效，无法重跑异常项")?;
+                let ids = request.account_ids.as_deref().unwrap_or_default();
+                if ids.is_empty() || ids.len() != guard.targets.len() {
+                    return Err("重跑范围不完整，请重新选择账号".into());
+                }
+                Some((guard, report, ids))
+            } else {
+                None
+            };
             let db = app.state::<Database>();
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             let saved = assets_db::get_automation_settings(&conn)?;
             let protocol_settings = assets_db::get_protocol_settings(&conn)?;
             let target_accounts = resolve_target_accounts(&conn, request.account_ids.as_deref())?;
+            if let Some((guard, report, ids)) = rerun {
+                // resolve_target_accounts 会跳过缺失或重复的 ID；历史重跑禁止这种缩小范围。
+                let mut original = HashMap::new();
+                for item in &report.items {
+                    if original.insert(item.account_id, item.email.trim()).is_some() {
+                        return Err("原报告账号冲突，无法重跑异常项".into());
+                    }
+                }
+                let matches = ids.len() == target_accounts.len()
+                    && guard.targets.iter().zip(ids).zip(&target_accounts).all(
+                        |((expected, id), (actual_id, email))| {
+                            let expected_email = expected.email.trim();
+                            expected.id > 0
+                                && expected.id == *id
+                                && id == actual_id
+                                && !expected_email.is_empty()
+                                && expected_email.eq_ignore_ascii_case(email.trim())
+                                && original.get(id).is_some_and(|old| {
+                                    expected_email.eq_ignore_ascii_case(old)
+                                })
+                        },
+                    );
+                if !matches {
+                    return Err("账号已变更或缺失，无法重跑整组异常项。请刷新后发起新任务".into());
+                }
+            }
             if target_accounts.is_empty() {
                 return Err("没有可执行的账号".to_string());
             }
@@ -1219,11 +1299,10 @@ async fn run_scheduler_loop(
         snap
     };
 
-    inner.job_running.store(false, Ordering::SeqCst);
-
     if let Some(snap) = final_snapshot {
         emit_job_updated(&app, &snap);
     }
+    inner.job_running.store(false, Ordering::SeqCst);
 }
 
 struct ActiveItemGuard {

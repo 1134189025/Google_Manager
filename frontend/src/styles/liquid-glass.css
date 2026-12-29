@@ -19,7 +19,7 @@
 }
 
 /* 边缘折射层 — 仅在 Chromium / WebView2 生成 SDF lens 滤镜后启用 */
-.lens-on .glass.has-lens {
+.lens-on .glass[data-lens-id] {
   -webkit-backdrop-filter: var(--lens) blur(var(--g-blur)) saturate(var(--g-sat)) brightness(var(--g-bright));
   backdrop-filter: var(--lens) blur(var(--g-blur)) saturate(var(--g-sat)) brightness(var(--g-bright));
 }
@@ -63,7 +63,7 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .glass,
-  .lens-on .glass.has-lens {
+  .lens-on .glass[data-lens-id] {
     background: var(--g-bg-strong);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -1197,7 +1197,8 @@ button.row {
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 1s linear, background var(--t-fast);
+  transform-origin: left center;
+  transition: none;
 }
 .otp-bar.low > span { background: var(--orange-dot); }
 .otp-bar.crit > span { background: var(--red-dot); }

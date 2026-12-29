@@ -173,17 +173,15 @@ pub fn query_accounts_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<Accou
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
+    // bundled SQLite 的 json_each 只绑定一个参数，超大选择仍全局去重、倒序。
+    let ids_json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
     let query = format!(
-        "SELECT {} FROM accounts WHERE id IN ({}) AND deleted_at IS NULL ORDER BY id DESC",
-        ACCOUNT_COLUMNS,
-        placeholders.join(", ")
+        "SELECT {} FROM accounts WHERE id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL ORDER BY id DESC",
+        ACCOUNT_COLUMNS
     );
-    let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+    let mut stmt = conn.prepare_cached(&query).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params_refs.as_slice(), map_row_to_account)
+        .query_map([ids_json], map_row_to_account)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
@@ -195,10 +193,11 @@ pub fn query_accounts_for_export(
     account_ids: Option<&[i64]>,
     search: Option<&str>,
 ) -> Result<Vec<Account>, String> {
-    if let Some(ids) = account_ids.filter(|ids| !ids.is_empty()) {
-        query_accounts_by_ids(conn, ids)
-    } else {
-        query_accounts(conn, search)
+    match account_ids {
+        // 兼容旧内部调用：空列表仅在明确提供非空搜索词时回退到搜索。
+        Some([]) if search.is_some_and(|s| !s.trim().is_empty()) => query_accounts(conn, search),
+        Some(ids) => query_accounts_by_ids(conn, ids),
+        None => query_accounts(conn, search),
     }
 }
 
@@ -1280,7 +1279,11 @@ fn restore_from_file(conn: &Connection, backup_path: &Path) -> Result<(), String
         .execute_batch("DETACH DATABASE backup_db")
         .map_err(|e| format!("卸载备份库失败: {}", e));
     copied?;
-    detached
+    // 已提交的数据不可回滚，卸载失败不能让调用者继续使用旧快照。
+    if let Err(error) = detached {
+        log::warn!("备份恢复已提交，{}，请重启后再恢复", error);
+    }
+    Ok(())
 }
 
 /// 在单个事务里把已挂载的 backup_db 数据复制到主库；任何一步失败都整体回滚

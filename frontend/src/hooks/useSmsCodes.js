@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isWindowVisible, subscribeVisibility } from './windowVisibility';
 
 /**
  * 手机短信验证码管理 Hook
@@ -29,6 +30,40 @@ const getSmsUrl = (account) => normalizeSmsUrl(account?.smsUrl);
 
 const buildConfigKey = (account) => `${account?.id}::${getSmsUrl(account)}`;
 
+// 跨页只保留在途标记和上游限流/失败退避，不保存地址、短信或响应对象。
+const limits = new Map();
+const MAX_LIMITS = 8192;
+function limitKey(account) {
+    const url = getSmsUrl(account);
+    let a = 2166136261, b = 5381;
+    for (let i = 0; i < url.length; i++) {
+        const c = url.charCodeAt(i);
+        a = Math.imul(a ^ c, 16777619);
+        b = Math.imul(b, 33) ^ c;
+    }
+    return `${account.id}:${a}:${b}`;
+}
+
+function forgetLimit(key) {
+    clearTimeout(limits.get(key)?.timer);
+    limits.delete(key);
+}
+
+function setLimit(key, nextRefreshAt, failureStreak, pending = false) {
+    forgetLimit(key);
+    if (!nextRefreshAt) return;
+    const entry = { nextRefreshAt, failureStreak, pending };
+    limits.set(key, entry);
+    const expire = () => {
+        if (limits.get(key) !== entry) return;
+        const left = nextRefreshAt - Date.now();
+        if (left <= 0) limits.delete(key);
+        else entry.timer = setTimeout(expire, Math.min(left, 2147483647));
+    };
+    expire();
+    return entry;
+}
+
 const buildInitialEntry = (configKey) => ({
     configKey,
     status: 'loading',
@@ -55,6 +90,7 @@ const isSameEntry = (a, b) => {
         && a.loading === b.loading
         && a.stale === b.stale
         && a.autoPaused === b.autoPaused
+        && a.nextRefreshAt === b.nextRefreshAt
         && a.secondsLeft === b.secondsLeft;
 };
 
@@ -77,6 +113,7 @@ const useSmsCodes = ({
     intervalMs = DEFAULT_INTERVAL_MS,
     maxConcurrent = DEFAULT_MAX_CONCURRENT,
     enabled = true,
+    cellCountdown = false,
 } = {}) => {
     const [entries, setEntries] = useState({});
 
@@ -87,7 +124,6 @@ const useSmsCodes = ({
     const generationRef = useRef(new Map());
     const trackedKeyRef = useRef(new Map());
     const mountedRef = useRef(true);
-    const visibleRef = useRef(true);
 
     const fetcherRef = useRef(fetchSmsCode);
     const intervalRef = useRef(intervalMs);
@@ -121,8 +157,11 @@ const useSmsCodes = ({
         });
     }, []);
 
+    // 仅当前挂载实例暂存隐藏期间的显示更新，配置变化、重置或卸载即丢弃。
+    const deferredRef = useRef(new Map());
+
     /** 发起一次取码请求；调用方负责时机判断 */
-    const requestFetch = useCallback(async (account) => {
+    const requestFetch = useCallback(async (account, manual = false) => {
         const accountId = account?.id;
         if (accountId === undefined || accountId === null || !getSmsUrl(account)) return null;
 
@@ -135,6 +174,31 @@ const useSmsCodes = ({
         const generation = generationRef.current.get(accountId) || 0;
         const schedule = scheduleRef.current.get(accountId) || { configKey, nextRefreshAt: 0, failureStreak: 0 };
 
+        const key = limitKey(account);
+        const limit = limits.get(key);
+        if (limit?.pending || (!limit && limits.size >= MAX_LIMITS)) return null;
+        if (!manual && limit?.nextRefreshAt > Date.now()) {
+            // 重挂后只还原等待状态，不能带回上一个页面的验证码。
+            const { nextRefreshAt, failureStreak } = limit;
+            scheduleRef.current.set(accountId, { configKey, nextRefreshAt, failureStreak });
+            updateEntry(accountId, {
+                ...buildInitialEntry(configKey), loading: false, nextRefreshAt, failureStreak,
+                status: failureStreak ? 'error' : 'empty',
+            });
+            return null;
+        }
+        const ticket = setLimit(key, Date.now() + 120000, 0, true);
+        const complete = (deadline, streak) => {
+            // 旧实例可结算自己的限流，但不能覆盖新请求或写回已离开的配置。
+            if (limits.get(key) === ticket) setLimit(key, deadline, streak);
+            return mountedRef.current && trackedKeyRef.current.get(accountId) === configKey
+                && (generationRef.current.get(accountId) || 0) === generation;
+        };
+        const display = updater => {
+            if (isWindowVisible()) updateEntry(accountId, updater);
+            else deferredRef.current.set(accountId, updater);
+        };
+        deferredRef.current.delete(accountId);
         inFlightRef.current.add(accountId);
         scheduleRef.current.set(accountId, { ...schedule, configKey, loading: true, autoPaused: false });
         updateEntry(accountId, current => (
@@ -152,6 +216,7 @@ const useSmsCodes = ({
             const failureStreak = (schedule.failureStreak || 0) + 1;
             const backoff = BACKOFF_STEPS_MS[Math.min(failureStreak - 1, BACKOFF_STEPS_MS.length - 1)];
             const nextRefreshAt = now + Math.max(backoff, retryAfterMs);
+            if (!complete(nextRefreshAt, failureStreak)) return;
 
             scheduleRef.current.set(accountId, {
                 configKey,
@@ -161,7 +226,7 @@ const useSmsCodes = ({
                 nextRefreshAt,
             });
 
-            updateEntry(accountId, current => {
+            display(current => {
                 const base = current && current.configKey === configKey ? current : buildInitialEntry(configKey);
                 return {
                     ...base,
@@ -182,11 +247,6 @@ const useSmsCodes = ({
         try {
             const result = await fetcher(accountId);
 
-            // 账号已离开当前页 / 配置已变 / 组件已卸载 → 丢弃迟到结果
-            if (!mountedRef.current || (generationRef.current.get(accountId) || 0) !== generation) {
-                return null;
-            }
-
             // api 门面返回 { success, data }；直接返回结果对象时也能用
             const payload = result && typeof result === 'object' && 'data' in result && result.data
                 ? result.data
@@ -194,9 +254,8 @@ const useSmsCodes = ({
 
             const status = String(payload?.status || 'error');
             // 服务端要求退避时优先遵守（防止把对方接口打爆）
-            const retryAfterMs = Number(payload?.retryAfterSeconds) > 0
-                ? Number(payload.retryAfterSeconds) * 1000
-                : 0;
+            const retryMs = Number(payload?.retryAfterSeconds) * 1000;
+            const retryAfterMs = Number.isFinite(retryMs) && retryMs > 0 ? retryMs : 0;
 
             // api 门面不会抛异常：网络错误、后端报错都以 status=error 正常返回，
             // 因此失败必须在这里识别，否则退避与「上次」标记都不会生效
@@ -213,6 +272,7 @@ const useSmsCodes = ({
             const now = Date.now();
             const waitMs = Math.max(effectiveIntervalRef.current, retryAfterMs);
             const nextRefreshAt = autoPaused ? 0 : now + waitMs;
+            if (!complete(retryAfterMs ? now + retryAfterMs : 0, 0)) return null;
 
             scheduleRef.current.set(accountId, {
                 configKey,
@@ -222,7 +282,7 @@ const useSmsCodes = ({
                 nextRefreshAt,
             });
 
-            updateEntry(accountId, current => {
+            display(current => {
                 const base = current && current.configKey === configKey ? current : buildInitialEntry(configKey);
                 return {
                     ...base,
@@ -243,10 +303,6 @@ const useSmsCodes = ({
 
             return result;
         } catch (error) {
-            if (!mountedRef.current || (generationRef.current.get(accountId) || 0) !== generation) {
-                return null;
-            }
-
             recordFailure(error instanceof Error ? error.message : String(error || '获取失败'));
             return null;
         } finally {
@@ -277,6 +333,8 @@ const useSmsCodes = ({
             void requestFetch(account);
         }
 
+        // 列表由单元格订阅时钟；请求、退避、暂停仍由上方调度器处理。
+        if (cellCountdown) return;
         setEntries(prev => {
             let changed = false;
             const next = {};
@@ -293,7 +351,7 @@ const useSmsCodes = ({
             }
             return changed ? next : prev;
         });
-    }, [requestFetch]);
+    }, [requestFetch, cellCountdown]);
 
     tickRef.current = tick;
 
@@ -310,6 +368,7 @@ const useSmsCodes = ({
                 generationRef.current.set(accountId, (generationRef.current.get(accountId) || 0) + 1);
                 trackedKeyRef.current.delete(accountId);
                 scheduleRef.current.delete(accountId);
+                deferredRef.current.delete(accountId);
             }
         }
 
@@ -320,6 +379,7 @@ const useSmsCodes = ({
             if (previousKey !== undefined && previousKey !== key) {
                 generationRef.current.set(account.id, (generationRef.current.get(account.id) || 0) + 1);
                 scheduleRef.current.delete(account.id);
+                deferredRef.current.delete(account.id);
             }
             trackedKeyRef.current.set(account.id, key);
         }
@@ -341,38 +401,35 @@ const useSmsCodes = ({
 
     // 主循环：账号集合变化时重建（先立刻跑一次，不等 1 秒）
     useEffect(() => {
-        if (!enabled) return undefined;
+        if (!enabled || !trackedKeyRef.current.size) return undefined;
 
-        if (visibleRef.current) tickRef.current?.();
-        const timer = setInterval(() => {
-            if (!visibleRef.current) return;
-            tickRef.current?.();
-        }, 1000);
-
-        return () => clearInterval(timer);
-    }, [enabled, accountsKey]);
-
-    // 页面隐藏时暂停；恢复可见时清除等待，立即刷新一次
-    useEffect(() => {
-        if (typeof document === 'undefined') return undefined;
-
-        visibleRef.current = document.visibilityState !== 'hidden';
-
-        const handleVisibilityChange = () => {
-            const isVisible = document.visibilityState !== 'hidden';
-            visibleRef.current = isVisible;
-            if (!isVisible) return;
-
-            for (const [accountId, schedule] of Array.from(scheduleRef.current.entries())) {
-                if (schedule.autoPaused) continue;
-                scheduleRef.current.set(accountId, { ...schedule, nextRefreshAt: 0 });
-            }
-            tickRef.current?.();
+        let timer;
+        let disposed = false;
+        const run = () => {
+            if (!disposed && isWindowVisible()) tickRef.current?.();
         };
-
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-        return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }, []);
+        const sync = () => {
+            clearInterval(timer);
+            if (!isWindowVisible()) return;
+            for (const [id, updater] of deferredRef.current) updateEntry(id, updater);
+            deferredRef.current.clear();
+            // 仅补发到期请求，不能因恢复窗口绕过退避或 Retry-After。
+            run();
+            timer = setInterval(run, 1000);
+        };
+        // 避免 StrictMode 首次挂载后立即清理时已发出请求。
+        let unsubscribe;
+        queueMicrotask(() => {
+            if (disposed) return;
+            unsubscribe = subscribeVisibility(sync);
+            sync();
+        });
+        return () => {
+            disposed = true;
+            unsubscribe?.();
+            clearInterval(timer);
+        };
+    }, [enabled, accountsKey, updateEntry]);
 
     // 卸载：让所有在途响应失效
     useEffect(() => {
@@ -384,6 +441,7 @@ const useSmsCodes = ({
             }
             trackedKeyRef.current.clear();
             scheduleRef.current.clear();
+            deferredRef.current.clear();
             inFlightRef.current.clear();
         };
     }, []);
@@ -403,7 +461,7 @@ const useSmsCodes = ({
             });
         }
 
-        const result = await requestFetch(account);
+        const result = await requestFetch(account, true);
         return result || { handled: true };
     }, [requestFetch]);
 
@@ -411,6 +469,7 @@ const useSmsCodes = ({
     const reset = useCallback((accountId) => {
         generationRef.current.set(accountId, (generationRef.current.get(accountId) || 0) + 1);
         scheduleRef.current.delete(accountId);
+        deferredRef.current.delete(accountId);
         updateEntry(accountId, null);
     }, [updateEntry]);
 

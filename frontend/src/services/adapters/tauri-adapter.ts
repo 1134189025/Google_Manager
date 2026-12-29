@@ -2,8 +2,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   ApiAdapter,
+  HomeAccountSummary,
   Account,
   AccountInput,
+  AccountSource,
   BatchImportResult,
   TotpResult,
   SmsCodeResult,
@@ -106,73 +108,126 @@ function prepareInvokeArgs(args?: Record<string, unknown>): Record<string, unkno
   return prepared;
 }
 
+const accountCommands = new Set([
+  'get_account_by_id', 'get_account_history', 'create_account', 'update_account',
+  'delete_account', 'delete_all_accounts', 'toggle_status', 'batch_import',
+  'restore_account', 'purge_account', 'purge_all_deleted',
+  'export_accounts_text', 'export_accounts_to_file', 'start_automation_job',
+  'create_account_category', 'update_account_category', 'delete_account_category',
+  'apply_detected_account_status', 'set_account_manual_status_lock',
+  'fetch_sms_code', 'open_account_browser', 'open_account_browser_url',
+  'open_browser_profile_dir', 'clear_browser_cache', 'reset_browser_profiles', 'delete_browser_profiles',
+  'probe_account', 'probe_account_flow', 'submit_antigravity_appeal',
+  'import_account_cookies', 'sync_firefox_profile_cookies', 'verify_account_cookie_session', 'clear_account_cookies',
+]);
+
 export class TauriAdapter implements ApiAdapter {
-  private async invokeCommand<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-    return await invoke<T>(command, prepareInvokeArgs(args));
-  }
+  private generation: number | null = null;
+  private backupGeneration: number | null = null;
+  private restoreEpoch = 0;
+  private restoring = false;
 
-  private async buildCompleteAccountPayload(
-    id: number,
-    account: Partial<AccountInput>,
-  ): Promise<Record<string, unknown>> {
-    const raw = await this.invokeCommand<any>('get_account_by_id', { id });
-    const currentAccount = snakeToCamel<Account>(raw);
-
-    if (!currentAccount) {
-      throw new Error('账号 ' + id + ' 不存在，无法补全更新数据');
+  private currentGeneration(): number {
+    if (this.restoring || this.generation === null) {
+      throw new Error('请等待账号数据刷新完毕后再操作');
     }
-
-    return {
-      id,
-      email: account.email ?? currentAccount.email,
-      password: account.password ?? currentAccount.password,
-      recovery: account.recovery ?? currentAccount.recovery ?? null,
-      phone: account.phone ?? currentAccount.phone ?? null,
-      secret: account.secret ?? currentAccount.secret ?? null,
-      smsUrl: account.smsUrl ?? currentAccount.smsUrl ?? null,
-      regYear: account.regYear ?? currentAccount.regYear ?? null,
-      country: account.country ?? currentAccount.country ?? null,
-      groupName: account.groupName ?? currentAccount.groupName ?? null,
-      remark: account.remark ?? currentAccount.remark ?? null,
-      status: account.status ?? currentAccount.status,
-      createdAt: currentAccount.createdAt,
-      updatedAt: currentAccount.updatedAt,
-    };
+    return this.generation;
   }
 
-  // 获取单个账号
+  // 实例私有 Symbol 随行对象展开保留，但不会经过 camelToSnake、JSON 或导出字段。
+  private readonly sourceKey = Symbol('accountGeneration');
+
+  private bindSource<T extends object>(value: T, generation: number): T {
+    return Object.assign(value, { [this.sourceKey]: generation });
+  }
+
+  private readonly accountLists = new WeakSet<readonly Account[]>();
+
+  isAccountSourceCurrent(source: AccountSource): boolean {
+    return !this.restoring && this.generation !== null && source != null &&
+      typeof source === 'object' && Reflect.get(source, this.sourceKey) === this.generation;
+  }
+
+  private sourceGeneration(source: AccountSource, id?: number): number {
+    if (!this.isAccountSourceCurrent(source) || (id === undefined
+        ? !Array.isArray(source) || !this.accountLists.has(source)
+        : !('id' in source) || source.id !== id)) {
+      throw new Error('账号来源缺失或已失效，请刷新列表后重试');
+    }
+    return Reflect.get(source, this.sourceKey);
+  }
+
+  private async invokeCommand<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    const guarded = accountCommands.has(command);
+    const epoch = this.restoreEpoch;
+    const payload = guarded ? { generation: this.currentGeneration(), ...args } : args;
+    const result = await invoke<T>(command, prepareInvokeArgs(payload));
+    if ((guarded || command === 'get_automation_job_state') && epoch !== this.restoreEpoch) {
+      throw new Error('账号数据已恢复，旧操作结果已丢弃');
+    }
+    return result;
+  }
+
+  // 只从实际读取的快照取得代际，绝不在写入失败时补取新代际重发旧目标。
+  private async snapshot<T>(command: string, args?: Record<string, unknown>): Promise<{ generation: number; data: T }> {
+    if (this.restoring) throw new Error('正在恢复备份，请稍后刷新');
+    const epoch = this.restoreEpoch;
+    const { generation, data } = await invoke<{ generation: number; data: T }>(command, prepareInvokeArgs(args));
+    if (epoch !== this.restoreEpoch || this.restoring || !Number.isSafeInteger(generation) || generation < 1 ||
+        (this.generation !== null && generation !== this.generation)) {
+      throw new Error('账号快照已失效，请重新加载页面');
+    }
+    if (command === 'get_home_account_summary' ? !data : !Array.isArray(data)) {
+      throw new Error('账号快照格式错误');
+    }
+    if (command === 'list_backups') this.backupGeneration = generation;
+    else this.generation = generation;
+    return { generation, data };
+  }
+
+  private async accountRows(command: string, args?: Record<string, unknown>): Promise<Account[]> {
+    const { generation, data } = await this.snapshot<any[]>(command, args);
+    const rows = data.map(item => this.bindSource(snakeToCamel<Account>(item), generation));
+    this.accountLists.add(rows);
+    return this.bindSource(rows, generation);
+  }
+
   async getAccountById(id: number): Promise<Account | null> {
+    const generation = this.currentGeneration();
     const raw = await this.invokeCommand<any>('get_account_by_id', { id });
-    return raw ? snakeToCamel<Account>(raw) : null;
+    return raw ? this.bindSource(snakeToCamel<Account>(raw), generation) : null;
+  }
+
+  async getHomeAccountSummary(): Promise<HomeAccountSummary> {
+    const { data } = await this.snapshot<any>('get_home_account_summary');
+    return snakeToCamel<HomeAccountSummary>(data);
   }
 
   async getAccounts(search?: string): Promise<Account[]> {
-    const accounts = await this.invokeCommand<any[]>('get_accounts', {
-      search: search || null,
-    });
-    const accountList = Array.isArray(accounts) ? accounts : [];
-    return accountList.map(item => snakeToCamel<Account>(item));
+    return this.accountRows('get_accounts', { search: search || null });
   }
 
   async createAccount(account: AccountInput): Promise<Account> {
+    const generation = this.currentGeneration();
     const result = await this.invokeCommand<any>('create_account', { account });
-    return snakeToCamel<Account>(result);
+    return this.bindSource(snakeToCamel<Account>(result), generation);
   }
 
-  async updateAccount(id: number, account: Partial<AccountInput>): Promise<Account> {
-    const completeAccount = await this.buildCompleteAccountPayload(id, account);
-    const result = await this.invokeCommand<any>('update_account', { id, account: completeAccount });
-    return snakeToCamel<Account>(result);
+  async updateAccount(id: number, account: Partial<AccountInput>, source: Account): Promise<Account> {
+    const generation = this.sourceGeneration(source, id);
+    const result = await this.invokeCommand<any>('update_account', { id, account, generation });
+    return this.bindSource(snakeToCamel<Account>(result), generation);
   }
 
-  async deleteAccount(id: number): Promise<void> {
-    await this.invokeCommand('delete_account', { id });
+  async deleteAccount(id: number, source: Account): Promise<void> {
+    await this.invokeCommand('delete_account', { id, generation: this.sourceGeneration(source, id) });
   }
 
-  async toggleStatus(id: number, status?: Account['status']): Promise<Account> {
-    const payload = status ? { id, status } : { id };
+  async toggleStatus(id: number, status: Account['status'] | undefined, source: Account): Promise<Account> {
+    const generation = this.sourceGeneration(source, id);
+    const payload = status ? { id, status, generation } : { id, generation };
     const result = await this.invokeCommand<any>('toggle_status', payload);
-    return snakeToCamel<Account>(result);
+    return this.bindSource(snakeToCamel<Account>(result), generation);
   }
 
   async batchImport(accounts: AccountInput[]): Promise<BatchImportResult> {
@@ -222,9 +277,10 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async getAccountHistory(accountId: number): Promise<any[]> {
+    const generation = this.currentGeneration();
     const history = await this.invokeCommand<any[]>('get_account_history', { accountId });
     const historyList = Array.isArray(history) ? history : [];
-    return historyList.map(item => snakeToCamel(item));
+    return this.bindSource(historyList.map(item => snakeToCamel(item)), generation);
   }
 
   async exportAccountsText(
@@ -257,27 +313,26 @@ export class TauriAdapter implements ApiAdapter {
     };
   }
 
-  async deleteAllAccounts(): Promise<number> {
-    return await this.invokeCommand<number>('delete_all_accounts');
+  async deleteAllAccounts(source: readonly Account[]): Promise<number> {
+    return this.invokeCommand<number>('delete_all_accounts', { generation: this.sourceGeneration(source) });
   }
 
   async getDeletedAccounts(): Promise<Account[]> {
-    const accounts = await this.invokeCommand<any[]>('get_deleted_accounts');
-    const accountList = Array.isArray(accounts) ? accounts : [];
-    return accountList.map(item => snakeToCamel<Account>(item));
+    return this.accountRows('get_deleted_accounts');
   }
 
-  async restoreAccount(id: number): Promise<Account> {
-    const result = await this.invokeCommand<any>('restore_account', { id });
-    return snakeToCamel<Account>(result);
+  async restoreAccount(id: number, source: Account): Promise<Account> {
+    const generation = this.sourceGeneration(source, id);
+    const result = await this.invokeCommand<any>('restore_account', { id, generation });
+    return this.bindSource(snakeToCamel<Account>(result), generation);
   }
 
-  async purgeAccount(id: number): Promise<void> {
-    await this.invokeCommand('purge_account', { id });
+  async purgeAccount(id: number, source: Account): Promise<void> {
+    await this.invokeCommand('purge_account', { id, generation: this.sourceGeneration(source, id) });
   }
 
-  async purgeAllDeleted(): Promise<number> {
-    return await this.invokeCommand<number>('purge_all_deleted');
+  async purgeAllDeleted(source: readonly Account[]): Promise<number> {
+    return this.invokeCommand<number>('purge_all_deleted', { generation: this.sourceGeneration(source) });
   }
 
   async createBackup(reason?: string): Promise<string> {
@@ -287,13 +342,22 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async listBackups(): Promise<BackupInfo[]> {
-    const list = await this.invokeCommand<any[]>('list_backups');
-    const backups = Array.isArray(list) ? list : [];
-    return backups.map(item => snakeToCamel<BackupInfo>(item));
+    const { data: list } = await this.snapshot<any[]>('list_backups');
+    return list.map(item => snakeToCamel<BackupInfo>(item));
   }
 
   async restoreBackup(backupName: string): Promise<void> {
-    await this.invokeCommand('restore_backup', { backupName });
+    if (this.restoring) throw new Error('正在恢复备份，请勿重复操作');
+    const generation = this.backupGeneration ?? this.currentGeneration();
+    this.restoring = true;
+    try {
+      await this.invokeCommand('restore_backup', { backupName, generation });
+      this.restoreEpoch += 1;
+      this.generation = null;
+      this.backupGeneration = null;
+    } finally {
+      this.restoring = false;
+    }
   }
 
   // ─── 账号独立浏览器 ───────────────────────────────────────────────
@@ -347,9 +411,10 @@ export class TauriAdapter implements ApiAdapter {
     };
   }
 
-  async deleteBrowserProfiles(emails: string[]): Promise<DeleteBrowserProfilesResult> {
+  async deleteBrowserProfiles(emails: string[], source: readonly Account[]): Promise<DeleteBrowserProfilesResult> {
+    const generation = this.sourceGeneration(source);
     if (emails.length === 0) return { deleted: 0, skipped: 0 };
-    const result = await this.invokeCommand<any>('delete_browser_profiles', { emails });
+    const result = await this.invokeCommand<any>('delete_browser_profiles', { emails, generation });
     const data = snakeToCamel<Record<string, unknown>>((result || {}) as Record<string, unknown>);
     return {
       deleted: Number(data.deleted ?? 0),

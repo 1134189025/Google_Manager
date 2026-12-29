@@ -144,6 +144,10 @@ const SystemSettingsDialog = ({
     const [loadingBackups, setLoadingBackups] = useState(false);
     const [creatingBackup, setCreatingBackup] = useState(false);
     const [restoringName, setRestoringName] = useState(null);
+    const restoreLock = useRef(false);
+    const closeSettings = () => {
+        if (!restoreLock.current) onClose?.();
+    };
 
     const fetchModels = useCallback(async (urlOverride, keyOverride, { silent = false } = {}) => {
         if (typeof api?.fetchAgentModels !== 'function') return;
@@ -454,6 +458,7 @@ const SystemSettingsDialog = ({
     };
 
     const handleCreateBackup = async () => {
+        if (restoreLock.current || creatingBackup) return;
         setCreatingBackup(true);
         try {
             const res = await api.createBackup('manual');
@@ -469,22 +474,26 @@ const SystemSettingsDialog = ({
     };
 
     const handleRestoreBackup = async (backupName) => {
-        const ok = await confirmDialog(
-            `确定要从备份 "${backupName}" 恢复全部数据吗？当前未备份的更改会被替换（恢复前系统会自动保护备份）。`,
-            { title: '恢复数据备份', okLabel: '确认恢复', cancelLabel: '取消', kind: 'warning' },
-        );
-        if (!ok) return;
+        if (restoreLock.current || creatingBackup) return;
+        restoreLock.current = true;
         setRestoringName(backupName);
         try {
+            const ok = await confirmDialog(
+                `确定要从备份 "${backupName}" 恢复全部数据吗？当前未备份的更改会被替换（恢复前系统会自动保护备份）。`,
+                { title: '恢复数据备份', okLabel: '确认恢复', cancelLabel: '取消', kind: 'warning' },
+            );
+            if (!ok || !isOpenRef.current) return;
             const res = await api.restoreBackup(backupName);
-            if (res.success) {
-                onNotify?.('备份恢复成功，已刷新本地数据');
-                await loadBackups();
-                onBackupRestored?.();
-            } else {
+            if (!res.success) {
                 onNotify?.(res.message || '恢复备份失败', 'error');
+                return;
             }
+            onBackupRestored?.();
+            void loadBackups().catch(() => onNotify?.('备份列表加载失败，请重新打开设置', 'warning'));
+        } catch {
+            onNotify?.('恢复备份失败', 'error');
         } finally {
+            restoreLock.current = false;
             setRestoringName(null);
         }
     };
@@ -505,7 +514,7 @@ const SystemSettingsDialog = ({
             role="dialog"
             aria-modal="true"
             aria-label="系统设置"
-            onClick={() => onClose?.()}
+            onClick={closeSettings}
         >
             <div
                 className="gm-modal sheet glass settings w-full max-w-3xl max-h-[90vh] flex flex-col"
@@ -524,7 +533,8 @@ const SystemSettingsDialog = ({
                                 <button
                                     key={item.id}
                                     type="button"
-                                    onClick={() => setTab(item.id)}
+                                    disabled={restoringName !== null}
+                                    onClick={() => !restoreLock.current && setTab(item.id)}
                                     aria-current={active ? 'page' : undefined}
                                     className={`nav-item ${active ? 'active' : ''}`}
                                 >
@@ -549,7 +559,8 @@ const SystemSettingsDialog = ({
                                 type="button"
                                 className="gbtn icon"
                                 style={{ width: 30, height: 30, minWidth: 30 }}
-                                onClick={() => onClose?.()}
+                                onClick={closeSettings}
+                                disabled={restoringName !== null}
                                 aria-label="关闭系统设置"
                             >
                                 <FluentIcon name="dismiss" size={16} />
@@ -1054,7 +1065,7 @@ const SystemSettingsDialog = ({
                                     type="button"
                                     className="gm-btn gm-btn-primary text-xs shrink-0"
                                     onClick={handleCreateBackup}
-                                    disabled={creatingBackup}
+                                    disabled={creatingBackup || restoringName !== null}
                                 >
                                     <Plus size={14} />
                                     {creatingBackup ? '创建中...' : '创建备份'}
@@ -1089,7 +1100,7 @@ const SystemSettingsDialog = ({
                                                                 type="button"
                                                                 className="gm-btn gm-btn-ghost text-xs py-1 px-2.5"
                                                                 onClick={() => handleRestoreBackup(b.name)}
-                                                                disabled={restoringName === b.name}
+                                                                disabled={creatingBackup || restoringName !== null}
                                                             >
                                                                 <RotateCcw size={12} />
                                                                 {restoringName === b.name ? '恢复中...' : '恢复备份'}

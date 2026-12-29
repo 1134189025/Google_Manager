@@ -31,7 +31,7 @@ import { confirmDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import { getAccountStatusMeta } from '../utils/accountStatus';
 import { formatDbTimestamp } from '../utils/timeUtils';
-import { computeLocalTotp } from '../utils/totpUtils';
+import { useDisplayedTwoFA } from '../hooks/useTwoFA';
 import { CountdownBar } from './glass';
 import {
     extractPrimaryRecoveryEmail,
@@ -87,46 +87,13 @@ const isSessionWaiting = (session) => Boolean(
 );
 
 const ProbeDialogTotpButton = ({ secret, twoFAInfo, copied, onCopyCode }) => {
-    const [localTotp, setLocalTotp] = useState(() => (
-        !twoFAInfo?.code && secret ? computeLocalTotp(secret) : null
-    ));
-
-    useEffect(() => {
-        if (!secret || twoFAInfo?.code) {
-            setLocalTotp(null);
-            return undefined;
-        }
-        const refresh = () => setLocalTotp(computeLocalTotp(secret));
-        const handleVisibility = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            refresh();
-        };
-        refresh();
-        const timer = setInterval(refresh, 1000);
-        document.addEventListener('visibilitychange', handleVisibility);
-        window.addEventListener('focus', refresh);
-        return () => {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', handleVisibility);
-            window.removeEventListener('focus', refresh);
-        };
-    }, [secret, Boolean(twoFAInfo?.code)]);
-
-    const activeTwoFA = (twoFAInfo?.code && (!twoFAInfo.secret || twoFAInfo.secret === secret))
-        ? twoFAInfo
-        : (localTotp?.secret === secret ? localTotp : computeLocalTotp(secret));
+    const { activeTwoFA, getCurrentCode } = useDisplayedTwoFA(secret, twoFAInfo);
 
     return (
         <button
             type="button"
             onClick={() => {
-                if (twoFAInfo?.code && (!twoFAInfo.secret || twoFAInfo.secret === secret)) {
-                    onCopyCode(twoFAInfo.code);
-                    return;
-                }
-                const fresh = computeLocalTotp(secret);
-                if (fresh) setLocalTotp(fresh);
-                const latestCode = fresh?.code || activeTwoFA?.code;
+                const latestCode = getCurrentCode();
                 if (latestCode) onCopyCode(latestCode);
             }}
             disabled={!activeTwoFA?.code}

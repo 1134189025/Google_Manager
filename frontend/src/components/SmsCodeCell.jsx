@@ -1,4 +1,5 @@
 import { RefreshCw, Loader2, AlertCircle, Link2 } from 'lucide-react';
+import { useSecondsUntil } from '../hooks/useCountdownClock';
 
 /**
  * 手机验证码单元格
@@ -31,7 +32,9 @@ const SmsCodeCell = ({
     const code = entry?.code ? String(entry.code) : '';
     const isStale = Boolean(entry?.stale);
     const isLoading = Boolean(entry?.loading) || status === 'loading';
-    const secondsLeft = Number(entry?.secondsLeft || 0);
+    const deadline = hasUrl && !isLoading && !entry?.autoPaused ? Number(entry?.nextRefreshAt) : 0;
+    const remaining = useSecondsUntil(deadline);
+    const secondsLeft = deadline > 0 ? remaining : Number(entry?.secondsLeft || 0);
 
     // 未配置接码地址
     if (!hasUrl) {

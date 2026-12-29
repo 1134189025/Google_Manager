@@ -116,9 +116,16 @@ function buildLensMap(w, h, r, bezel) {
     }
 }
 
+// 缓存跟随实际滤镜节点；同名节点被移除后不能复用旧记录。
+const filterInputs = new WeakMap();
+
 function upsertLensFilter(defs, id, w, h, url, scale) {
     if (!defs || !url) return false;
     let filter = defs.querySelector(`#${id}`);
+    const prev = filterInputs.get(filter);
+    if (prev && prev.w === w && prev.h === h && prev.url === url && prev.scale === scale) {
+        return true;
+    }
     if (!filter) {
         filter = document.createElementNS(SVG_NS, 'filter');
         filter.id = id;
@@ -143,6 +150,7 @@ function upsertLensFilter(defs, id, w, h, url, scale) {
         ch('SourceGraphic', scale * 0.92, '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0', 'b') +
         `<feComposite in="r" in2="g" operator="arithmetic" k2="1" k3="1" result="rg"/>` +
         `<feComposite in="rg" in2="b" operator="arithmetic" k2="1" k3="1"/>`;
+    filterInputs.set(filter, { w, h, url, scale });
     return true;
 }
 
@@ -167,8 +175,7 @@ export const useLiquidGlass = () => useContext(LiquidGlassContext);
  */
 export const LiquidGlassProvider = ({ children }) => {
     const defsRef = useRef(null);
-    const roRef = useRef(null);
-    const watchedRef = useRef(new WeakSet());
+    const watchLensRef = useRef(null);
     const [navOpen, setNavOpen] = useState(false);
     const [scrolled, setScrolled] = useState(false);
     const [lensActive, setLensActive] = useState(false);
@@ -184,11 +191,8 @@ export const LiquidGlassProvider = ({ children }) => {
     }, []);
 
     const updateLens = useCallback((el) => {
-        if (!el || !(el instanceof Element)) return;
-        if (!isLensEnabled()) {
-            el.classList.remove('has-lens');
-            return;
-        }
+        if (!(el instanceof Element) || !el.isConnected || !el.matches('.glass')) return;
+        if (!isLensEnabled()) return;
         const defs = defsRef.current;
         if (!defs) return;
 
@@ -208,14 +212,12 @@ export const LiquidGlassProvider = ({ children }) => {
         const url = buildLensMap(w, h, Math.round(radius), Math.round(bezel));
         if (!url) return;
 
-        if (!el.dataset.lensId) {
-            lensSeq += 1;
-            el.dataset.lensId = `lens${lensSeq}`;
-        }
-        const id = el.dataset.lensId;
+        const id = el.dataset.lensId || `lens${++lensSeq}`;
         if (upsertLensFilter(defs, id, w, h, url, preset.disp * 2)) {
-            el.style.setProperty('--lens', `url(#${id})`);
-            el.classList.add('has-lens');
+            const lens = `url(#${id})`;
+            if (el.style.getPropertyValue('--lens') !== lens) el.style.setProperty('--lens', lens);
+            // React 会重写动态 className，改用引擎自有属性标记滤镜与引用均已就绪。
+            if (el.dataset.lensId !== id) el.dataset.lensId = id;
         }
     }, [isLensEnabled]);
 
@@ -228,10 +230,7 @@ export const LiquidGlassProvider = ({ children }) => {
         const nodes = root.querySelectorAll ? root.querySelectorAll('.glass') : [];
         nodes.forEach((el) => {
             if (!el.dataset.lens) el.dataset.lens = 'cap';
-            if (!watchedRef.current.has(el)) {
-                watchedRef.current.add(el);
-                roRef.current?.observe(el);
-            }
+            watchLensRef.current?.(el);
             updateLens(el);
         });
 
@@ -268,41 +267,52 @@ export const LiquidGlassProvider = ({ children }) => {
     useEffect(() => {
         if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
 
+        let disposed = false;
+        // StrictMode 会断开再挂载，同一批 DOM 必须向新观察器重新登记。
+        const watched = new WeakSet();
         const ro = typeof window.ResizeObserver === 'function'
             ? new window.ResizeObserver((entries) => {
+                if (disposed) return;
                 entries.forEach((entry) => updateLens(entry.target));
             })
             : null;
-        roRef.current = ro;
+        watchLensRef.current = (el) => {
+            if (!ro || watched.has(el)) return;
+            // 与 updateLens 读取的 offsetWidth / offsetHeight 使用同一盒模型。
+            ro.observe(el, { box: 'border-box' });
+            watched.add(el);
+        };
 
         refreshLenses(document);
 
         let moRaf = 0;
         const scheduleRefresh = () => {
-            if (moRaf) return;
+            if (disposed || moRaf) return;
             moRaf = window.requestAnimationFrame(() => {
                 moRaf = 0;
-                refreshLenses(document);
+                if (!disposed) refreshLenses(document);
             });
         };
 
         const mo = typeof window.MutationObserver === 'function'
             ? new window.MutationObserver((mutations) => {
                 for (const m of mutations) {
-                    if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-                        scheduleRefresh();
-                        break;
-                    }
+                    // 滤镜写入本身也会产生 childList；同批仍可能有外部弹窗增删。
+                    if (defsRef.current?.contains(m.target)) continue;
+                    scheduleRefresh();
+                    break;
                 }
             })
             : null;
 
         if (mo && document.body) {
-            mo.observe(document.body, { childList: true, subtree: true });
+            mo.observe(document.body, { childList: true, subtree: true, attributeFilter: ['data-lens'] });
         }
 
         const reduceTransparency = safeMatchMedia('(prefers-reduced-transparency: reduce)');
-        const onTransparencyChange = () => refreshLenses(document);
+        const onTransparencyChange = () => {
+            if (!disposed) refreshLenses(document);
+        };
         reduceTransparency?.addEventListener?.('change', onTransparencyChange);
 
         let hoverRaf = 0;
@@ -313,6 +323,7 @@ export const LiquidGlassProvider = ({ children }) => {
             if (!glassEl || hoverRaf) return;
             hoverRaf = window.requestAnimationFrame(() => {
                 hoverRaf = 0;
+                if (disposed || !glassEl.isConnected) return;
                 const rect = glassEl.getBoundingClientRect();
                 if (rect.width > 0 && rect.height > 0) {
                     glassEl.style.setProperty('--mx', `${((e.clientX - rect.left) / rect.width) * 100}%`);
@@ -323,11 +334,12 @@ export const LiquidGlassProvider = ({ children }) => {
         document.addEventListener('pointermove', onPointerMove, { passive: true });
 
         return () => {
+            disposed = true;
             if (moRaf) window.cancelAnimationFrame(moRaf);
             if (hoverRaf) window.cancelAnimationFrame(hoverRaf);
             mo?.disconnect();
             ro?.disconnect();
-            roRef.current = null;
+            watchLensRef.current = null;
             reduceTransparency?.removeEventListener?.('change', onTransparencyChange);
             document.removeEventListener('pointermove', onPointerMove);
             document.documentElement.classList.remove('lens-on');

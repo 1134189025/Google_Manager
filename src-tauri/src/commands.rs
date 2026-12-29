@@ -6,27 +6,102 @@ use crate::database::{
 use std::collections::{HashMap, HashSet};
 use tauri::State;
 
-#[tauri::command]
-pub fn get_accounts(db: State<Database>, search: Option<String>) -> Result<Vec<Account>, String> {
+// 单进程只管理一个库。代际不随备份回滚；读写门闩只尝试获取，不排队等待恢复。
+// 普通命令在 DB 锁内取代际；跨 await 写回的操作保留读许可，但不保留 SQLite 锁。
+static GENERATION: tokio::sync::RwLock<u64> = tokio::sync::RwLock::const_new(1);
+
+fn generation() -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
+    GENERATION.try_read().map_err(|_| "正在恢复备份，请稍后刷新".to_string())
+}
+
+pub(crate) fn account_operation(expected: u64) -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
+    let current = generation()?;
+    if *current != expected {
+        return Err("账号数据已因恢复备份而变更，请刷新后重试".to_string());
+    }
+    Ok(current)
+}
+
+pub(crate) fn account_connection(
+    db: &Database,
+    expected: u64,
+) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    database::query_accounts(&conn, search.as_deref())
+    drop(account_operation(expected)?);
+    Ok(conn)
+}
+
+#[derive(serde::Serialize)]
+pub struct AccountSnapshot<T> {
+    generation: u64,
+    data: T,
 }
 
 #[tauri::command]
-pub fn create_account(db: State<Database>, account: AccountInput) -> Result<Account, String> {
+pub fn get_home_account_summary(
+    db: State<Database>,
+) -> Result<AccountSnapshot<crate::home_account_summary::HomeAccountSummary>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    Ok(AccountSnapshot {
+        generation: *generation()?,
+        data: crate::home_account_summary::query(&conn).map_err(|e| e.to_string())?,
+    })
+}
+
+#[tauri::command]
+pub fn get_accounts(db: State<Database>, search: Option<String>) -> Result<AccountSnapshot<Vec<Account>>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    Ok(AccountSnapshot {
+        generation: *generation()?,
+        data: database::query_accounts(&conn, search.as_deref())?,
+    })
+}
+
+#[tauri::command]
+pub fn create_account(db: State<Database>, generation: u64, account: AccountInput) -> Result<Account, String> {
+    let conn = account_connection(&db, generation)?;
     database::create_account(&conn, &account)
+}
+
+// 缺省和 null 都保留当前值，空字符串则明确清空。忽略 id、时间戳等非编辑字段。
+#[derive(serde::Deserialize)]
+pub struct AccountPatch {
+    email: Option<String>,
+    password: Option<String>,
+    recovery: Option<String>,
+    phone: Option<String>,
+    secret: Option<String>,
+    sms_url: Option<String>,
+    reg_year: Option<String>,
+    country: Option<String>,
+    group_name: Option<String>,
+    remark: Option<String>,
+    status: Option<String>,
 }
 
 #[tauri::command]
 pub fn update_account(
     db: State<Database>,
     id: i64,
-    account: AccountInput,
+    generation: u64,
+    account: AccountPatch,
 ) -> Result<Account, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    // 邮箱变化时同步重命名浏览器配置目录；数据库更新失败则改回原名
+    let conn = account_connection(&db, generation)?;
     let old = database::get_account_by_id(&conn, id)?;
+    let account = AccountInput {
+        email: account.email.unwrap_or_else(|| old.email.clone()),
+        password: account.password.unwrap_or(old.password),
+        recovery: account.recovery.or(old.recovery),
+        phone: account.phone.or(old.phone),
+        secret: account.secret.or(old.secret),
+        sms_url: account.sms_url.or(old.sms_url),
+        reg_year: account.reg_year.or(old.reg_year),
+        country: account.country.or(old.country),
+        group_name: account.group_name.or(old.group_name),
+        remark: account.remark.or(old.remark),
+        status: account.status,
+    };
+    // 邮箱变化时同步重命名浏览器配置目录；数据库更新失败则改回原名
     let root = browser::profiles_root(&read_browser_settings(&conn)?);
     let renamed =
         browser::rename_for_email_change(&root, &old.email, &account.email, browser::is_running)?;
@@ -38,38 +113,41 @@ pub fn update_account(
 }
 
 #[tauri::command]
-pub fn delete_account(db: State<Database>, id: i64) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn delete_account(db: State<Database>, generation: u64, id: i64) -> Result<(), String> {
+    let conn = account_connection(&db, generation)?;
     database::delete_account(&conn, id)
 }
 
 #[tauri::command]
-pub fn delete_all_accounts(db: State<Database>) -> Result<usize, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn delete_all_accounts(db: State<Database>, generation: u64) -> Result<usize, String> {
+    let conn = account_connection(&db, generation)?;
     database::delete_all_accounts(&conn)
 }
 
 #[tauri::command]
-pub fn get_deleted_accounts(db: State<Database>) -> Result<Vec<Account>, String> {
+pub fn get_deleted_accounts(db: State<Database>) -> Result<AccountSnapshot<Vec<Account>>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    database::query_deleted_accounts(&conn)
+    Ok(AccountSnapshot {
+        generation: *generation()?,
+        data: database::query_deleted_accounts(&conn)?,
+    })
 }
 
 #[tauri::command]
-pub fn restore_account(db: State<Database>, id: i64) -> Result<Account, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn restore_account(db: State<Database>, generation: u64, id: i64) -> Result<Account, String> {
+    let conn = account_connection(&db, generation)?;
     database::restore_account(&conn, id)
 }
 
 #[tauri::command]
-pub fn purge_account(db: State<Database>, id: i64) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn purge_account(db: State<Database>, generation: u64, id: i64) -> Result<(), String> {
+    let conn = account_connection(&db, generation)?;
     database::purge_account(&conn, id)
 }
 
 #[tauri::command]
-pub fn purge_all_deleted(db: State<Database>) -> Result<usize, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn purge_all_deleted(db: State<Database>, generation: u64) -> Result<usize, String> {
+    let conn = account_connection(&db, generation)?;
     database::purge_all_deleted(&conn)
 }
 
@@ -81,14 +159,31 @@ pub fn create_backup(db: State<Database>, reason: Option<String>) -> Result<Stri
 }
 
 #[tauri::command]
-pub fn list_backups(_db: State<Database>) -> Result<Vec<BackupInfo>, String> {
-    database::list_backups()
+pub fn list_backups(_db: State<Database>) -> Result<AccountSnapshot<Vec<BackupInfo>>, String> {
+    // 即使旧库无法查询账号，仍可从备份清单取得仅供恢复使用的代际。
+    let current = generation()?;
+    Ok(AccountSnapshot {
+        generation: *current,
+        data: database::list_backups()?,
+    })
 }
 
 #[tauri::command]
-pub fn restore_backup(db: State<Database>, backup_name: String) -> Result<(), String> {
+pub fn restore_backup(
+    db: State<Database>,
+    mgr: State<crate::automation::BrowserAutomationManager>,
+    generation: u64,
+    backup_name: String,
+) -> Result<(), String> {
+    let mut current = GENERATION.try_write().map_err(|_| "账号操作进行中，请稍后再恢复备份".to_string())?;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    if *current != generation {
+        return Err("备份已恢复过，请先刷新账号数据".to_string());
+    }
+    mgr.ensure_restore_idle()?;
     database::restore_backup(&conn, &backup_name)?;
+    *current += 1;
+    mgr.clear_restored_job();
     let dir = crate::agent::agent_memory_dir();
     if let Err(e) = crate::agent::sync_memory_files_to_dir(&conn, &dir) {
         log::warn!("恢复备份后同步本地记忆文件失败: {}", e);
@@ -101,8 +196,9 @@ pub fn toggle_status(
     db: State<Database>,
     id: i64,
     status: Option<String>,
+    generation: u64,
 ) -> Result<Account, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = account_connection(&db, generation)?;
     database::set_or_cycle_status(&conn, id, status.as_deref())
 }
 
@@ -110,14 +206,15 @@ pub fn toggle_status(
 pub fn get_account_history(
     db: State<Database>,
     account_id: i64,
+    generation: u64,
 ) -> Result<Vec<AccountHistory>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = account_connection(&db, generation)?;
     database::get_account_history(&conn, account_id)
 }
 
 #[tauri::command]
-pub fn get_account_by_id(db: State<Database>, id: i64) -> Result<Account, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub fn get_account_by_id(db: State<Database>, generation: u64, id: i64) -> Result<Account, String> {
+    let conn = account_connection(&db, generation)?;
     database::get_account_by_id(&conn, id)
 }
 
@@ -146,8 +243,9 @@ pub struct BatchImportResult {
 pub fn batch_import(
     db: State<Database>,
     accounts: Vec<AccountInput>,
+    generation: u64,
 ) -> Result<BatchImportResult, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = account_connection(&db, generation)?;
     let (success_count, failed_count) = database::batch_import(&conn, &accounts)?;
     Ok(BatchImportResult {
         success_count,
@@ -160,10 +258,11 @@ pub async fn fetch_sms_code(
     db: State<'_, Database>,
     sms: State<'_, crate::sms::SmsService>,
     account_id: i64,
+    generation: u64,
 ) -> Result<crate::sms::SmsFetchResult, String> {
     // 只在块作用域内持有数据库锁，await 之前必须释放，避免网络等待期间阻塞其它命令
     let sms_url = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = account_connection(&db, generation)?;
         database::get_account_by_id(&conn, account_id)
             .ok()
             .and_then(|account| account.sms_url)
@@ -185,8 +284,9 @@ pub fn export_accounts_text(
     account_ids: Option<Vec<i64>>,
     search: Option<String>,
     config: ExportConfig,
+    generation: u64,
 ) -> Result<String, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = account_connection(&db, generation)?;
     render_export(&conn, account_ids.as_deref(), search.as_deref(), &config).map(|(text, _)| text)
 }
 
@@ -205,9 +305,11 @@ pub async fn export_accounts_to_file(
     search: Option<String>,
     config: ExportConfig,
     path: String,
+    generation: u64,
 ) -> Result<ExportFileResult, String> {
+    let _operation = account_operation(generation)?;
     let (text, count) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = account_connection(&db, generation)?;
         render_export(&conn, account_ids.as_deref(), search.as_deref(), &config)?
     };
     let path = std::path::PathBuf::from(path.trim());
@@ -236,7 +338,11 @@ fn render_export(
     search: Option<&str>,
     config: &ExportConfig,
 ) -> Result<(String, usize), String> {
-    let accounts = database::query_accounts_for_export(conn, account_ids, search)?;
+    // 两条 IPC 导出路径都将显式空选择视为零条，不回退到搜索或全量。
+    let accounts = match account_ids {
+        Some([]) => Vec::new(),
+        _ => database::query_accounts_for_export(conn, account_ids, search)?,
+    };
     let count = accounts.len();
 
     let mut output = String::new();
@@ -360,9 +466,10 @@ pub async fn open_account_browser(
     db: State<'_, Database>,
     browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_id: i64,
+    generation: u64,
 ) -> Result<browser::OpenBrowserResult, String> {
     let (email, settings) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = account_connection(&db, generation)?;
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
@@ -399,10 +506,11 @@ pub async fn open_account_browser_url(
     browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_id: i64,
     url: String,
+    generation: u64,
 ) -> Result<browser::OpenBrowserResult, String> {
     let valid_url = browser::validate_allowed_google_url(&url)?;
     let (email, settings) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = account_connection(&db, generation)?;
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
@@ -449,7 +557,9 @@ pub async fn clear_browser_cache(
     db: State<'_, Database>,
     browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
+    generation: u64,
 ) -> Result<browser::ClearCacheResult, String> {
+    let _operation = account_operation(generation)?;
     let (root, emails) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let root = browser::profiles_root(&read_browser_settings(&conn)?);
@@ -490,7 +600,9 @@ pub async fn clear_browser_cache(
 pub async fn delete_browser_profiles(
     db: State<'_, Database>,
     emails: Vec<String>,
+    generation: u64,
 ) -> Result<browser::DeleteProfilesResult, String> {
+    let _operation = account_operation(generation)?;
     let (root, in_use_keys) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let root = browser::profiles_root(&read_browser_settings(&conn)?);
@@ -562,7 +674,9 @@ pub async fn reset_browser_profiles(
     browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
     close_running: Option<bool>,
+    generation: u64,
 ) -> Result<browser::ResetProfilesResult, String> {
+    let _operation = account_operation(generation)?;
     if matches!(&account_ids, Some(ids) if ids.is_empty()) {
         return Ok(browser::ResetProfilesResult::default());
     }
@@ -719,7 +833,8 @@ pub fn reset_browser_settings(db: State<Database>) -> Result<browser::BrowserSet
 }
 
 #[tauri::command]
-pub fn open_browser_profile_dir(db: State<Database>, account_id: i64) -> Result<(), String> {
+pub fn open_browser_profile_dir(db: State<Database>, generation: u64, account_id: i64) -> Result<(), String> {
+    let _operation = account_operation(generation)?;
     let (email, settings) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let account = database::get_account_by_id(&conn, account_id)?;

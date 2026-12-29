@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import api from '../services/api';
 import {
     Chip,
@@ -30,6 +30,14 @@ const RecycleView = ({
     const [search, setSearch] = useState('');
     const [busyId, setBusyId] = useState(null);
     const [purgingAll, setPurgingAll] = useState(false);
+
+    // 每次提交新列表或卸载时同步作废旧闭包，包括仍在等待原生确认框的操作。
+    const activeList = useRef(null);
+    useLayoutEffect(() => {
+        activeList.current = accounts;
+        return () => { activeList.current = null; };
+    }, [accounts]);
+    const canContinue = () => activeList.current === accounts && api.isAccountSourceCurrent(accounts);
 
     const knownCategoryNames = useMemo(
         () => accountCategories.map(cat => cat?.name).filter(Boolean),
@@ -77,6 +85,7 @@ const RecycleView = ({
         if (uniqueEmails.length === 0) return [];
 
         const statusResult = await api.getBrowserStatuses(uniqueEmails);
+        if (!canContinue()) return [];
         const withProfile = uniqueEmails.filter(email => (statusResult.data?.[email] || 'none') !== 'none');
         if (withProfile.length === 0) return [];
 
@@ -91,8 +100,9 @@ const RecycleView = ({
     };
 
     const deleteBrowserProfilesAfterPurge = async (emails) => {
-        if (emails.length === 0) return;
-        const result = await api.deleteBrowserProfiles(emails);
+        if (emails.length === 0 || !canContinue()) return;
+        const result = await api.deleteBrowserProfiles(emails, accounts);
+        if (!canContinue()) return;
         if (!result.success) {
             notifyError(result.message || '删除浏览器配置失败');
             return;
@@ -107,9 +117,11 @@ const RecycleView = ({
     };
 
     const handleRestore = async (acc) => {
+        if (!canContinue()) return;
         setBusyId(acc.id);
         try {
-            const result = await api.restoreAccount(acc.id);
+            const result = await api.restoreAccount(acc.id, acc);
+            if (!canContinue()) return;
             if (!result.success) {
                 notifyError(result.message || '恢复失败');
                 return;
@@ -125,35 +137,42 @@ const RecycleView = ({
     };
 
     const handlePurge = async (acc) => {
+        if (!canContinue()) return;
         if (!await confirmDialog('确定永久删除该账号吗？此操作不可撤销。', { okLabel: '永久删除' })) return;
+        if (!canContinue()) return;
         setBusyId(acc.id);
         try {
             const profileEmails = await askDeleteBrowserProfiles([acc.email]);
-            const result = await api.purgeAccount(acc.id);
+            if (!canContinue()) return;
+            const result = await api.purgeAccount(acc.id, acc);
+            if (!canContinue()) return;
             if (!result.success) {
                 notifyError(result.message || '永久删除失败');
                 return;
             }
             await deleteBrowserProfilesAfterPurge(profileEmails);
-            await loadDeletedAccounts();
+            if (canContinue()) await loadDeletedAccounts();
         } finally {
             setBusyId(null);
         }
     };
 
     const handlePurgeAll = async () => {
-        if (accounts.length === 0) return;
+        if (accounts.length === 0 || !canContinue()) return;
         if (!await confirmDialog('确定清空回收站吗？此操作不可撤销。', { okLabel: '清空' })) return;
+        if (!canContinue()) return;
         setPurgingAll(true);
         try {
             const profileEmails = await askDeleteBrowserProfiles(accounts.map(acc => acc.email));
-            const result = await api.purgeAllDeleted();
+            if (!canContinue()) return;
+            const result = await api.purgeAllDeleted(accounts);
+            if (!canContinue()) return;
             if (!result.success) {
                 notifyError(result.message || '清空回收站失败');
                 return;
             }
             await deleteBrowserProfilesAfterPurge(profileEmails);
-            await loadDeletedAccounts();
+            if (canContinue()) await loadDeletedAccounts();
         } finally {
             setPurgingAll(false);
         }

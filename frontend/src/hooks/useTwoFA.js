@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { computeLocalTotp } from '../utils/totpUtils';
+import { subscribeClock, useCountdownClock } from './useCountdownClock';
 
 /**
  * 2FA 验证码管理 Hook
@@ -8,7 +9,7 @@ import { computeLocalTotp } from '../utils/totpUtils';
  * @param {Array} accounts - 所有账号列表
  * @param {Array} visibleAccountIds - 当前可见页的账号 ID 列表（用于增量计算）
  */
-const useTwoFA = (accounts, visibleAccountIds = null) => {
+const useTwoFA = (accounts, visibleAccountIds = null, { cellCountdown = false } = {}) => {
     const [twoFACodes, setTwoFACodes] = useState({});
     const codeCache = useRef(new Map()); // 缓存 30 秒内的计算结果
 
@@ -47,10 +48,11 @@ const useTwoFA = (accounts, visibleAccountIds = null) => {
 
             // period 记录验证码所属的 30 秒周期，定时器据此判断是否过期
             newCodes[acc.id] = { code, expiry: remaining, period };
+            if (cellCountdown) newCodes[acc.id].cellCountdown = true;
         });
 
         return newCodes;
-    }, []);
+    }, [cellCountdown]);
 
     const generateAll2FACodes = useCallback((accountsList) => {
         const next = generate2FACodes(accountsList);
@@ -72,7 +74,18 @@ const useTwoFA = (accounts, visibleAccountIds = null) => {
             return;
         }
 
+        let lastPeriod = Math.floor(Date.now() / 30000);
         generateAll2FACodes(accountsToProcess);
+
+        if (cellCountdown) {
+            // 秒级变化仅通知展示层；跳秒、恢复可见或校时后按实际周期更新整批。
+            return subscribeClock(() => {
+                const period = Math.floor(Date.now() / 30000);
+                if (period === lastPeriod) return;
+                lastPeriod = period;
+                generateAll2FACodes(accountsToProcess);
+            });
+        }
 
         const timer = setInterval(() => {
             setTwoFACodes(prev => {
@@ -115,9 +128,30 @@ const useTwoFA = (accounts, visibleAccountIds = null) => {
             document.removeEventListener('visibilitychange', handleVisibilityChange);
             window.removeEventListener('focus', handleVisibilityChange);
         };
-    }, [accounts, generateAll2FACodes, generate2FACodes, getAccountsToProcess]);
+    }, [accounts, cellCountdown, generateAll2FACodes, generate2FACodes, getAccountsToProcess]);
 
     return { twoFACodes, generateAll2FACodes };
 };
+
+// 仅列表内部条目的 period 是周期序号；外部数据可能用 period 表示时长，沿用传入的 expiry。
+export function useDisplayedTwoFA(secret, info) {
+    const supplied = info?.code && (!info.secret || info.secret === secret) ? info : null;
+    const external = supplied && !supplied.cellCountdown;
+    const second = useCountdownClock(!external);
+
+    const resolve = (now) => {
+        if (external) return supplied;
+        // 详情独立打开、恢复可见或整批新码尚未提交时，不能给旧码配上新周期的秒数。
+        if (!supplied || supplied.period !== Math.floor(now / 30)) {
+            return computeLocalTotp(secret, now);
+        }
+        return { code: supplied.code, expiry: 30 - now % 30 };
+    };
+
+    return {
+        activeTwoFA: resolve(second),
+        getCurrentCode: () => resolve(Math.floor(Date.now() / 1000))?.code,
+    };
+}
 
 export default useTwoFA;

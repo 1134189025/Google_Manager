@@ -2,6 +2,9 @@
 
 export type AccountStatus = 'inactive' | 'pro' | 'ultra_lite' | 'ultra';
 
+// 写入时传回读取所得的原行或原列表；来源标记由适配器校验，不属于账号字段。
+export type AccountSource = Account | readonly Account[];
+
 export interface Account {
   id: number;
   email: string;
@@ -18,6 +21,18 @@ export interface Account {
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;
+}
+
+export interface HomeAccountSummary {
+  total: number;
+  pro: number;
+  ultraLite: number;
+  ultra: number;
+  sms: number;
+  browserAccounts: Pick<Account, 'id' | 'email'>[];
+  recentAccounts: (Pick<Account, 'id' | 'email' | 'status' | 'groupName' | 'remark'> & {
+    updatedAt: string | null;
+  })[];
 }
 
 export interface AccountInput {
@@ -938,6 +953,7 @@ export interface AutomationSettingsInput {
 export interface StartAutomationJobRequest {
   mode: AutomationJobMode;
   accountIds?: number[] | null;
+  rerunGuard?: { jobId: string; targets: { id: number; email: string }[] };
   concurrency?: number | null;
   closeBrowserAfterLogin?: boolean | null;
   enablePreflight?: boolean | null;
@@ -1120,17 +1136,19 @@ export interface AntigravityAppealRunResult {
 }
 
 export interface ApiAdapter {
+  getHomeAccountSummary(): Promise<HomeAccountSummary>;
   getAccounts(search?: string): Promise<Account[]>;
   getAccountById?(id: number): Promise<Account | null>;
   getDeletedAccounts(): Promise<Account[]>;
   createAccount(account: AccountInput): Promise<Account>;
-  updateAccount(id: number, account: Partial<AccountInput>): Promise<Account>;
-  deleteAccount(id: number): Promise<void>;
-  restoreAccount(id: number): Promise<Account>;
-  purgeAccount(id: number): Promise<void>;
-  purgeAllDeleted(): Promise<number>;
-  deleteAllAccounts(): Promise<number>;
-  toggleStatus(id: number, status?: AccountStatus): Promise<Account>;
+  isAccountSourceCurrent(source: AccountSource): boolean;
+  updateAccount(id: number, account: Partial<AccountInput>, source: Account): Promise<Account>;
+  deleteAccount(id: number, source: Account): Promise<void>;
+  restoreAccount(id: number, source: Account): Promise<Account>;
+  purgeAccount(id: number, source: Account): Promise<void>;
+  purgeAllDeleted(source: readonly Account[]): Promise<number>;
+  deleteAllAccounts(source: readonly Account[]): Promise<number>;
+  toggleStatus(id: number, status: AccountStatus | undefined, source: Account): Promise<Account>;
   batchImport(accounts: AccountInput[]): Promise<BatchImportResult>;
   generateTotp(secret: string): Promise<TotpResult>;
   fetchSmsCode(accountId: number): Promise<SmsCodeResult>;
@@ -1153,7 +1171,7 @@ export interface ApiAdapter {
   openAccountBrowserUrl(accountId: number, url: string): Promise<OpenBrowserResult>;
   getBrowserStatuses(emails: string[]): Promise<BrowserStatusMap>;
   clearBrowserCache(accountIds: number[] | null): Promise<ClearBrowserCacheResult>;
-  deleteBrowserProfiles(emails: string[]): Promise<DeleteBrowserProfilesResult>;
+  deleteBrowserProfiles(emails: string[], source: readonly Account[]): Promise<DeleteBrowserProfilesResult>;
   getBrowserSettings(): Promise<BrowserSettings>;
   saveBrowserSettings(settings: BrowserSettingsInput): Promise<BrowserSettings>;
   getBrowserUsage(): Promise<BrowserUsage>;

@@ -1,4 +1,4 @@
-import { useMemo, useState, useCallback, useEffect, useRef } from 'react';
+import { useMemo, useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
     FluentIcon,
@@ -159,10 +159,14 @@ const AccountListView = ({
     onInlineEdit,
     onInlineEditMany,
     onBatchDelete,
+    onBeginAccountBatch,
     onRefreshAccounts,
     onUpsertAccount,
     onSilentRefreshAccounts,
     loading,
+    resultReady: queryReady = true,
+    resultFailed = false,
+    onRetrySearch,
     onSearchChange,
     onNotify,
     openBrowserSettings,
@@ -183,6 +187,7 @@ const AccountListView = ({
     const [probeFilter, setProbeFilter] = useState('all');
     const [probeDialogAccountId, setProbeDialogAccountId] = useState(null);
     const [probeSettingsOpen, setProbeSettingsOpen] = useState(false);
+    const resultReady = queryReady && !loading && !resultFailed;
     const [automationModal, setAutomationModal] = useState({
         isOpen: false,
         mode: 'full_probe',
@@ -438,6 +443,30 @@ const AccountListView = ({
     }, [probeFilteredAccounts, sortConfig, accountProbes.probesById]);
 
     const pagination = usePagination(sortedAccounts, 100);
+    const visiblePage = useMemo(() => resultReady ? pagination.paginatedData : [], [resultReady, pagination.paginatedData]);
+    const selection = useAccountSelection();
+    const currentResultAccountIds = useMemo(() => sortedAccounts.map(a => a.id), [sortedAccounts]);
+    const selectedAccountsForExport = useMemo(
+        () => probeFilteredAccounts.filter(a => selection.selectedIds.has(a.id)),
+        [probeFilteredAccounts, selection.selectedIds],
+    );
+    const selectedAccountIds = useMemo(() => selectedAccountsForExport.map(a => a.id), [selectedAccountsForExport]);
+
+    // 相同数量不代表同一范围。分页、排序不改变范围；查询失效后即使返回同一组账号也需要重新确认。
+    const queryKey = JSON.stringify([search || '', groupFilter, probeFilter]);
+    const sourceKey = useMemo(() => JSON.stringify(countSourceAccounts.map(a => [a.id, a.email])), [countSourceAccounts]);
+    const resultKey = useMemo(() => JSON.stringify(probeFilteredAccounts.map(a => a.id)), [probeFilteredAccounts]);
+    const selectionKey = useMemo(() => JSON.stringify(selectedAccountIds), [selectedAccountIds]);
+    const scopeToken = useMemo(() => resultReady ? {} : null, [resultReady, queryKey, sourceKey, resultKey, selectionKey]);
+    const liveScope = useRef(null);
+    useLayoutEffect(() => {
+        liveScope.current = scopeToken;
+        return () => { liveScope.current = null; };
+    }, [scopeToken]);
+    const scopeIsCurrent = useCallback(() => Boolean(scopeToken && scopeToken === liveScope.current), [scopeToken]);
+    const singleInScope = useCallback(acc => scopeIsCurrent() && probeFilteredAccounts.some(
+        row => row.id === acc?.id && row.email === acc.email,
+    ), [scopeIsCurrent, probeFilteredAccounts]);
 
     const probeDialogAccount = useMemo(
         () => {
@@ -463,7 +492,7 @@ const AccountListView = ({
 
     // 账号独立浏览器：只查当前页账号的配置目录状态（默认 3 秒一轮）
     const { browserStatuses, loading: browserStatusLoading, refresh: refreshBrowserStatus } = useBrowserStatus({
-        accounts: pagination.paginatedData,
+        accounts: visiblePage,
         getBrowserStatuses: api.getBrowserStatuses,
     });
 
@@ -483,7 +512,7 @@ const AccountListView = ({
 
     // 弹窗打开期间即使该账号因筛选变化离开当前分页列表，以及处于自动化「待人工验证」的跨页账号，均保留在 2FA/短信跟踪集合中
     const smsTrackedAccounts = useMemo(() => {
-        const list = [...pagination.paginatedData];
+        const list = [...visiblePage];
         const seenIds = new Set(list.map(a => a.id));
         if (probeDialogAccount && !seenIds.has(probeDialogAccount.id)) {
             seenIds.add(probeDialogAccount.id);
@@ -501,16 +530,17 @@ const AccountListView = ({
             }
         }
         return list;
-    }, [pagination.paginatedData, probeDialogAccount, automation.waitingHumanItems, accountsById]);
+    }, [visiblePage, probeDialogAccount, automation.waitingHumanItems, accountsById]);
 
     // 2FA 验证码：只处理当前页可见账号（含正在打开详情弹窗与待人工验证的账号）
-    const { twoFACodes: visibleTwoFACodes } = useTwoFA(smsTrackedAccounts);
+    const { twoFACodes: visibleTwoFACodes } = useTwoFA(smsTrackedAccounts, null, { cellCountdown: true });
     const twoFACodes = externalTwoFACodes ?? visibleTwoFACodes;
 
     // 手机短信验证码：只轮询当前页、且已配置接码地址的账号（默认 5 秒一轮；含详情弹窗与待人工验证账号）
     const { smsCodes, refresh: refreshSmsCode } = useSmsCodes({
         accounts: smsTrackedAccounts,
         fetchSmsCode: api.fetchSmsCode,
+        cellCountdown: true,
     });
 
     const automationRunning = Boolean(automation.isRunning || automation.waitingHumanItems.length > 0);
@@ -525,6 +555,7 @@ const AccountListView = ({
 
     const openAutomationCenter = useCallback((mode = 'full_probe', scope = 'filtered', options = {}) => {
         const isStartingNewTask = Boolean(options?.startNew);
+        if (isStartingNewTask && !scopeIsCurrent()) return;
         if (isStartingNewTask && !automation.isRunning && automation.waitingHumanItems.length === 0) {
             if (!isTauriRuntime()) {
                 onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
@@ -542,16 +573,21 @@ const AccountListView = ({
                 : 'auto');
         setAutomationModal(prev => ({
             isOpen: true,
+            scopeToken,
             mode,
             scope,
             initialViewMode: resolvedViewMode,
             singleTargetAccountId: options?.singleTargetAccountId ?? null,
             openSeq: (prev?.openSeq || 0) + 1,
         }));
-    }, [automation.isRunning, automation.waitingHumanItems.length, countSourceAccounts.length, onNotify]);
+    }, [automation.isRunning, automation.waitingHumanItems.length, countSourceAccounts.length, onNotify, scopeToken, scopeIsCurrent]);
 
     const handleOpenSingleRotateSecurity = useCallback((acc) => {
         if (!acc?.id) return;
+        if (!automationRunning && !singleInScope(acc)) {
+            onNotify?.('账号不在当前查询结果中，请重新选择', 'warning');
+            return;
+        }
         setProbeDialogAccountId(null);
         if (automationRunning) {
             openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
@@ -561,12 +597,16 @@ const AccountListView = ({
             startNew: true,
             singleTargetAccountId: acc.id,
         });
-    }, [automation.job?.mode, automationRunning, openAutomationCenter]);
+    }, [automation.job?.mode, automationRunning, openAutomationCenter, onNotify, singleInScope]);
 
     const handleRunSingleAutomation = useCallback(async (acc) => {
         if (!acc?.id) return;
         if (!isTauriRuntime()) {
             onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
+            return;
+        }
+        if (!automationRunning && !singleInScope(acc)) {
+            onNotify?.('账号不在当前查询结果中，请重新选择', 'warning');
             return;
         }
         setProbeDialogAccountId(null);
@@ -576,6 +616,7 @@ const AccountListView = ({
         }
         setAutomationModal(prev => ({
             isOpen: true,
+            scopeToken,
             mode: 'full_probe',
             scope: 'selected',
             initialViewMode: 'monitor',
@@ -594,7 +635,7 @@ const AccountListView = ({
             skipAlreadyLoggedIn: false,
             forceRecheck: true,
         });
-    }, [automation, automationRunning, onNotify, openAutomationCenter]);
+    }, [automation, automationRunning, onNotify, openAutomationCenter, singleInScope, scopeToken]);
     const [openingBrowserIds, setOpeningBrowserIds] = useState(() => new Set());
     const openingBrowserIdsRef = useRef(new Set());
     const [resettingBrowserIds, setResettingBrowserIds] = useState(() => new Set());
@@ -764,13 +805,13 @@ const AccountListView = ({
     const resetContextRef = useRef(null);
     useEffect(() => {
         resetContextRef.current = {
-            rows: pagination.paginatedData,
+            rows: visiblePage,
             statuses: browserStatuses,
             batchProbing: accountProbes.batchProgress.running,
             probingIds: accountProbes.probingIds,
         };
         return () => { resetContextRef.current = null; };
-    }, [pagination.paginatedData, browserStatuses, accountProbes.batchProgress.running, accountProbes.probingIds]);
+    }, [visiblePage, browserStatuses, accountProbes.batchProgress.running, accountProbes.probingIds]);
 
     const handleResetBrowser = useCallback(async (acc) => {
         if (automatingAccountIdsRef.current.has(acc.id)) {
@@ -1050,53 +1091,21 @@ const AccountListView = ({
     // 导出对话框状态
     const [exportDialog, setExportDialog] = useState({ isOpen: false, mode: 'all' });
 
-    // 多选 Hook
-    const selection = useAccountSelection();
-    const currentResultAccountIds = useMemo(
-        () => sortedAccounts.map(account => account.id),
-        [sortedAccounts]
-    );
-
-    const normalizedSearchKeyword = (search || '').trim();
-    const hasGroupNameFilter = Boolean(groupFilter) || probeFilter !== 'all';
-    const selectedAccountIds = Array.from(selection.selectedIds);
-    const selectedAccountsForExport = probeFilteredAccounts.filter(account => selection.selectedIds.has(account.id));
-
-    const getCurrentExportMode = useCallback(() => {
-        if (selectedAccountIds.length > 0) return 'selected';
-        if (normalizedSearchKeyword || hasGroupNameFilter) return 'filtered';
-        return 'all';
-    }, [selectedAccountIds.length, normalizedSearchKeyword, hasGroupNameFilter]);
-
-    const buildExportRequestParams = (mode) => {
-        if (mode === 'selected') {
-            return { accountIds: selectedAccountIds, searchParam: null };
-        }
-        if (mode === 'filtered') {
-            if (hasGroupNameFilter) {
-                return { accountIds: probeFilteredAccounts.map(a => a.id), searchParam: null };
-            }
-            return {
-                accountIds: null,
-                searchParam: normalizedSearchKeyword || null,
-            };
-        }
-        return { accountIds: null, searchParam: null };
-    };
-
+    // 预览与写入共用同一集合，不让后端根据搜索串二次推断导出范围。
+    const exportMode = selection.selectedIds.size ? 'selected'
+        : search || groupFilter || probeFilter !== 'all' ? 'filtered' : 'all';
     const exportScopeCounts = {
-        selected: selectedAccountIds.length,
+        selected: selectedAccountsForExport.length,
         filtered: probeFilteredAccounts.length,
-        all: accounts.length,
+        all: countSourceAccounts.length,
     };
-
     const previewAccountsForExport = exportDialog.mode === 'selected'
         ? selectedAccountsForExport
-        : probeFilteredAccounts;
+        : exportDialog.mode === 'all' ? countSourceAccounts : probeFilteredAccounts;
 
-    useEffect(() => {
-        selection.keepOnlyCurrentResultIds(currentResultAccountIds);
-    }, [selection.keepOnlyCurrentResultIds, currentResultAccountIds]);
+    useLayoutEffect(() => {
+        if (resultReady) selection.keepOnlyCurrentResultIds(currentResultAccountIds);
+    }, [resultReady, selection.keepOnlyCurrentResultIds, currentResultAccountIds]);
 
     const handleSelectAllCurrentResult = useCallback(() => {
         if (isBatchProcessingRef.current) return;
@@ -1135,7 +1144,7 @@ const AccountListView = ({
     };
 
     const handleBatchDelete = async () => {
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
         if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
             notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1175,7 +1184,7 @@ const AccountListView = ({
     }, []);
 
     const handleQuickProbeAccount = useCallback(async (acc) => {
-        if (!acc || isBatchProcessingRef.current) return;
+        if (!acc || isBatchProcessingRef.current || !singleInScope(acc)) return;
         if (automatingAccountIdsRef.current.has(acc.id)) {
             notifyError('该账号正在执行浏览器自动化任务，请在任务中心查看进度');
             return;
@@ -1198,7 +1207,7 @@ const AccountListView = ({
             forceRefresh: true,
         });
         onProbeStateChanged?.();
-    }, [accountProbes, browserStatuses, notifyError, onProbeStateChanged]);
+    }, [accountProbes, browserStatuses, notifyError, onProbeStateChanged, singleInScope]);
 
     const handleOpenProbeActionUrl = useCallback(async (acc, url) => {
         if (!acc || !url) return;
@@ -1252,7 +1261,7 @@ const AccountListView = ({
     }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
     const handleBatchProbeOAuth = useCallback(async () => {
-        if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
+        if (!scopeIsCurrent() || selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
         }
         const targetIds = (automation.isRunning || automation.waitingHumanItems.length > 0)
@@ -1267,10 +1276,10 @@ const AccountListView = ({
             allowBrowserFallback: false,
         });
         onProbeStateChanged?.();
-    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds]);
+    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds, scopeIsCurrent]);
 
     const handleBatchProbeWithBrowser = useCallback(async () => {
-        if (selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
+        if (!scopeIsCurrent() || selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
         }
         const targetIds = (automation.isRunning || automation.waitingHumanItems.length > 0)
@@ -1295,15 +1304,16 @@ const AccountListView = ({
                 : `优先走纯协议 Cookie 与 OAuth 探测：选中的 ${targetIds.length} 个账号均已具备协议 Cookie 或 Colab OAuth，将全部免浏览器极速串行检测。确认继续？`,
             { title: '协议+浏览器全检', kind: headlessCount > 10 ? 'warning' : 'info' },
         );
-        if (!ok) return;
+        if (!ok || !scopeIsCurrent() || targetIds.some(id => automatingAccountIdsRef.current.has(id))) return;
         await accountProbes.probeBatch(targetIds, {
             scope: 'all',
             allowBrowserFallback: true,
         });
         onProbeStateChanged?.();
-    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds]);
+    }, [accountProbes, automation.isRunning, automation.waitingHumanItems.length, onNotify, onProbeStateChanged, selectedAccountIds, scopeIsCurrent]);
 
     const handleDialogProbeAccount = useCallback(async (id, opts) => {
+        if (!scopeIsCurrent() || !currentResultAccountIds.includes(id)) return;
         const res = await accountProbes.probeAccount(id, opts);
         if (opts?.scope === 'membership') {
             // 列表已由 hook 局部更新，只向首页传递身份校验后合并的结果。
@@ -1315,7 +1325,7 @@ const AccountListView = ({
             onProbeStateChanged?.();
         }
         return res;
-    }, [accountProbes.probeAccount, onMembershipProbeUpdated, onUpsertAccount, onProbeStateChanged]);
+    }, [accountProbes.probeAccount, onMembershipProbeUpdated, onUpsertAccount, onProbeStateChanged, scopeIsCurrent, currentResultAccountIds]);
 
     useEffect(() => {
         if (!batchCategoryModal) return undefined;
@@ -1330,7 +1340,7 @@ const AccountListView = ({
     }, [batchCategoryModal]);
 
     const handleBatchEdit = useCallback((field, fieldLabel) => {
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
         if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
             notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1355,7 +1365,7 @@ const AccountListView = ({
             return;
         }
         setBatchEditPrompt({ field, fieldLabel, count: selection.selectedIds.size });
-    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, notifyError]);
+    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, notifyError, scopeIsCurrent]);
 
     const toggleBatchSelectedCat = (catName) => {
         if (batchCategoryError) setBatchCategoryError('');
@@ -1385,7 +1395,7 @@ const AccountListView = ({
 
     const applyBatchCategoryAssignment = async (e) => {
         e.preventDefault();
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
         if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
             notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1420,6 +1430,7 @@ const AccountListView = ({
         setBatchCategoryError('');
         const selectedIds = Array.from(selection.selectedIds);
         setBatchCategoryModal(null);
+        const finish = onBeginAccountBatch?.();
         setBatchProcessing(true);
         try {
             const accountMap = new Map(accounts.map(acc => [acc.id, acc]));
@@ -1453,11 +1464,12 @@ const AccountListView = ({
             selection.clearSelection();
         } finally {
             setBatchProcessing(false);
+            finish?.();
         }
     };
 
     const applyBatchEdit = useCallback(async (field, value) => {
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return undefined;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return undefined;
         const editingAccountId = inlineEditRef.current?.editingCell?.accountId;
         if (editingAccountId != null && selection.selectedIds.has(editingAccountId)) {
             notifyError('部分选中账号正在行内编辑，请先完成或取消编辑后再操作');
@@ -1479,6 +1491,7 @@ const AccountListView = ({
 
         const selectedIds = Array.from(selection.selectedIds);
         setBatchEditPrompt(null);
+        const finish = onBeginAccountBatch?.();
         setBatchProcessing(true);
         try {
             const updatePromises = selectedIds.map(id =>
@@ -1508,23 +1521,52 @@ const AccountListView = ({
             notifyError('批量编辑失败');
         } finally {
             setBatchProcessing(false);
+            finish?.();
         }
         return undefined;
-    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, handleInlineEditWithRecent, notifyError, onNotify, setBatchProcessing]);
+    }, [selection, hasInlineSavingInIds, hasBusyBrowserInIds, handleInlineEditWithRecent, notifyError, onNotify, setBatchProcessing, onBeginAccountBatch, scopeIsCurrent]);
 
+    useLayoutEffect(() => {
+        setBatchEditPrompt(null);
+        setBatchCategoryModal(null);
+    }, [scopeToken]);
+
+    // 保存位置对话框返回时，原查询或导出弹窗可能已经失效。
+    const activeExportRef = useRef(null);
+    useLayoutEffect(() => {
+        if (!resultReady) {
+            setExportDialog(prev => prev.isOpen ? { isOpen: false, mode: 'all' } : prev);
+            return;
+        }
+        if (!exportDialog.isOpen) return;
+        if (exportDialog.scopeToken !== scopeToken) {
+            setExportDialog({ isOpen: false, mode: 'all' });
+            notifyError('导出范围已变化，请重新确认后导出');
+            return;
+        }
+        activeExportRef.current = exportDialog;
+        return () => { activeExportRef.current = null; };
+    }, [resultReady, exportDialog, scopeToken, notifyError]);
+
+    const exportCount = exportScopeCounts[exportMode];
     const handleOpenExportDialog = useCallback(() => {
-        setExportDialog({ isOpen: true, mode: getCurrentExportMode() });
-    }, [getCurrentExportMode]);
+        if (!scopeIsCurrent()) {
+            notifyError('当前查询尚未就绪，请在结果加载成功后导出');
+            return;
+        }
+        if (!exportCount) {
+            notifyError('当前范围无符合条件的账号可导出');
+            return;
+        }
+        setExportDialog({ isOpen: true, mode: exportMode, scopeToken });
+    }, [exportMode, exportCount, scopeIsCurrent, scopeToken, notifyError]);
 
     const handleExportAccounts = async (config) => {
+        if (!resultReady || activeExportRef.current !== exportDialog) return;
         try {
-            const targetCount = exportScopeCounts[exportDialog.mode] ?? 0;
-            if (targetCount <= 0) {
-                notifyError('当前范围无符合条件的账号可导出');
-                return;
-            }
-            const { accountIds, searchParam } = buildExportRequestParams(exportDialog.mode);
-            if (Array.isArray(accountIds) && accountIds.length === 0) {
+            const accountIds = previewAccountsForExport.map(a => a.id);
+            const searchParam = null;
+            if (!accountIds.length || !accountIds.every(Number.isSafeInteger)) {
                 notifyError('当前范围无符合条件的账号可导出');
                 return;
             }
@@ -1536,9 +1578,10 @@ const AccountListView = ({
                     defaultPath: fileName,
                     filters: [{ name: '文本文件', extensions: ['txt'] }]
                 });
-                if (!filePath) return;
+                if (!filePath || activeExportRef.current !== exportDialog) return;
 
                 const result = await api.exportAccountsToFile(accountIds, searchParam, normalizedConfig, filePath);
+                if (activeExportRef.current !== exportDialog) return;
                 if (!result.success) {
                     notifyError('导出失败：' + (result.message || '未知错误'));
                     return;
@@ -1549,6 +1592,7 @@ const AccountListView = ({
             }
 
             const result = await api.exportAccountsText(accountIds, searchParam, normalizedConfig);
+            if (activeExportRef.current !== exportDialog) return;
             const textContent = typeof result === 'string' ? result : (result?.data ?? '');
             if (typeof result === 'object' && result !== null && !result.success) {
                 notifyError('导出失败：' + result.message);
@@ -1578,7 +1622,7 @@ const AccountListView = ({
         };
     }, [automationModal.isOpen, onAutomationModalOpenChange]);
 
-    const isFloatbarVisible = selection.selectedIds.size > 0 || accountProbes.batchProgress.running;
+    const isFloatbarVisible = (resultReady && selection.selectedIds.size > 0) || accountProbes.batchProgress.running;
     useEffect(() => {
         onFloatbarVisibleChange?.(isFloatbarVisible);
         return () => {
@@ -1586,9 +1630,23 @@ const AccountListView = ({
         };
     }, [isFloatbarVisible, onFloatbarVisibleChange]);
 
-    // 响应来自 App 的一次性跨视图指令，执行后立即通知父组件清除，避免切回时重放旧动作
+    // 快捷导出等待原查询成功（含失败后重试）；用户改了范围则取消，不迁移到新结果。
+    const pendingExport = useRef(null);
+    const intentKey = useMemo(() => JSON.stringify([queryKey, [...selection.selectedIds]]), [queryKey, selection.selectedIds]);
     useEffect(() => {
         if (!pendingAction?.id || pendingAction.id === handledActionIdRef.current) return;
+        if (pendingAction.type === 'export') {
+            if (pendingExport.current?.id !== pendingAction.id) {
+                pendingExport.current = { id: pendingAction.id, intentKey };
+            }
+            if (pendingExport.current.intentKey !== intentKey) {
+                handledActionIdRef.current = pendingAction.id;
+                onConsumePendingAction?.(pendingAction.id);
+                notifyError('查询范围已变化，请重新发起导出');
+                return;
+            }
+            if (!scopeIsCurrent()) return;
+        }
         handledActionIdRef.current = pendingAction.id;
         onConsumePendingAction?.(pendingAction.id);
 
@@ -1600,11 +1658,15 @@ const AccountListView = ({
         } else if (pendingAction.type === 'automation_monitor') {
             openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
         }
-    }, [pendingAction, onConsumePendingAction, handleOpenExportDialog, openAutomationCenter, automation.job?.mode]);
+    }, [pendingAction, onConsumePendingAction, handleOpenExportDialog, openAutomationCenter, automation.job?.mode, intentKey, scopeIsCurrent, notifyError]);
 
     // 响应来自 App（EditModal）的单账号改密 / 换 2FA 触发请求（等待自动化快照与账号列表加载完成，避免挂载竞态）
     useEffect(() => {
-        if (!pendingRotateAccountRequest?.seq || pendingRotateAccountRequest.seq === handledRotateSeqRef.current) return;
+        if (!pendingRotateAccountRequest?.seq) {
+            handledRotateSeqRef.current = null;
+            return;
+        }
+        if (pendingRotateAccountRequest.seq === handledRotateSeqRef.current) return;
         if (automation.loading || loading) return;
         handledRotateSeqRef.current = pendingRotateAccountRequest.seq;
         const targetAccount = pendingRotateAccountRequest.account;
@@ -1639,7 +1701,7 @@ const AccountListView = ({
     };
 
     const handleBatchClearBrowserCache = async () => {
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const targetIds = Array.from(selection.selectedIds);
         if (hasInlineSavingInIds(targetIds)) {
             notifyError('账号正在保存修改，请稍后再执行操作');
@@ -1658,7 +1720,7 @@ const AccountListView = ({
         setBatchProcessing(true);
         try {
             const eligible = await resolveBatchProfiles(targetIds, true);
-            if (!eligible) return;
+            if (!eligible || !scopeIsCurrent()) return;
             const result = await api.clearBrowserCache(eligible);
             if (!result.success) {
                 notifyError(result.message || '清理浏览器缓存失败');
@@ -1672,7 +1734,7 @@ const AccountListView = ({
     };
 
     const handleBatchResetBrowser = async () => {
-        if (selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
+        if (!scopeIsCurrent() || selection.selectedIds.size === 0 || isBatchProcessingRef.current) return;
         const targetIds = Array.from(selection.selectedIds);
         if (hasInlineSavingInIds(targetIds)) {
             notifyError('账号正在保存修改，请稍后再执行操作');
@@ -1726,7 +1788,7 @@ const AccountListView = ({
             if (!confirmed) return;
 
             const eligible = await resolveBatchProfiles(targetIds, false);
-            if (!eligible) return;
+            if (!eligible || !scopeIsCurrent()) return;
             const result = await api.resetBrowserProfiles(eligible, true);
             if (!result.success) {
                 notifyError(result.message || '批量重置浏览器失败');
@@ -1755,7 +1817,7 @@ const AccountListView = ({
             <PageToolbar
                 title="账号库"
                 subtitle="管理您的所有谷歌账号资产"
-                left={<span className="chip font-mono">{accounts.length} 条</span>}
+                left={<span className="chip font-mono">{resultReady ? `${accounts.length} 条` : resultFailed ? '加载失败' : '查询中'}</span>}
                 right={
                     <div className="flex items-center gap-2 flex-wrap">
                         <GlassSearch
@@ -1791,6 +1853,7 @@ const AccountListView = ({
                                 <GlassButton
                                     glass
                                     pill
+                                    disabled={!resultReady}
                                     onClick={() => openAutomationCenter(
                                         'login_only',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
@@ -1804,6 +1867,7 @@ const AccountListView = ({
                                 <GlassButton
                                     glass
                                     pill
+                                    disabled={!resultReady}
                                     onClick={() => openAutomationCenter(
                                         'protocol_probe',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
@@ -1817,6 +1881,7 @@ const AccountListView = ({
                                 <GlassButton
                                     glass
                                     pill
+                                    disabled={!resultReady}
                                     onClick={() => openAutomationCenter(
                                         'full_probe',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
@@ -1830,6 +1895,7 @@ const AccountListView = ({
                                 <GlassButton
                                     glass
                                     pill
+                                    disabled={!resultReady}
                                     onClick={() => openAutomationCenter(
                                         'rotate_security',
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
@@ -1854,6 +1920,7 @@ const AccountListView = ({
                         <GlassButton
                             glass
                             pill
+                            disabled={!resultReady}
                             onClick={handleOpenExportDialog}
                             title="导出账号为文本文件"
                         >
@@ -1864,7 +1931,14 @@ const AccountListView = ({
                 }
             />
 
-            <div className={`list-wrap page-in space-y-3.5 ${(selection.selectedIds.size > 0 || accountProbes.batchProgress.running) ? 'has-floatbar' : ''}`}>
+            <div className={`list-wrap page-in space-y-3.5 ${((resultReady && selection.selectedIds.size > 0) || accountProbes.batchProgress.running) ? 'has-floatbar' : ''}`}>
+                {!resultReady ? (
+                    <div className="group p-8 text-center gm-text-2" role="status">
+                        {resultFailed ? (
+                            <>账号查询失败，请重试或修改搜索条件。 <button type="button" className="btn" onClick={onRetrySearch}>重试</button></>
+                        ) : '正在查询账号…'}
+                    </div>
+                ) : <>
                 {/* 横向液态玻璃分类筛选条（常驻显示，支持添加/管理自定义分类与未分类筛选） */}
                 <div className="gm-filter-strip" role="group" aria-label="账号分类筛选">
                     <button
@@ -1977,7 +2051,7 @@ const AccountListView = ({
 
                 {/* 表格 */}
                 <AccountTable
-                    paginatedData={pagination.paginatedData}
+                    paginatedData={visiblePage}
                     pagination={pagination}
                     loading={loading}
                     sortConfig={sortConfig}
@@ -1991,12 +2065,12 @@ const AccountListView = ({
                     }}
                     onRowMouseDown={(e, accId) => {
                         if (!isBatchProcessingRef.current) {
-                            selection.handleRowMouseDown(e, accId, pagination.paginatedData, inlineEdit.editingCell);
+                            selection.handleRowMouseDown(e, accId, visiblePage, inlineEdit.editingCell);
                         }
                     }}
                     onRowMouseEnter={(accId) => {
                         if (!isBatchProcessingRef.current) {
-                            selection.handleRowMouseEnter(accId, pagination.paginatedData);
+                            selection.handleRowMouseEnter(accId, visiblePage);
                         }
                     }}
                     editingCell={inlineEdit.editingCell}
@@ -2086,12 +2160,13 @@ const AccountListView = ({
                         hasPrevPage={pagination.hasPrevPage}
                     />
                 )}
+                </>}
             </div>
 
             {/* 悬浮液态玻璃批量操作条（位于 .page-in 外层避免 transform 影响 fixed 定位） */}
             <BatchToolbar
-                selectedCount={selection.selectedIds.size}
-                totalResultCount={currentResultAccountIds.length}
+                selectedCount={resultReady ? selection.selectedIds.size : 0}
+                totalResultCount={resultReady ? currentResultAccountIds.length : 0}
                 canSelectAllCurrentResult={canSelectAllCurrentResult}
                 isBatchProcessing={isBatchProcessing}
                 onSelectAllCurrentResult={handleSelectAllCurrentResult}
@@ -2124,7 +2199,7 @@ const AccountListView = ({
 
             {/* 导出配置对话框 */}
             <ExportDialog
-                isOpen={exportDialog.isOpen}
+                isOpen={resultReady && exportDialog.isOpen}
                 onClose={() => setExportDialog({ isOpen: false, mode: 'all' })}
                 onExport={handleExportAccounts}
                 exportMode={exportDialog.mode}
@@ -2357,8 +2432,8 @@ const AccountListView = ({
                     setProbeDialogAccountId(null);
                     openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
                 }}
-                onRunSingleAutomation={handleRunSingleAutomation}
-                onOpenSingleRotateSecurity={handleOpenSingleRotateSecurity}
+                onRunSingleAutomation={resultReady && currentResultAccountIds.includes(probeDialogAccountId) ? handleRunSingleAutomation : undefined}
+                onOpenSingleRotateSecurity={resultReady && currentResultAccountIds.includes(probeDialogAccountId) ? handleOpenSingleRotateSecurity : undefined}
                 onNotify={onNotify}
                 onClose={() => setProbeDialogAccountId(null)}
             />
@@ -2394,6 +2469,8 @@ const AccountListView = ({
             {/* 浏览器自动化任务中心弹窗 */}
             <AutomationCenterModal
                 isOpen={automationModal.isOpen}
+                scopeReady={Boolean(scopeToken && automationModal.scopeToken === scopeToken)}
+                isScopeCurrent={scopeIsCurrent}
                 onClose={() => setAutomationModal(prev => ({ ...prev, isOpen: false }))}
                 initialMode={automationModal.mode}
                 initialScope={automationModal.scope}
@@ -2422,7 +2499,7 @@ const AccountListView = ({
                     isRunning={automation.isRunning}
                     isPaused={automation.isPaused}
                     waitingHumanItems={automation.waitingHumanItems}
-                    liftAboveFloatbar={selection.selectedIds.size > 0 || accountProbes.batchProgress.running}
+                    liftAboveFloatbar={(resultReady && selection.selectedIds.size > 0) || accountProbes.batchProgress.running}
                     onOpenModal={() => openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' })}
                 />
             )}

@@ -16,6 +16,7 @@ mod domain_probe;
 mod fx;
 mod google_auto_login;
 mod google_protocol;
+mod home_account_summary;
 mod membership_probe;
 mod security_rotate_password;
 mod security_rotate_totp;
@@ -126,6 +127,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::get_home_account_summary,
             commands::get_accounts,
             commands::create_account,
             commands::update_account,

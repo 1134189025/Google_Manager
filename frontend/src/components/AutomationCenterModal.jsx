@@ -493,6 +493,8 @@ const AutomationCenterModal = ({
     isOpen,
     onClose,
     initialMode = 'full_probe',
+    scopeReady = true,
+    isScopeCurrent = () => true,
     initialScope = 'filtered', // 'selected' | 'filtered' | 'all'
     initialViewMode = 'auto', // 'config' | 'monitor' | 'auto'
     singleTargetAccountId = null,
@@ -530,7 +532,8 @@ const AutomationCenterModal = ({
     const [mode, setMode] = useState(initialMode);
     const [scope, setScope] = useState(initialScope);
     const [lockedSingleAccountId, setLockedSingleAccountId] = useState(singleTargetAccountId ?? null);
-    const [lockedRerunIds, setLockedRerunIds] = useState(null);
+    const [lockedRerun, setLockedRerun] = useState(null);
+    const lockedRerunIds = useMemo(() => lockedRerun?.targets.map(t => t.id), [lockedRerun]);
     const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
     const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
     const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
@@ -715,7 +718,7 @@ const AutomationCenterModal = ({
 
         if (closedNow) {
             clearSensitiveRotateInputs();
-            setLockedRerunIds(null);
+            setLockedRerun(null);
             return;
         }
         if (!openedNow && !seqChanged) return;
@@ -727,9 +730,9 @@ const AutomationCenterModal = ({
         const nextMode = initialMode || 'full_probe';
         setMode(nextMode);
         setLockedSingleAccountId(singleTargetAccountId ?? null);
-        setLockedRerunIds(null);
+        setLockedRerun(null);
         resetRotateConfigToDefault();
-        if (initialScope === 'selected' && selectedIds.length > 0) {
+        if (initialScope === 'selected') {
             setScope('selected');
         } else if (initialScope === 'filtered') {
             setScope('filtered');
@@ -983,16 +986,15 @@ const AutomationCenterModal = ({
         circuitBreakerThreshold,
     ]);
 
-    const failedOrCancelledIds = useMemo(() => {
-        if (!Array.isArray(job?.items)) return [];
+    const rerunGuard = useMemo(() => {
+        const targets = [];
+        const guard = { jobId: job?.jobId, targets };
+        if (!Array.isArray(job?.items)) return guard;
         const includeProbeError = job?.mode === 'full_probe'
             || job?.mode === 'probe_fast_oauth'
             || job?.mode === 'protocol_probe';
-        const seen = new Set();
-        const ids = [];
         for (const it of job.items) {
             const id = it?.accountId;
-            if (id == null || seen.has(id)) continue;
             const st = it?.status;
             const probeStatus = includeProbeError ? probesById?.[id]?.antigravityStatus : null;
             if (
@@ -1001,12 +1003,12 @@ const AutomationCenterModal = ({
                 || st === 'skipped'
                 || (includeProbeError && probeStatus === 'error')
             ) {
-                seen.add(id);
-                ids.push(id);
+                targets.push({ id, email: it?.email });
             }
         }
-        return ids;
-    }, [job?.items, job?.mode, probesById]);
+        return guard;
+    }, [job?.jobId, job?.items, job?.mode, probesById]);
+    const failedOrCancelledIds = rerunGuard.targets.map(t => t.id);
 
     const filteredQueueItems = useMemo(() => {
         const list = Array.isArray(job?.items) ? job.items : [];
@@ -1188,8 +1190,44 @@ const AutomationCenterModal = ({
         });
     }, []);
 
+    // 旧弹窗只保留监控能力。异常项必须整组仍属于已加载账号，不能静默缩小或放大范围。
+    const availableIds = useMemo(() => new Set(allIds), [allIds]);
+    const targetsReady = ids => scopeReady && ids.length > 0 && ids.every(id => Number.isSafeInteger(id) && availableIds.has(id));
+    const scopeWarning = !scopeReady ? '查询结果已失效，请在加载完成后重新打开任务中心' : undefined;
+    const rerunWarningFor = (guard, ids) => {
+        if (scopeWarning) return scopeWarning;
+        if (!hasFinishedJob || typeof guard.jobId !== 'string' || !guard.jobId.trim()
+            || guard.jobId !== job.jobId || !Array.isArray(job.items)) return '原报告已失效，请发起新任务';
+        const emailKey = value => typeof value === 'string'
+            ? value.trim().replace(/[A-Z]/g, ch => ch.toLowerCase()) : '';
+        const original = new Map(job.items.map(item => [item?.accountId, emailKey(item?.email)]));
+        if (original.size !== job.items.length || new Set(ids).size !== ids.length
+            || ids.length !== guard.targets.length) return '报告中的账号重复或范围冲突，请发起新任务';
+        if (!targetsReady(ids)) return '部分异常账号不在当前查询结果中，请调整查询后重试';
+        const seen = new Set();
+        const wanted = new Set(ids);
+        for (const id of allIds) {
+            if (!wanted.has(id)) continue;
+            if (seen.has(id)) return '当前查询结果中存在重复账号，请刷新列表';
+            seen.add(id);
+        }
+        for (const [index, { id, email }] of guard.targets.entries()) {
+            const key = emailKey(email);
+            if (!key || !Number.isSafeInteger(id) || id <= 0) return '原报告缺少账号标识或邮箱，请发起新任务';
+            const current = accountsById[id];
+            if (id !== ids[index] || original.get(id) !== key || current?.id !== id
+                || emailKey(current.email) !== key) return '账号或邮箱与原报告不一致，请核对后发起新任务';
+        }
+        return '';
+    };
+    const lockedWarning = lockedRerun && rerunWarningFor(lockedRerun, effectiveTargetIds);
+    const rerunWarning = hasFinishedJob && failedOrCancelledIds.length > 0
+        ? rerunWarningFor(rerunGuard, failedOrCancelledIds) : '';
+    const canStart = targetsReady(effectiveTargetIds) && !lockedWarning && !submitting && !rotateValidationError;
+    const canRerun = hasFinishedJob && targetsReady(failedOrCancelledIds) && !rerunWarning && !submitting;
     const handleStart = async () => {
-        if (submitting || effectiveTargetIds.length === 0 || Boolean(rotateValidationError)) return;
+        if (!canStart || !isScopeCurrent()) return;
+        if (lockedRerun && rerunWarningFor(lockedRerun, effectiveTargetIds)) return;
         if (!isTauriRuntime()) {
             onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
             return;
@@ -1203,6 +1241,7 @@ const AutomationCenterModal = ({
             const payload = {
                 mode,
                 accountIds: effectiveTargetIds,
+                ...(lockedRerun ? { rerunGuard: lockedRerun } : {}),
                 concurrency: resolvedConcurrency,
                 closeBrowserAfterLogin: protocolMode ? false : Boolean(closeBrowserAfterLogin),
                 enablePreflight: Boolean(enablePreflight),
@@ -1242,7 +1281,7 @@ const AutomationCenterModal = ({
                 }
                 // 任务启动成功后立即清空明文自定义密码与一次性重跑锁定，杜绝跨任务残留
                 clearSensitiveRotateInputs();
-                setLockedRerunIds(null);
+                setLockedRerun(null);
                 setViewMode('monitor');
             }
         } finally {
@@ -1251,7 +1290,7 @@ const AutomationCenterModal = ({
     };
 
     const handleRerunFailed = async () => {
-        if (submitting || failedOrCancelledIds.length === 0 || !job) return;
+        if (!canRerun || !isScopeCurrent() || rerunWarningFor(rerunGuard, failedOrCancelledIds)) return;
         if (!isTauriRuntime()) {
             onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
             return;
@@ -1274,7 +1313,7 @@ const AutomationCenterModal = ({
                 resetRotateConfigToDefault();
                 setMode('rotate_security');
                 setLockedSingleAccountId(null);
-                setLockedRerunIds([...failedOrCancelledIds]);
+                setLockedRerun(rerunGuard);
                 setViewMode('config');
                 onNotify?.(
                     '未找到上次改密 / 换 2FA 策略记录，已为您预选异常账号，请确认策略与密码后再启动',
@@ -1288,7 +1327,7 @@ const AutomationCenterModal = ({
                 markConfigEdited();
                 setMode('rotate_security');
                 setLockedSingleAccountId(null);
-                setLockedRerunIds([...failedOrCancelledIds]);
+                setLockedRerun(rerunGuard);
                 setRotatePassword(Boolean(storedMeta.rotatePassword));
                 setRotateTotp(Boolean(storedMeta.rotateTotp));
                 setPasswordMode('custom');
@@ -1345,6 +1384,7 @@ const AutomationCenterModal = ({
             const payload = {
                 mode: rerunMode,
                 accountIds: failedOrCancelledIds,
+                rerunGuard,
                 concurrency: rerunConcurrency,
                 closeBrowserAfterLogin: rerunIsProtocol ? false : Boolean(closeBrowserAfterLogin),
                 enablePreflight: rerunEnablePreflight,
@@ -1572,7 +1612,7 @@ const AutomationCenterModal = ({
                                             type="button"
                                             onClick={() => {
                                                 markConfigEdited();
-                                                setLockedRerunIds(null);
+                                                setLockedRerun(null);
                                             }}
                                             className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 shrink-0"
                                         >
@@ -2064,6 +2104,9 @@ const AutomationCenterModal = ({
                             </div>
                         </div>
 
+                        {lockedWarning && (
+                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">无法重跑：{lockedWarning}</p>
+                        )}
                         <div className="gm-modal-footer justify-between">
                             <div>
                                 {hasFinishedJob && (
@@ -2086,10 +2129,10 @@ const AutomationCenterModal = ({
                                 </button>
                                 <button
                                     type="button"
-                                    disabled={submitting || effectiveTargetIds.length === 0 || Boolean(rotateValidationError)}
+                                    disabled={!canStart}
                                     onClick={handleStart}
                                     className="gm-btn gm-btn-primary text-xs"
-                                    title={rotateValidationError || undefined}
+                                    title={lockedWarning || scopeWarning || rotateValidationError || undefined}
                                 >
                                     {submitting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
                                     <span>开始执行（{effectiveTargetIds.length} 个账号）</span>
@@ -2592,14 +2635,18 @@ const AutomationCenterModal = ({
                             </div>
                         </div>
 
+                        {rerunWarning && (
+                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">无法重跑：{rerunWarning}</p>
+                        )}
                         <div className="gm-modal-footer justify-between">
                             <div className="flex items-center gap-2">
                                 {hasFinishedJob && failedOrCancelledIds.length > 0 && (
                                     <button
                                         type="button"
-                                        disabled={submitting}
+                                        disabled={!canRerun}
                                         onClick={handleRerunFailed}
-                                        title={job?.mode === 'full_probe' || job?.mode === 'protocol_probe'
+                                        title={!canRerun ? rerunWarning || undefined
+                                            : job?.mode === 'full_probe' || job?.mode === 'protocol_probe'
                                             ? '重跑沿用订阅与家庭组选项；会员等级仅用已有反重力 OAuth，缺少授权请先手动授权'
                                             : undefined}
                                         className="gm-btn gm-btn-primary text-xs"
@@ -2611,10 +2658,13 @@ const AutomationCenterModal = ({
                                 {hasFinishedJob && (
                                     <button
                                         type="button"
+                                        disabled={!scopeReady || !allIds.length || submitting}
+                                        title={scopeWarning}
                                         onClick={() => {
+                                            if (!scopeReady || !isScopeCurrent() || !allIds.length || submitting) return;
                                             markConfigEdited();
                                             setLockedSingleAccountId(null);
-                                            setLockedRerunIds(null);
+                                            setLockedRerun(null);
                                             resetRotateConfigToDefault();
                                             setViewMode('config');
                                         }}

@@ -5,6 +5,10 @@ const adapter = getAdapter();
 const getErrorMessage = (error) => error instanceof Error ? error.message : String(error);
 
 const api = {
+    async getHomeAccountSummary() {
+        return adapter.getHomeAccountSummary();
+    },
+
     // 获取所有账号
     async getAccounts(search = '') {
         try {
@@ -67,10 +71,14 @@ const api = {
         }
     },
 
+    isAccountSourceCurrent(source) {
+        return adapter.isAccountSourceCurrent(source);
+    },
+
     // 更新账号
-    async updateAccount(id, data) {
+    async updateAccount(id, data, source) {
         try {
-            const account = await adapter.updateAccount(id, data);
+            const account = await adapter.updateAccount(id, data, source);
             return { success: true, data: account };
         } catch (error) {
             console.error('Failed to update account:', error);
@@ -79,9 +87,9 @@ const api = {
     },
 
     // 删除账号
-    async deleteAccount(id) {
+    async deleteAccount(id, source) {
         try {
-            await adapter.deleteAccount(id);
+            await adapter.deleteAccount(id, source);
             return { success: true };
         } catch (error) {
             console.error('Failed to delete account:', error);
@@ -90,9 +98,9 @@ const api = {
     },
 
     // 恢复账号
-    async restoreAccount(id) {
+    async restoreAccount(id, source) {
         try {
-            const account = await adapter.restoreAccount(id);
+            const account = await adapter.restoreAccount(id, source);
             return { success: true, data: account };
         } catch (error) {
             console.error('Failed to restore account:', error);
@@ -101,9 +109,9 @@ const api = {
     },
 
     // 永久删除回收站账号
-    async purgeAccount(id) {
+    async purgeAccount(id, source) {
         try {
-            await adapter.purgeAccount(id);
+            await adapter.purgeAccount(id, source);
             return { success: true };
         } catch (error) {
             console.error('Failed to purge account:', error);
@@ -112,9 +120,9 @@ const api = {
     },
 
     // 清空回收站
-    async purgeAllDeleted() {
+    async purgeAllDeleted(source) {
         try {
-            const count = await adapter.purgeAllDeleted();
+            const count = await adapter.purgeAllDeleted(source);
             return { success: true, data: count };
         } catch (error) {
             console.error('Failed to purge deleted accounts:', error);
@@ -123,9 +131,9 @@ const api = {
     },
 
     // 切换或直接设置账号状态（inactive / pro / ultra_lite / ultra）
-    async toggleStatus(id, status) {
+    async toggleStatus(id, status, source) {
         try {
-            const account = status ? await adapter.toggleStatus(id, status) : await adapter.toggleStatus(id);
+            const account = await adapter.toggleStatus(id, status, source);
             return { success: true, data: account };
         } catch (error) {
             console.error('Failed to toggle status:', error);
@@ -195,9 +203,9 @@ const api = {
     },
 
     // 删除所有账号
-    async deleteAllAccounts() {
+    async deleteAllAccounts(source) {
         try {
-            const result = await adapter.deleteAllAccounts();
+            const result = await adapter.deleteAllAccounts(source);
             return { success: true, data: result };
         } catch (error) {
             console.error('Failed to delete all accounts:', error);
@@ -296,9 +304,9 @@ const api = {
     },
 
     // 按邮箱删除配置目录（仍被其他记录使用或正在运行的会跳过）
-    async deleteBrowserProfiles(emails) {
+    async deleteBrowserProfiles(emails, source) {
         try {
-            const result = await adapter.deleteBrowserProfiles(emails);
+            const result = await adapter.deleteBrowserProfiles(emails, source);
             return { success: true, data: result };
         } catch (error) {
             console.error('Failed to delete browser profiles:', error);
