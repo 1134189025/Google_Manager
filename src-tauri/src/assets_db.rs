@@ -328,7 +328,8 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
     // 显式授权和解除都会写 oauth_account_id，即便值未变也要中断此前请求。
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS ai_oauth_origin (
-            subscription_id INTEGER PRIMARY KEY, generation BLOB NOT NULL, digest BLOB NOT NULL
+            subscription_id INTEGER PRIMARY KEY, generation BLOB NOT NULL, digest BLOB NOT NULL,
+            issued_seq INTEGER NOT NULL, applied_seq INTEGER NOT NULL
          ) WITHOUT ROWID;
          CREATE TEMP TRIGGER IF NOT EXISTS ai_oauth_rebind
          AFTER UPDATE OF oauth_account_id ON main.ai_subscriptions BEGIN
@@ -2778,6 +2779,7 @@ pub fn disconnect_ai_oauth(conn: &Connection, subscription_id: i64) -> Result<Ai
 pub(crate) struct AiOAuthOrigin {
     pub subscription_id: i64,
     generation: Vec<u8>,
+    seq: i64,
     account_id: Option<String>,
 }
 
@@ -2811,19 +2813,20 @@ fn ai_oauth_origin(
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let generation = conn
+    let (generation, seq) = conn
         .query_row(
-            "INSERT INTO temp.ai_oauth_origin (subscription_id, generation, digest)
-             VALUES (?1, randomblob(16), ?2)
+            "INSERT INTO temp.ai_oauth_origin (subscription_id, generation, digest, issued_seq, applied_seq)
+             VALUES (?1, randomblob(16), ?2, 1, 0)
              ON CONFLICT(subscription_id) DO UPDATE SET
                 generation = CASE WHEN digest = excluded.digest THEN generation ELSE excluded.generation END,
-                digest = excluded.digest
-             RETURNING generation",
+                digest = excluded.digest,
+                issued_seq = issued_seq + 1
+             RETURNING generation, issued_seq",
             params![subscription_id, credential_digest(tokens)],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
-    Ok(AiOAuthOrigin { subscription_id, generation, account_id })
+    Ok(AiOAuthOrigin { subscription_id, generation, seq, account_id })
 }
 
 pub fn get_ai_oauth_credentials(
@@ -2977,16 +2980,16 @@ pub fn save_ai_usage_result_if_token_unchanged(
     let subscription_id = origin.subscription_id;
     let current = conn
         .query_row(
-            "SELECT s.oauth_token_json, s.oauth_account_id, o.digest
+            "SELECT s.oauth_token_json, s.oauth_account_id, o.digest, o.applied_seq
              FROM ai_subscriptions s JOIN temp.ai_oauth_origin o ON o.subscription_id = s.id
              WHERE s.id = ?1 AND o.generation = ?2 AND trim(s.oauth_provider) = ?3 COLLATE NOCASE",
             params![subscription_id, origin.generation, oauth_provider.trim()],
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
-                      row.get::<_, Vec<u8>>(2)?)),
+                      row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((Some(current_raw), account_id, digest)) = current else {
+    let Some((Some(current_raw), account_id, digest, applied_seq)) = current else {
         return Ok(AiUsageWrite::AuthorizationChanged);
     };
     let Ok(stored) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&current_raw) else {
@@ -3013,10 +3016,15 @@ pub fn save_ai_usage_result_if_token_unchanged(
     };
     let changed = merged.access_token != stored.access_token
         || merged.refresh_token != stored.refresh_token;
+    // 失败结果没有检测时间，只能按请求登记的先后判断。
+    let late = match usage_res {
+        Ok(usage) => !newer_usage(conn, subscription_id, &usage.checked_at)?,
+        Err(_) => origin.seq < applied_seq,
+    };
     let result = match usage_res {
         // 另一路已换上更新的 access token，旧令牌的失败不能记到它头上。
         Err(_) if !result_is_current => return Ok(AiUsageWrite::Stale),
-        Ok(usage) if !newer_usage(conn, subscription_id, &usage.checked_at)? => {
+        _ if late => {
             // 迟到的业务结果不能覆盖套餐或其他附属字段。仅接收必要轮换，
             // 不用较长的有效期替换另一路已经更新的同 refresh 凭据。
             if !changed || (merged.refresh_token == stored.refresh_token
@@ -3043,9 +3051,14 @@ pub fn save_ai_usage_result_if_token_unchanged(
             AiUsageWrite::Applied(save_ai_usage_result(conn, subscription_id, &merged, usage_res)?)
         }
     };
+    let applied_seq = if matches!(result, AiUsageWrite::Applied(_)) {
+        applied_seq.max(origin.seq)
+    } else {
+        applied_seq
+    };
     conn.execute(
-        "UPDATE temp.ai_oauth_origin SET digest = ?1 WHERE subscription_id = ?2",
-        params![credential_digest(&merged), subscription_id],
+        "UPDATE temp.ai_oauth_origin SET digest = ?1, applied_seq = ?2 WHERE subscription_id = ?3",
+        params![credential_digest(&merged), applied_seq, subscription_id],
     )
     .map_err(|e| e.to_string())?;
     Ok(result)
