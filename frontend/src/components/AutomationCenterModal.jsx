@@ -222,34 +222,47 @@ const isProtocolOnlyJobMode = (value) => value === 'protocol_probe' || value ===
 const APPEAL_REPORT_META = {
     unconfirmed: { label: '结果未确认', tone: 'human' },
     family_restricted: { label: '家庭组受限', tone: 'human' },
-    submitted: { label: '本地回执：已提交审核', tone: 'muted' },
-    approved: { label: '本地回执：秒批解封', tone: 'muted' },
-    not_banned: { label: '本地回执：未封禁', tone: 'muted' },
+    submitted: { label: '已提交审核', tone: 'muted' },
+    approved: { label: '秒批解封', tone: 'muted' },
+    not_banned: { label: '未封禁', tone: 'muted' },
 };
 
 function receiptUnsaved(item) {
     return [item?.message, item?.lastMessage].some(text => typeof text === 'string' && text.includes('回执未保存'));
 }
 
-function appealReportMessage(item, receipt) {
-    const unsaved = receiptUnsaved(item);
-    const warning = unsaved ? '回执未保存。' : '';
-    const pending = receipt === 'unconfirmed' ? '申诉可能已受理，' : '';
-    const action = unsaved || receipt === 'unconfirmed' || receipt === 'family_restricted'
-        ? '请人工核对。' : '本地回执不计入本次成功。';
-    return `${warning}${pending}${action}此项不参与异常重跑。`;
+function appealReportMessage({ unsaved, task, local, primary }) {
+    const parts = [];
+    if (unsaved) parts.push('本次回执未保存，请人工核对。');
+    if (task) parts.push(`本次任务：${APPEAL_REPORT_META[task].label}。`);
+    if (local) parts.push(`本地回执：${APPEAL_REPORT_META[local].label}。`);
+    if (!unsaved && primary?.tone === 'human') parts.push('请人工核对。');
+    parts.push('此项不参与异常重跑。');
+    return parts.join('');
 }
 
 function appealReceipt(item, probesById) {
-    if (!['failed', 'skipped', 'cancelled'].includes(item?.status)) return null;
+    const completed = item?.status === 'succeeded';
+    if (!completed && !['failed', 'skipped', 'cancelled'].includes(item?.status)) return null;
+    const unsaved = receiptUnsaved(item);
+    if (completed && !unsaved) return null;
     const probe = probesById?.[item?.accountId];
     const outcome = probe?.accountId == null || probe.accountId === item?.accountId
         ? probe?.appealOutcome : null;
-    const codes = [item?.step, outcome].map(value => String(value || '').trim().toLowerCase());
-    if (codes.includes('unconfirmed')) return 'unconfirmed';
-    if (codes.includes('family_restricted')) return 'family_restricted';
-    return codes.find(code => ['submitted', 'approved', 'not_banned'].includes(code))
-        || (receiptUnsaved(item) ? 'unconfirmed' : null);
+    const [task, local] = [item?.step, outcome].map(value => {
+        const code = String(value || '').trim().toLowerCase();
+        return Object.prototype.hasOwnProperty.call(APPEAL_REPORT_META, code) ? code : null;
+    });
+    // 完成项只提示保存异常，仍计入原任务的已完成，不参与异常分类。
+    if (completed) return { unsaved, task, local, primary: null };
+    const priority = ['unconfirmed', 'family_restricted'].find(code => code === task || code === local);
+    const code = priority || task || local || (unsaved ? 'unconfirmed' : null);
+    if (!code) return null;
+    const meta = APPEAL_REPORT_META[code];
+    const source = code === task ? '本次任务' : '本地回执';
+    const primary = code === 'unconfirmed' || code === 'family_restricted'
+        ? meta : { ...meta, label: `${source}：${meta.label}` };
+    return { unsaved, task, local, primary };
 }
 
 function appealReportKey(job, probesById) {
@@ -1529,8 +1542,10 @@ const AutomationCenterModal = ({
     for (const item of job?.items || []) {
         if (item?.status === 'cancelled') cancelledTotal++;
         const receipt = job.mode === 'protocol_appeal' && appealReceipt(item, probesById);
-        if (!receipt) continue;
-        receiptCounts.set(receipt, (receiptCounts.get(receipt) || 0) + 1);
+        if (!receipt?.primary) continue;
+        const { label, tone } = receipt.primary;
+        const count = (receiptCounts.get(label)?.count || 0) + 1;
+        receiptCounts.set(label, { tone, count });
         reclassified[item.status]++;
     }
     // 任务失败总数已包含取消项，先拆出全部取消，再分别扣除有回执的行。
@@ -2266,9 +2281,9 @@ const AutomationCenterModal = ({
                                         <span className="gm-auto-count-badge is-muted">
                                             已跳过 <strong className="font-mono">{skippedCount}</strong>
                                         </span>
-                                        {Array.from(receiptCounts, ([receipt, count]) => (
-                                            <span key={receipt} className={`gm-auto-count-badge ${APPEAL_REPORT_META[receipt].tone === 'human' ? 'is-human has-alert' : 'is-muted'}`}>
-                                                {APPEAL_REPORT_META[receipt].label} <strong className="font-mono">{count}</strong>
+                                        {Array.from(receiptCounts, ([label, { tone, count }]) => (
+                                            <span key={label} className={`gm-auto-count-badge ${tone === 'human' ? 'is-human has-alert' : 'is-muted'}`}>
+                                                {label} <strong className="font-mono">{count}</strong>
                                             </span>
                                         ))}
                                         <span className="gm-auto-count-badge is-error">
@@ -2534,10 +2549,12 @@ const AutomationCenterModal = ({
                                     ) : (
                                         filteredQueueItems.map((item) => {
                                             const receipt = job.mode === 'protocol_appeal' && appealReceipt(item, probesById);
-                                            const meta = receipt ? APPEAL_REPORT_META[receipt] : getAutomationItemStatusMeta(item.status);
+                                            const meta = receipt?.primary || getAutomationItemStatusMeta(item.status);
                                             const logs = !receipt && Array.isArray(item.logs) ? item.logs.slice(-30) : [];
                                             const isExpanded = expandedLogIds.has(item.accountId);
-                                            const probe = probesById?.[item.accountId] || null;
+                                            const accountProbe = probesById?.[item.accountId] || null;
+                                            const probe = receipt && accountProbe
+                                                ? { ...accountProbe, antigravityMessage: null } : accountProbe;
                                             const hasAgyStatus = Boolean(
                                                 probe?.antigravityStatus && probe.antigravityStatus !== 'unknown',
                                             );
@@ -2569,7 +2586,7 @@ const AutomationCenterModal = ({
                                             );
                                             const message = receipt ? '' : cleanAutomationLogText(item.message || item.step);
                                             const cleanedMessage = receipt
-                                                ? appealReportMessage(item, receipt)
+                                                ? appealReportMessage(receipt)
                                                 : /^(pending|preparing)$/i.test(message.trim()) ? '' : message;
                                             return (
                                                 <div
