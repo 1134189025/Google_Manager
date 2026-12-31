@@ -53,7 +53,7 @@ const RANGE_OPTIONS = [
     { value: 365, label: '365 天内' },
 ];
 
-const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNavigate, onOverviewChanged }) => {
+const RenewalsView = ({ renewalWrites, fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNavigate, onOverviewChanged }) => {
     const [withinDays, setWithinDays] = useState(90);
     const [summary, setSummary] = useState({
         timeline: [],
@@ -77,8 +77,10 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
     const requestId = useRef(0);
     const [loaded, setLoaded] = useState(null);
     const mounted = useRef(false);
-    const pending = useRef(new Set());
-    const [advancingKeys, setAdvancingKeys] = useState(() => new Set());
+    const writes = useMemo(() => renewalWrites ?? {
+        pending: new Set(), page: null, isCurrent: () => true,
+    }, [renewalWrites]);
+    const [advancingKeys, setAdvancingKeys] = useState(() => new Set(writes.pending));
     const [modalOpen, setModalOpen] = useState(false);
     const [editingId, setEditingId] = useState(null);
     const [form, setForm] = useState(EMPTY_FORM);
@@ -153,6 +155,20 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         }
     }, [onNotify]);
 
+    // 只向当前挂载的续费页发布锁状态和刷新请求。切页期间完成的写入由首次加载读回。
+    useLayoutEffect(() => {
+        const page = {
+            loadData,
+            notify: onNotify,
+            syncPending: () => setAdvancingKeys(new Set(writes.pending)),
+        };
+        writes.page = page;
+        page.syncPending();
+        return () => {
+            if (writes.page === page) writes.page = null;
+        };
+    }, [writes, loadData, onNotify]);
+
     useEffect(() => {
         loadData();
     }, [loadData]);
@@ -166,13 +182,13 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
 
     const ready = !loading && loaded?.days === withinDays;
     // 同步检查渲染快照，覆盖状态提交前的重入和保存对话框等待期间的刷新。
-    const isCurrent = () => mounted.current && ready
+    const isCurrent = () => mounted.current && writes.isCurrent() && ready
         && loaded.id === requestId.current && loaded.days === selectedDays.current;
     const timeline = ready ? summary.timeline : [];
     const overdueCount = timeline.filter(item => item.days < 0).length;
     const dueCount = timeline.filter(item => item.days >= 0 && item.days <= withinDays).length;
     const canExport = ready && advancingKeys.size === 0;
-    const isExportCurrent = () => isCurrent() && pending.current.size === 0;
+    const isExportCurrent = () => isCurrent() && writes.pending.size === 0;
 
     useEffect(() => {
         if (!externalFxInfo) {
@@ -187,26 +203,26 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
 
     const handleAdvanceRenewal = async (item) => {
         const key = `${item.kind}:${item.id}`;
-        if (!isCurrent() || pending.current.has(key)) return;
-        pending.current.add(key);
-        setAdvancingKeys(new Set(pending.current));
+        if (!isCurrent() || writes.pending.has(key)) return;
+        writes.pending.add(key);
+        writes.page?.syncPending();
         try {
             const res = await api.advanceRenewal(item.kind, item.id);
-            if (!mounted.current) return;
+            if (!writes.isCurrent()) return;
             if (res.success) {
-                onNotify?.(`已顺延「${item.name}」至 ${res.data}`);
-                await loadData();
-                if (mounted.current) onOverviewChanged?.();
+                onOverviewChanged?.();
+                writes.page?.notify?.(`已顺延「${item.name}」至 ${res.data}`);
+                await writes.page?.loadData();
             } else {
-                onNotify?.(res.message || '顺延失败', 'error');
+                writes.page?.notify?.(res.message || '顺延失败', 'error');
             }
         } catch (err) {
-            if (mounted.current) {
-                onNotify?.(err instanceof Error ? err.message : '顺延失败', 'error');
+            if (writes.isCurrent()) {
+                writes.page?.notify?.(err instanceof Error ? err.message : '顺延失败', 'error');
             }
         } finally {
-            pending.current.delete(key);
-            if (mounted.current) setAdvancingKeys(new Set(pending.current));
+            writes.pending.delete(key);
+            if (writes.isCurrent()) writes.page?.syncPending();
         }
     };
 
