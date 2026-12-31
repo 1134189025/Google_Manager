@@ -6,7 +6,11 @@
 //! - 支持模式：`"both"`（默认）、`"appeal"`（alias: `"rpc"`, `"page"`）、`"form"`（alias: `"docs"`）
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
@@ -28,6 +32,10 @@ pub const DEFAULT_APPEAL_FORM_ENTRY_VALUE: &str = "Yes, I understand";
 const FORM_VIEW_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 const FORM_SUBMIT_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(120);
+/// 停止时提交请求已发出的，最多再等这么久取回执
+const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(3);
+
 /// Antigravity 协议解封申诉结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AntigravityAppealResult {
@@ -42,19 +50,45 @@ pub struct AntigravityAppealResult {
     pub form_message: String,
     pub summary_outcome: String,
     pub checked_at: String,
+    /// 有通路因停止/跳过而未跑完
+    pub cancelled: bool,
+    /// 有提交请求已发出，但没有拿到明确回执
+    pub unconfirmed: bool,
+}
+
+impl AntigravityAppealResult {
+    /// 是否有值得落库的结论；提交前就已停止且没有任何通路回执时为 false
+    pub fn has_reportable_outcome(&self) -> bool {
+        !self.cancelled || self.unconfirmed || !self.appeal_page_outcome.is_empty()
+    }
+
+    /// 落库与展示用的说明，包含各通路的实际结果
+    pub fn db_message(&self) -> String {
+        let summary = self.summary_outcome.trim();
+        if !summary.is_empty() {
+            summary.to_string()
+        } else if self.ok {
+            "解封申诉已提交".to_string()
+        } else {
+            "解封申诉未完全成功".to_string()
+        }
+    }
 }
 
 /// 将纯协议解封申诉的结构化结果统一映射为落库 `appeal_outcome` 枚举值：
-/// - `result.ok == true`：按 `appeal_page_outcome` 映射 `"approved"` / `"not_banned"` / `"submitted"`，其余统一 `"submitted"`
-/// - `result.ok == false`：仅 `"family_restricted"` 保留专属枚举，其余统一 `"failed"`
+/// - `result.ok == true`，或官网通路已受理（表单的问题只写进说明）：按 `appeal_page_outcome` 映射 `"approved"` / `"not_banned"` / `"submitted"`，其余统一 `"submitted"`
+/// - 提交已发出但没有明确回执：`"unconfirmed"`
+/// - 其余：仅 `"family_restricted"` 保留专属枚举，其余统一 `"failed"`
 pub fn resolve_appeal_db_outcome_from_result(result: &AntigravityAppealResult) -> &'static str {
-    if result.ok {
+    if result.ok || result.appeal_page_ok || result.form_ok {
         match result.appeal_page_outcome.trim() {
             "approved" => "approved",
             "not_banned" => "not_banned",
             "submitted" => "submitted",
             _ => "submitted",
         }
+    } else if result.unconfirmed {
+        "unconfirmed"
     } else if result.appeal_page_outcome.trim() == "family_restricted" {
         "family_restricted"
     } else {
@@ -82,6 +116,70 @@ fn is_login_protocol_err(err: &ProtocolError) -> bool {
     )
 }
 
+/// 单条通路的停止信号与「提交请求是否已发出」标记
+struct SubmitGate<'a> {
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    submitted: AtomicBool,
+    unconfirmed: AtomicBool,
+}
+
+impl<'a> SubmitGate<'a> {
+    fn new(is_cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            is_cancelled,
+            submitted: AtomicBool::new(false),
+            unconfirmed: AtomicBool::new(false),
+        }
+    }
+
+    /// 发出提交请求前必须调用。已停止时永不返回，由 `run_channel` 丢弃整条通路
+    async fn begin_submit(&self) {
+        if (self.is_cancelled)() {
+            std::future::pending::<()>().await;
+        }
+        self.submitted.store(true, Ordering::SeqCst);
+    }
+
+    /// 提交已发出但无法判断对方是否受理
+    fn mark_unconfirmed(&self) {
+        self.unconfirmed.store(true, Ordering::SeqCst);
+    }
+
+    fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed.load(Ordering::SeqCst)
+    }
+}
+
+enum ChannelOutcome<T> {
+    Done(T),
+    /// 停止时提交请求尚未发出
+    NotSubmitted,
+    /// 停止时提交请求已发出，宽限期内未等到回执
+    Unconfirmed,
+}
+
+async fn run_channel<F: Future>(gate: &SubmitGate<'_>, channel: F) -> ChannelOutcome<F::Output> {
+    if (gate.is_cancelled)() {
+        return ChannelOutcome::NotSubmitted;
+    }
+    let mut channel = pin!(channel);
+    let mut deadline: Option<Instant> = None;
+    loop {
+        if let Ok(output) = tokio::time::timeout(CANCEL_POLL_INTERVAL, channel.as_mut()).await {
+            return ChannelOutcome::Done(output);
+        }
+        if !(gate.is_cancelled)() {
+            continue;
+        }
+        if !gate.submitted.load(Ordering::SeqCst) {
+            return ChannelOutcome::NotSubmitted;
+        }
+        if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + CANCEL_RECEIPT_GRACE) {
+            return ChannelOutcome::Unconfirmed;
+        }
+    }
+}
+
 /// 解析 Wiz 响应中的首个整数（例如 `"[1]"` / `"[3]"`）
 fn parse_wiz_first_int(raw: &str) -> Option<i64> {
     let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
@@ -96,6 +194,7 @@ fn parse_wiz_first_int(raw: &str) -> Option<i64> {
 async fn submit_appeal_rpc(
     jar: Arc<GoogleCookieJar>,
     config: &ProtocolRuntimeConfig,
+    gate: &SubmitGate<'_>,
 ) -> Result<(String, String), (String, String, ProtocolError)> {
     let mut session = WizSession::new(jar, config)
         .map_err(|e| ("failed".to_string(), e.to_string(), e))?;
@@ -141,6 +240,7 @@ async fn submit_appeal_rpc(
     }
 
     // Step 2: UA1Goc 提交解封申请
+    gate.begin_submit().await;
     let submit_frames = session
         .exec_wiz_batch(
             DEFAULT_APPEAL_BATCH_URL,
@@ -151,9 +251,18 @@ async fn submit_appeal_rpc(
             &[("UA1Goc", "[1]")],
         )
         .await
-        .map_err(|e| ("failed".to_string(), e.to_string(), e))?;
+        .map_err(|e| {
+            let rejected = session
+                .last_batch_status()
+                .is_some_and(|code| (400..500).contains(&code));
+            if !rejected && !e.is_login_error() {
+                gate.mark_unconfirmed();
+            }
+            ("failed".to_string(), e.to_string(), e)
+        })?;
 
     let Some(frame) = submit_frames.get("UA1Goc") else {
+        gate.mark_unconfirmed();
         let msg = "官网申诉接口未返回 UA1Goc 响应帧".to_string();
         return Err(("failed".to_string(), msg.clone(), ProtocolError::Parse(msg)));
     };
@@ -161,49 +270,21 @@ async fn submit_appeal_rpc(
     let submit_resp = frame.raw_inner.trim().to_string();
     let trimmed_err = frame.error_detail.trim();
     if !trimmed_err.is_empty() && submit_resp.is_empty() {
-        let msg = format!("官网申诉接口返回错误: {}", trimmed_err);
-        return Err((
-            "failed".to_string(),
-            msg.clone(),
-            ProtocolError::Parse(msg),
-        ));
+        let msg = "官网申诉接口返回错误".to_string();
+        return Err(("failed".to_string(), msg.clone(), ProtocolError::Parse(msg)));
     }
-
-    if let Some(code) = parse_wiz_first_int(&submit_resp) {
-        match code {
-            3 => {
-                let msg = if status_before.is_empty() {
-                    "官网申诉已秒批解封 (UA1Goc=[3])".to_string()
-                } else {
-                    format!(
-                        "官网申诉已秒批解封 (x1XYxc={} → UA1Goc=[3])",
-                        status_before
-                    )
-                };
-                return Ok(("approved".to_string(), msg));
-            }
-            2 => {
-                return Ok((
-                    "not_banned".to_string(),
-                    "官网反馈账号未封禁 (UA1Goc=[2])".to_string(),
-                ));
-            }
-            _ => {}
+    let code = serde_json::from_str::<serde_json::Value>(&submit_resp)
+        .ok().and_then(|v| v.get(0)?.as_i64()).filter(|_| trimmed_err.is_empty());
+    match code {
+        Some(3) => Ok(("approved".into(), "官网申诉已批准".into())),
+        Some(2) => Ok(("not_banned".into(), "官网反馈账号未封禁".into())),
+        Some(1) => Ok(("submitted".into(), "官网申诉已提交审核中".into())),
+        _ => {
+            gate.mark_unconfirmed();
+            let msg = "未取得明确回执".to_string();
+            Err(("unconfirmed".into(), msg.clone(), ProtocolError::Parse(msg)))
         }
     }
-
-    let msg = if !status_before.is_empty() && !submit_resp.is_empty() {
-        format!(
-            "官网申诉已提交审核中 (x1XYxc={} → UA1Goc={})",
-            status_before, submit_resp
-        )
-    } else if !submit_resp.is_empty() {
-        format!("官网申诉已提交审核中 (UA1Goc={})", submit_resp)
-    } else {
-        "官网申诉已提交审核中 (UA1Goc OK)".to_string()
-    };
-
-    Ok(("submitted".to_string(), msg))
 }
 
 /// 解码常见 HTML 实体
@@ -634,7 +715,7 @@ fn is_google_form_already_submitted_html(page_html: &str) -> bool {
 
 fn is_google_form_submit_confirmed_html(
     page_html: &str,
-    resp_path: &str,
+    _resp_path: &str,
     entry_field: &str,
 ) -> bool {
     let low = page_html.to_ascii_lowercase();
@@ -647,22 +728,17 @@ fn is_google_form_submit_confirmed_html(
     {
         return false;
     }
-    if low.contains("thanks. we will review your submission")
+    // URL、空数据和缺少输入框均不是已受理的证据。
+    low.contains("thanks. we will review your submission")
         || low.contains("your response has been recorded")
         || page_html.contains("已记录您的回复")
         || low.contains("freebirdformviewerviewresponseconfirmationmessage")
-        || low.contains("fb_public_load_data_ = [null,[],")
-        || low.contains("fb_public_load_data_=[null,[],")
-    {
-        return true;
-    }
-    if resp_path.to_ascii_lowercase().contains("formresponse")
-        && !page_html.contains(&format!("name=\"{}\"", entry_field))
-        && !page_html.contains(&format!("name='{}'", entry_field))
-    {
-        return true;
-    }
-    false
+}
+
+/// 只有明确的校验错误才算拒绝，不能从页面包含字段名推断失败。
+fn is_google_form_rejected_html(page_html: &str, _entry_field: &str) -> bool {
+    page_html.to_ascii_lowercase().contains("this is a required question")
+        || page_html.contains("此问题为必答题")
 }
 
 /// 通路 B：Google Forms 解封表单直交（`GET viewform?pli=1` -> `POST formResponse`）
@@ -670,6 +746,7 @@ async fn submit_appeal_form(
     jar: Arc<GoogleCookieJar>,
     email: &str,
     config: &ProtocolRuntimeConfig,
+    gate: &SubmitGate<'_>,
 ) -> Result<(bool, String), ProtocolError> {
     let client = build_protocol_client(jar, config)?;
     let ua = config.effective_user_agent();
@@ -789,6 +866,7 @@ async fn submit_appeal_form(
         .and_then(|u| u.host_str().map(|h| format!("{}://{}", u.scheme(), h)))
         .unwrap_or_else(|| "https://docs.google.com".to_string());
 
+    gate.begin_submit().await;
     let post_resp = client
         .post(&action_url)
         .header(USER_AGENT, ua)
@@ -808,7 +886,10 @@ async fn submit_appeal_form(
         .body(encoded_body)
         .send()
         .await
-        .map_err(|e| ProtocolError::Network(format!("提交 Google 解封表单网络失败: {}", e)))?;
+        .map_err(|e| {
+            gate.mark_unconfirmed();
+            ProtocolError::Network(format!("提交 Google 解封表单网络失败: {}", e))
+        })?;
 
     let post_final_url = post_resp.url().clone();
     if post_final_url.host_str().is_some_and(is_accounts_google_host) {
@@ -818,22 +899,34 @@ async fn submit_appeal_form(
     }
 
     let post_status = post_resp.status().as_u16();
-    let post_html = read_body_limited(post_resp, FORM_SUBMIT_LIMIT_BYTES).await?;
     if post_status == 429 {
         return Err(ProtocolError::RateLimited(
             "提交 Google 解封表单触发限流（HTTP 429）".to_string(),
         ));
     }
     if post_status != 200 {
+        if !(400..500).contains(&post_status) {
+            gate.mark_unconfirmed();
+        }
         return Err(ProtocolError::Network(format!(
             "提交 Google 解封表单返回 HTTP {}",
             post_status
         )));
     }
+    let post_html = read_body_limited(post_resp, FORM_SUBMIT_LIMIT_BYTES)
+        .await
+        .inspect_err(|_| gate.mark_unconfirmed())?;
+    if post_html.trim().is_empty() {
+        gate.mark_unconfirmed();
+        return Err(ProtocolError::Parse("解封表单提交后返回空响应".to_string()));
+    }
     if is_google_form_already_submitted_html(&post_html) {
         return Ok((true, "解封表单此前已提交（无需重复）".to_string()));
     }
     if !is_google_form_submit_confirmed_html(&post_html, post_final_url.path(), &entry_field) {
+        if !is_google_form_rejected_html(&post_html, &entry_field) {
+            gate.mark_unconfirmed();
+        }
         return Err(ProtocolError::Parse(
             "解封表单提交后未收到确认页面（可能缺少校验字段或表单已更新）".to_string(),
         ));
@@ -843,11 +936,14 @@ async fn submit_appeal_form(
 }
 
 /// 纯协议执行 Antigravity 解封申诉（支持 `"both"` / `"appeal"` / `"form"`）
+///
+/// `is_cancelled` 变为 true 后不再发起新的提交，并返回带 `cancelled` 标记的结果，其中保留已拿到的通路回执。
 pub async fn submit_antigravity_appeal(
     jar: Arc<GoogleCookieJar>,
     email: &str,
     mode: &str,
     config: &ProtocolRuntimeConfig,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AntigravityAppealResult, ProtocolError> {
     let checked_at = Utc::now().to_rfc3339();
     let norm_mode = normalize_appeal_mode(mode);
@@ -866,6 +962,8 @@ pub async fn submit_antigravity_appeal(
         form_message: String::new(),
         summary_outcome: String::new(),
         checked_at,
+        cancelled: false,
+        unconfirmed: false,
     };
 
     let mut msgs: Vec<String> = Vec::new();
@@ -873,8 +971,22 @@ pub async fn submit_antigravity_appeal(
 
     // 通路 A: antigravity.google.com/appeal 官网 Wiz RPC (x1XYxc -> UA1Goc)
     if run_rpc {
-        match submit_appeal_rpc(Arc::clone(&jar), config).await {
-            Ok((outcome, page_msg)) => {
+        let gate = SubmitGate::new(is_cancelled);
+        match run_channel(&gate, submit_appeal_rpc(Arc::clone(&jar), config, &gate)).await {
+            ChannelOutcome::NotSubmitted => {
+                result.cancelled = true;
+                result.appeal_page_message = "官网申诉未提交（已停止）".to_string();
+                msgs.push(result.appeal_page_message.clone());
+            }
+            ChannelOutcome::Unconfirmed => {
+                result.cancelled = true;
+                result.unconfirmed = true;
+                result.appeal_page_outcome = "unconfirmed".to_string();
+                result.appeal_page_message =
+                    "官网申诉请求已发出，结果未确认，重跑可能重复提交".to_string();
+                msgs.push(result.appeal_page_message.clone());
+            }
+            ChannelOutcome::Done(Ok((outcome, page_msg))) => {
                 result.appeal_page_ok = true;
                 result.appeal_page_outcome = outcome;
                 result.appeal_page_message = page_msg.clone();
@@ -882,7 +994,14 @@ pub async fn submit_antigravity_appeal(
                     msgs.push(page_msg);
                 }
             }
-            Err((outcome, page_msg, err)) => {
+            ChannelOutcome::Done(Err((_, _, err))) if gate.is_unconfirmed() => {
+                result.unconfirmed = true;
+                result.appeal_page_outcome = "unconfirmed".to_string();
+                result.appeal_page_message = "官网申诉请求已发出，结果未确认，重跑可能重复提交".into();
+                msgs.push(result.appeal_page_message.clone());
+                first_err = Some(err);
+            }
+            ChannelOutcome::Done(Err((outcome, page_msg, err))) => {
                 result.appeal_page_outcome = outcome;
                 result.appeal_page_message = page_msg.clone();
                 if is_login_protocol_err(&err) {
@@ -900,9 +1019,22 @@ pub async fn submit_antigravity_appeal(
     }
 
     // 通路 B: Google Forms 解封表单直交 (viewform -> formResponse)
-    if run_form {
-        match submit_appeal_form(jar, email, config).await {
-            Ok((already_submitted, form_msg)) => {
+    if run_form && !result.unconfirmed && !result.cancelled {
+        let gate = SubmitGate::new(is_cancelled);
+        match run_channel(&gate, submit_appeal_form(jar, email, config, &gate)).await {
+            ChannelOutcome::NotSubmitted => {
+                result.cancelled = true;
+                result.form_message = "解封表单未提交（已停止）".to_string();
+                msgs.push(result.form_message.clone());
+            }
+            ChannelOutcome::Unconfirmed => {
+                result.cancelled = true;
+                result.unconfirmed = true;
+                result.form_message =
+                    "解封表单请求已发出，结果未确认，重跑可能重复提交".to_string();
+                msgs.push(result.form_message.clone());
+            }
+            ChannelOutcome::Done(Ok((already_submitted, form_msg))) => {
                 result.form_ok = true;
                 result.form_already_submitted = already_submitted;
                 result.form_message = form_msg.clone();
@@ -910,13 +1042,21 @@ pub async fn submit_antigravity_appeal(
                     msgs.push(form_msg);
                 }
             }
-            Err(err) => {
+            ChannelOutcome::Done(Err(err)) if gate.is_unconfirmed() => {
+                result.unconfirmed = true;
+                result.form_message = "解封表单请求已发出，结果未确认，重跑可能重复提交".into();
+                msgs.push(result.form_message.clone());
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            ChannelOutcome::Done(Err(err)) => {
                 let err_text = err.to_string();
                 result.form_message = err_text.clone();
                 if is_login_protocol_err(&err) {
                     result.needs_login = true;
                     // 若未跑官网 RPC 或官网 RPC 也未成功，直接返回登录态失效错误（对齐 appeal_protocol.go:177-180）
-                    if !run_rpc || !result.appeal_page_ok {
+                    if !run_rpc || !(result.appeal_page_ok || result.unconfirmed) {
                         return Err(err);
                     }
                     if first_err.is_none() {
@@ -933,7 +1073,7 @@ pub async fn submit_antigravity_appeal(
     result.ok = (!run_rpc || result.appeal_page_ok) && (!run_form || result.form_ok);
     result.summary_outcome = msgs.join("；");
 
-    if result.ok {
+    if result.ok || result.cancelled || result.unconfirmed {
         return Ok(result);
     }
 

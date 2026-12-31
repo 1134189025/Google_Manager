@@ -2,6 +2,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use crate::cookie_session;
 
 /// 新增扩展表初始化（幂等，在 PRAGMA foreign_keys = ON 之后调用）
 pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
@@ -324,7 +325,7 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
-    Ok(())
+    cookie_session::install(conn)
 }
 
 /// 所有扩展表定义（按外键依赖拓扑序排列，删除时倒序，恢复时正序）
@@ -3526,6 +3527,8 @@ pub struct AccountAppealPatch {
 #[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct StoredAccountCookies {
+    #[serde(skip)]
+    pub(crate) revision: cookie_session::Revision,
     pub account_id: i64,
     pub cookies_json: String,
     pub source: String,
@@ -4576,14 +4579,62 @@ pub fn save_account_antigravity_result(
     get_probe_snapshot(conn, account_id, false)
 }
 
+fn stored_probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    // 仅旧库的 SQLite CURRENT_TIMESTAMP（可带小数秒）按 UTC 补时区，不改原文。
+    if value.as_bytes().get(10) == Some(&b' ') && value.get(19..).is_some_and(|tail| {
+        tail.is_empty() || tail.strip_prefix('.').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    }) {
+        return probe_instant(&format!("{}T{}Z", &value[..10], &value[11..]));
+    }
+    probe_instant(value)
+}
+
+fn probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    if !matches!(value.as_bytes().get(10), Some(b'T' | b't')) || !value.is_ascii() {
+        return Err("检测时间无效，已中止写入".into());
+    }
+    let time = chrono::DateTime::parse_from_rfc3339(value)
+        .map_err(|_| "检测时间无效，已中止写入")?;
+    // chrono 用第 59 秒加超额纳秒表示闰秒，SQLite 不支持这种秒值。
+    if time.timestamp_subsec_nanos() >= 1_000_000_000 {
+        return Err("检测时间秒值无效，已中止写入".into());
+    }
+    // chrono 只保留纳秒；不能把被截断的不同时间当作同刻。
+    if let Some((_, fraction)) = value.split_once('.') {
+        if fraction.bytes().take_while(u8::is_ascii_digit).skip(9).any(|b| b != b'0') {
+            return Err("检测时间精度超出支持范围，已中止写入".into());
+        }
+    }
+    Ok(time)
+}
+
 pub fn save_account_browser_login_status(
     conn: &Connection,
     account_id: i64,
     status: &str,
     checked_at: &str,
 ) -> Result<AccountProbeView, String> {
+    let incoming = probe_instant(checked_at)?;
+    // 独立调用自建短事务；关联写入复用外层事务，冲突时由调用方一并回滚。
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()
+        .map_err(|_| "登录状态写入失败")?;
     ensure_account_probe_row(conn, account_id)?;
-    conn.execute(
+    let (old_status, old_at): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT browser_login_status, browser_login_checked_at FROM account_probes WHERE account_id = ?1",
+        [account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| "无法确认原登录状态")?;
+    if let Some(at) = old_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let old = stored_probe_instant(at)?;
+        if incoming < old || (incoming == old && old_status.as_deref() != Some(status)) {
+            return Err("登录状态已过期或同刻冲突，已保留原记录".into());
+        }
+    } else if old_status.is_some() {
+        return Err("原登录状态缺少检测时间，已保留原记录".into());
+    }
+    let changed = conn.execute(
         "UPDATE account_probes
          SET browser_login_status = ?1,
              browser_login_checked_at = ?2,
@@ -4591,8 +4642,17 @@ pub fn save_account_browser_login_status(
          WHERE account_id = ?3",
         params![status, checked_at, account_id],
     )
-    .map_err(|e| e.to_string())?;
-    get_account_probe_by_id(conn, account_id)
+    .map_err(|_| "登录状态写入失败")?;
+    let actual = get_account_probe_by_id(conn, account_id)?;
+    if changed != 1 || actual.browser_login_status.as_deref() != Some(status)
+        || actual.browser_login_checked_at.as_deref() != Some(checked_at)
+    {
+        return Err("登录状态未按预期保存".into());
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|_| "登录状态提交失败")?;
+    }
+    Ok(actual)
 }
 
 pub fn save_account_membership_result(
@@ -4779,26 +4839,87 @@ pub fn save_account_appeal_result(
     account_id: i64,
     patch: &AccountAppealPatch,
 ) -> Result<AccountProbeView, String> {
+    // 在同一短事务内先辨认应保留的强回执。其余写入即使字段相同也不能接受零行。
+    let rank = |outcome: Option<&str>| match outcome {
+        Some("approved" | "not_banned") => 4,
+        Some("submitted") => 3,
+        Some("family_restricted") => 2,
+        Some("unconfirmed") => 1,
+        _ => 0,
+    };
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()
+        .map_err(|_| "回执写入失败")?;
+    let previous = get_probe_snapshot(conn, account_id, false)?;
+    let old_rank = rank(previous.appeal_outcome.as_deref());
+    let new_rank = rank(patch.appeal_outcome.as_deref());
+    if old_rank > new_rank {
+        return Err("已保留更强的原回执，未写入本次结果".into());
+    }
+    let incoming = probe_instant(&patch.appeal_checked_at)?;
+    let mut latest = (incoming, patch.appeal_checked_at.as_str());
+    if let Some(at) = previous.appeal_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let old = stored_probe_instant(at)?;
+        if old_rank == new_rank {
+            let same = previous.appeal_outcome == patch.appeal_outcome
+                && previous.appeal_mode == patch.appeal_mode
+                && previous.appeal_message == patch.appeal_message;
+            if incoming < old || (incoming == old && !same) {
+                return Err("回执已过期或同刻冲突，已保留原记录".into());
+            }
+        }
+        // 更强的回执可以迟到，但不能使全局检测时间回退。
+        if old > incoming {
+            latest = (old, at);
+        }
+    } else if old_rank == new_rank && (previous.appeal_outcome.is_some()
+        || previous.appeal_mode.is_some() || previous.appeal_message.is_some()) {
+        return Err("原回执缺少检测时间，已保留原记录".into());
+    }
+    if let Some(at) = previous.last_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let global = stored_probe_instant(at)?;
+        if global >= latest.0 {
+            latest = (global, at);
+        }
+    }
     ensure_account_probe_row(conn, account_id)?;
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE account_probes
          SET appeal_outcome = ?1,
              appeal_mode = ?2,
              appeal_message = ?3,
              appeal_checked_at = ?4,
-             last_checked_at = ?4,
+             last_checked_at = ?6,
              updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?5",
+         WHERE account_id = ?5
+           AND CASE appeal_outcome
+                 WHEN 'approved' THEN 4 WHEN 'not_banned' THEN 4 WHEN 'submitted' THEN 3
+                 WHEN 'family_restricted' THEN 2 WHEN 'unconfirmed' THEN 1 ELSE 0 END
+            <= CASE ?1
+                 WHEN 'approved' THEN 4 WHEN 'not_banned' THEN 4 WHEN 'submitted' THEN 3
+                 WHEN 'family_restricted' THEN 2 WHEN 'unconfirmed' THEN 1 ELSE 0 END",
         params![
             patch.appeal_outcome,
             patch.appeal_mode,
             patch.appeal_message,
             patch.appeal_checked_at,
             account_id,
+            latest.1,
         ],
     )
-    .map_err(|e| e.to_string())?;
-    get_account_probe_by_id(conn, account_id)
+    .map_err(|_| "回执写入失败")?;
+    let actual = get_account_probe_by_id(conn, account_id)?;
+    if changed != 1 || actual.appeal_outcome != patch.appeal_outcome
+        || actual.appeal_mode != patch.appeal_mode
+        || actual.appeal_message != patch.appeal_message
+        || actual.appeal_checked_at.as_deref() != Some(patch.appeal_checked_at.as_str())
+        || actual.last_checked_at.as_deref() != Some(latest.1)
+    {
+        return Err("回执未按预期保存".into());
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|_| "本地回执提交失败")?;
+    }
+    Ok(actual)
 }
 
 // ─── 账号会话 Cookie 存储 (account_cookies) ────────────────────────
@@ -4823,6 +4944,7 @@ pub fn get_account_cookies(
     conn: &Connection,
     account_id: i64,
 ) -> Result<Option<StoredAccountCookies>, String> {
+    let revision = cookie_session::revision(conn, account_id)?;
     conn.query_row(
         "SELECT c.account_id, c.cookies_json, c.source, c.source_path, c.verified_email,
                 c.status, c.cookie_count, c.extracted_at, c.last_verified_at, c.updated_at
@@ -4832,6 +4954,7 @@ pub fn get_account_cookies(
         [account_id],
         |row| {
             Ok(StoredAccountCookies {
+                revision,
                 account_id: row.get("account_id")?,
                 cookies_json: row.get("cookies_json")?,
                 source: row.get("source")?,
@@ -4922,7 +5045,7 @@ pub fn save_account_cookies(
     let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
     let clean_extracted_at = extracted_at.trim();
 
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO account_cookies (
              account_id, cookies_json, source, source_path, verified_email,
              status, cookie_count, extracted_at, updated_at
@@ -4948,92 +5071,36 @@ pub fn save_account_cookies(
             clean_extracted_at,
         ],
     )
-    .map_err(|e| e.to_string())?;
-
+    .map_err(|_| "本地会话写入失败")?;
+    if changed != 1 {
+        return Err("本地会话未写入，已中止状态更新".into());
+    }
     get_account_cookie_summary(conn, account_id)
 }
 
-#[allow(dead_code)]
-pub fn update_account_cookie_status(
-    conn: &Connection,
-    account_id: i64,
-    status: &str,
-    verified_email: Option<&str>,
-    verified_at: &str,
-) -> Result<(), String> {
-    let clean_status = {
-        let trimmed = status.trim();
-        if trimmed.is_empty() {
-            "unknown"
-        } else {
-            trimmed
-        }
-    };
-    let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
-    let clean_verified_at = verified_at.trim();
-
-    conn.execute(
-        "UPDATE account_cookies
-         SET status = ?1,
-             verified_email = COALESCE(?2, verified_email),
-             last_verified_at = ?3,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?4",
-        params![
-            clean_status,
-            clean_verified_email,
-            clean_verified_at,
-            account_id,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn update_account_cookies_json_only(
-    conn: &Connection,
-    account_id: i64,
-    cookies_json: &str,
-    cookie_count: i64,
-) -> Result<(), String> {
-    conn.execute(
-        "UPDATE account_cookies
-         SET cookies_json = ?1,
-             cookie_count = ?2,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?3",
-        params![cookies_json, cookie_count.max(0), account_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[allow(dead_code)]
 pub fn clear_account_cookies(
     conn: &Connection,
     account_id: i64,
 ) -> Result<AccountCookieSummary, String> {
     let tx = conn.unchecked_transaction().map_err(|_| "无法开始清除本地会话")?;
     ensure_active_account_exists(&tx, account_id)?;
-    tx.execute(
-        "DELETE FROM main.account_cookies WHERE account_id = ?1",
+    if tx.execute("DELETE FROM main.account_cookies WHERE account_id = ?1", [account_id])
+        .map_err(|_| "清除本地会话失败")? == 0 {
+        // 无现存记录也要阻止正在进行的导入在清除之后写入。
+        tx.execute("INSERT INTO temp.gm_revision VALUES (?1,1) ON CONFLICT(id) DO UPDATE SET rev=rev+1", [account_id])
+            .map_err(|_| "无法更新本地记录版本")?;
+    }
+    let remains: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.account_cookies WHERE account_id = ?1)",
         [account_id],
-    )
-    .map_err(|_| "清除本地会话失败")?;
-
-    // 空记录的摘要也可能显示无会话，必须直接确认目标行已不存在。
-    let remains: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.account_cookies WHERE account_id = ?1)",
-            [account_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| "无法确认本地会话清除结果")?;
+        |row| row.get(0),
+    ).map_err(|_| "无法确认本地会话清除结果")?;
     if remains {
         return Err("本地会话清除未生效，已中止提交".into());
     }
-    let summary = get_account_cookie_summary(&tx, account_id)?;
+    // 摘要查询会再次确认账号仍活动；失败时连同删除和版本变更一起回滚。
+    let summary = get_account_cookie_summary(&tx, account_id)
+        .map_err(|_| "无法确认清除后的账号状态与摘要")?;
     if summary.account_id != account_id || summary.has_cookies || summary.cookie_count != 0 {
         return Err("清除后的本地会话摘要异常，已中止提交".into());
     }
