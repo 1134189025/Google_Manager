@@ -8,7 +8,7 @@ import { renderInBody } from '../utils/portal';
 import { FluentIcon, PageToolbar, SegmentedControl } from './glass';
 
 /**
- * 防抖 Hook - 延迟执行函数，避免频繁调用
+ * 防抖 Hook - 延迟执行函数，避免频繁调用；返回 [防抖函数, 取消待执行调用]
  */
 const useDebounce = (callback, delay = 300) => {
     const timeoutRef = useRef(null);
@@ -29,7 +29,12 @@ const useDebounce = (callback, delay = 300) => {
             callback(...args);
         }, delay);
     }, [callback, delay]);
-    return debouncedCallback;
+
+    const cancel = useCallback(() => {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+    }, []);
+    return [debouncedCallback, cancel];
 };
 
 const IMPORT_FORMAT_LINES = [
@@ -52,6 +57,7 @@ demo@gmail.com----Pass@123----+8613812345678----2022----China----https://2fa.liv
 const ImportView = ({
     onImport,
     onCancel,
+    onDraftChange,
     importing = false,
     accountCategories = [],
     onCreateCategory,
@@ -93,7 +99,13 @@ const ImportView = ({
         setIsParsing(false);
     }, []);
 
-    const debouncedParse = useDebounce(parseAndSetPreview, 300);
+    const [debouncedParse, cancelParse] = useDebounce(parseAndSetPreview, 300);
+
+    const hasDraft = Boolean(text.trim()) || Object.values(singleForm).some(value => String(value || '').trim());
+    useEffect(() => {
+        onDraftChange?.(hasDraft);
+        return () => onDraftChange?.(false);
+    }, [hasDraft, onDraftChange]);
 
     const handleParse = (val) => {
         setText(val);
@@ -101,6 +113,7 @@ const ImportView = ({
             setIsParsing(true);
             debouncedParse(val);
         } else {
+            cancelParse();
             setPreview([]);
             setIsParsing(false);
             setDetectedFormats([]);

@@ -40,11 +40,13 @@ const EditModal = ({
     onBrowserStateChanged,
     onOpenRotateSecurity,
     isAutomating = false,
+    isSaving = false,
 }) => {
     const phoneRef = useRef(null);
     const smsUrlRef = useRef(null);
     const passwordRef = useRef(null);
     const secretRef = useRef(null);
+    const statusRef = useRef(null);
     const currentAccountId = account?.id ?? null;
     const currentEmail = account?.email ?? '';
     const mountedRef = useRef(true);
@@ -56,6 +58,7 @@ const EditModal = ({
         accountId: currentAccountId,
         password: account?.password ?? '',
         secret: String(account?.secret ?? '').replace(/\s/g, ''),
+        status: normalizeAccountStatus(account?.status),
     });
     if (activeAccountIdRef.current !== currentAccountId) {
         modalSessionRef.current += 1;
@@ -64,6 +67,7 @@ const EditModal = ({
             accountId: currentAccountId,
             password: account?.password ?? '',
             secret: String(account?.secret ?? '').replace(/\s/g, ''),
+            status: normalizeAccountStatus(account?.status),
         };
         if (browserBusyRef.current && browserBusyRef.current.accountId !== currentAccountId) {
             browserBusyRef.current = null;
@@ -91,12 +95,13 @@ const EditModal = ({
     const [browserBusyState, setBrowserBusyState] = useState(null);
     const [externalCredNotice, setExternalCredNotice] = useState('');
 
-    // 外部（例如后台自动化改密/换 2FA）更新了账号密码或 2FA 时：
+    // 外部（例如后台自动化改密/换 2FA、检测同步等级）更新了账号密码、2FA 或等级时：
     // 若用户尚未在输入框内改动该字段，自动同步为最新值；若已改动则明确提示避免静默覆盖
     useEffect(() => {
         if (!account?.id || initialCredentialsRef.current.accountId !== account.id) return;
         const latestPassword = account.password ?? '';
         const latestSecret = String(account.secret ?? '').replace(/\s/g, '');
+        const latestStatus = normalizeAccountStatus(account.status);
         const prev = initialCredentialsRef.current;
         const notices = [];
 
@@ -122,10 +127,19 @@ const EditModal = ({
                 notices.push('2FA 密钥已在外部更新，请核对后再保存');
             }
         }
+        if (latestStatus !== prev.status) {
+            if (statusRef.current && statusRef.current.value === prev.status) {
+                statusRef.current.value = latestStatus;
+                notices.push('账号状态已由外部/检测同步更新');
+            } else {
+                notices.push('账号状态已在外部更新，请核对后再保存');
+            }
+            prev.status = latestStatus;
+        }
         if (notices.length > 0) {
             setExternalCredNotice(notices.join('；'));
         }
-    }, [account?.id, account?.password, account?.secret]);
+    }, [account?.id, account?.password, account?.secret, account?.status]);
 
     useEffect(() => {
         setExternalCredNotice('');
@@ -388,6 +402,10 @@ const EditModal = ({
     };
 
     const handleSubmit = (event) => {
+        if (isSaving) {
+            event.preventDefault();
+            return;
+        }
         if (isAutomating) {
             event.preventDefault();
             onNotify?.('该账号正在执行浏览器自动化任务（含排队中），暂不可保存编辑', 'warning');
@@ -423,6 +441,8 @@ const EditModal = ({
         const meta = {
             passwordDirty: currentPwdVal !== initialCredentialsRef.current.password,
             secretDirty: currentSecretNormalized !== initialCredentialsRef.current.secret,
+            statusDirty: Boolean(statusRef.current)
+                && statusRef.current.value !== initialCredentialsRef.current.status,
         };
         setSmsError('');
         onSubmit(event, meta);
@@ -436,7 +456,7 @@ const EditModal = ({
                     <button
                         type="button"
                         onClick={() => { if (!browserBusyRef.current && !browserBusyAction) onClose(); }}
-                        disabled={Boolean(browserBusyAction)}
+                        disabled={Boolean(browserBusyAction) || isSaving}
                         className="gm-icon-btn"
                         style={{ width: 30, height: 30 }}
                         aria-label="关闭"
@@ -528,6 +548,7 @@ const EditModal = ({
                             <div className="sm:col-span-2">
                                 <label htmlFor="gm-edit-status" className="block text-xs font-medium gm-text-2 mb-1">账号状态</label>
                                 <select
+                                    ref={statusRef}
                                     id="gm-edit-status"
                                     name="status"
                                     defaultValue={normalizeAccountStatus(account.status)}
@@ -638,7 +659,7 @@ const EditModal = ({
                                 </div>
                                 <button
                                     type="button"
-                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating}
+                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating || isSaving}
                                     onClick={() => {
                                         if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction || isAutomating) return;
                                         onClose?.();
@@ -722,7 +743,7 @@ const EditModal = ({
                         <button
                             type="button"
                             onClick={() => { if (!browserBusyRef.current && !browserBusyAction) onClose(); }}
-                            disabled={Boolean(browserBusyAction)}
+                            disabled={Boolean(browserBusyAction) || isSaving}
                             className="gm-btn gm-btn-secondary flex-1"
                             title={browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined}
                         >
@@ -730,13 +751,13 @@ const EditModal = ({
                         </button>
                         <button
                             type="submit"
-                            disabled={Boolean(browserBusyAction) || isAutomating}
+                            disabled={Boolean(browserBusyAction) || isAutomating || isSaving}
                             className="gm-btn gm-btn-primary flex-1"
                             title={isAutomating
                                 ? '该账号正在自动化任务队列中，暂不可保存编辑'
                                 : (browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined)}
                         >
-                            确认保存
+                            {isSaving ? '保存中…' : '确认保存'}
                         </button>
                     </div>
                 </form>

@@ -140,7 +140,7 @@ const normalizeExportConfig = (rawConfig) => {
  */
 const AccountListView = ({
     accounts,
-    allAccounts = null,
+    allAccounts = accounts, // 显式传 null 表示完整列表不可用
     knownAccountsById = null,
     accountCategories = [],
     onCreateCategory,
@@ -216,10 +216,9 @@ const AccountListView = ({
         return map;
     }, [accountCategories]);
 
-    const countSourceAccounts = useMemo(
-        () => (Array.isArray(allAccounts) ? allAccounts : accounts),
-        [allAccounts, accounts],
-    );
+    const fullListReady = Array.isArray(allAccounts);
+    // 完整列表不可用时仅用于查找和校验已加载的账号，不能当作「全部账号」或计数来源
+    const countSourceAccounts = fullListReady ? allAccounts : accounts;
 
     const { categoryCounts, uncategorizedCount, adHocTags } = useMemo(() => {
         const counts = {};
@@ -454,7 +453,10 @@ const AccountListView = ({
 
     // 相同数量不代表同一范围。分页、排序不改变范围；查询失效后即使返回同一组账号也需要重新确认。
     const queryKey = JSON.stringify([search || '', groupFilter, probeFilter]);
-    const sourceKey = useMemo(() => JSON.stringify(countSourceAccounts.map(a => [a.id, a.email])), [countSourceAccounts]);
+    const sourceKey = useMemo(
+        () => JSON.stringify([fullListReady, countSourceAccounts.map(a => [a.id, a.email])]),
+        [fullListReady, countSourceAccounts],
+    );
     const resultKey = useMemo(() => JSON.stringify(probeFilteredAccounts.map(a => a.id)), [probeFilteredAccounts]);
     const selectionKey = useMemo(() => JSON.stringify(selectedAccountIds), [selectedAccountIds]);
     const scopeToken = useMemo(() => resultReady ? {} : null, [resultReady, queryKey, sourceKey, resultKey, selectionKey]);
@@ -1160,8 +1162,14 @@ const AccountListView = ({
         }
         setBatchProcessing(true);
         try {
-            await onBatchDelete(selection.selectedIds);
-            selection.clearSelection();
+            const targetIds = Array.from(selection.selectedIds);
+            const result = await onBatchDelete(selection.selectedIds);
+            if (result?.failedCount > 0) {
+                const deleted = new Set(result.successfulIds);
+                selection.keepOnlyCurrentResultIds(targetIds.filter(id => !deleted.has(id)));
+            } else {
+                selection.clearSelection();
+            }
         } catch (error) {
             console.error('批量删除失败:', error);
         } finally {
@@ -1947,14 +1955,14 @@ const AccountListView = ({
                         className={`gm-filter-pill inline-flex items-center gap-1.5 ${!groupFilter ? 'is-active' : ''}`}
                     >
                         <span>全部</span>
-                        <span className="font-mono text-[10.5px] opacity-75">{countSourceAccounts.length}</span>
+                        <span className="font-mono text-[10.5px] opacity-75">{fullListReady ? countSourceAccounts.length : '—'}</span>
                     </button>
 
                     {mergedGroups.map(group => {
                         const isActive = groupFilter === group;
                         const catColor = categoryColorMap[group];
                         const colorMeta = catColor ? getCategoryColorMeta(catColor) : null;
-                        const count = categoryCounts[group] || 0;
+                        const count = fullListReady ? categoryCounts[group] || 0 : '—';
                         return (
                             <button
                                 key={group}
@@ -1993,7 +2001,7 @@ const AccountListView = ({
                             className={`gm-filter-pill inline-flex items-center gap-1.5 ${groupFilter === UNCATEGORIZED_FILTER_KEY ? 'is-active' : ''}`}
                         >
                             <span>未分类</span>
-                            <span className="font-mono text-[10.5px] opacity-70">{uncategorizedCount}</span>
+                            <span className="font-mono text-[10.5px] opacity-70">{fullListReady ? uncategorizedCount : '—'}</span>
                         </button>
                     )}
 
@@ -2394,7 +2402,7 @@ const AccountListView = ({
             <AccountCategoryDialog
                 isOpen={categoryDialogOpen}
                 categories={accountCategories}
-                categoryCounts={categoryCounts}
+                categoryCounts={fullListReady ? categoryCounts : null}
                 adHocTags={adHocTags}
                 onCreateCategory={onCreateCategory}
                 onUpdateCategory={onUpdateCategory}
@@ -2480,6 +2488,7 @@ const AccountListView = ({
                 selectedIds={selectedAccountIds}
                 filteredIds={currentResultAccountIds}
                 allIds={allAccountIds}
+                allScopeReady={fullListReady}
                 accountsById={accountsById}
                 probesById={accountProbes.probesById}
                 smsCodes={smsCodes}

@@ -44,6 +44,10 @@ const useInlineEdit = ({
     const [showSuggestions, setShowSuggestions] = useState(false);
     const isSelectingSuggestionRef = useRef(false);
     const confirmingRef = useRef(false);
+    // 每次打开或关闭编辑器都换新编号；保存结果只作用于发起它的那次编辑。
+    const editSessionRef = useRef(0);
+    const savingSessionRef = useRef(null);
+    const isSavingCurrent = () => savingSessionRef.current === editSessionRef.current;
 
     const getSuggestionsForField = (field) => {
         if (!field) return [];
@@ -91,12 +95,14 @@ const useInlineEdit = ({
             e.preventDefault();
         }
         const safeValue = currentValue || '';
+        editSessionRef.current += 1;
         setEditingCell({ accountId, field, originalValue: safeValue });
         setEditValue(safeValue);
         setShowSuggestions(getSuggestionsForField(field).length > 0);
     };
 
     const cancelEdit = () => {
+        editSessionRef.current += 1;
         setEditingCell(null);
         setEditValue('');
         setShowSuggestions(false);
@@ -173,18 +179,48 @@ const useInlineEdit = ({
     const commitPatch = (accountId, patch) => {
         const keys = Object.keys(patch);
         if (typeof onInlineEditMany === 'function' && keys.length > 1) {
-            onInlineEditMany(accountId, patch);
-        } else if (onInlineEdit) {
-            // 单字段，或没有批量回调时退化为逐字段提交
-            for (const key of keys) {
-                onInlineEdit(accountId, key, patch[key]);
-            }
+            return onInlineEditMany(accountId, patch);
         }
+        if (!onInlineEdit) return undefined;
+        if (keys.length === 1) return onInlineEdit(accountId, keys[0], patch[keys[0]]);
+        // 没有批量回调时退化为逐字段提交；同一账号保存中会拒绝并发写入，须依次等待
+        return (async () => {
+            for (const key of keys) {
+                if (await onInlineEdit(accountId, key, patch[key]) === false) return false;
+            }
+            return true;
+        })();
+    };
+
+    const submitPatch = (accountId, patch) => {
+        const session = editSessionRef.current;
+        const settle = (result) => {
+            if (savingSessionRef.current === session) savingSessionRef.current = null;
+            if (editSessionRef.current !== session) return;
+            if (result !== false) {
+                cancelEdit();
+                return;
+            }
+            // 用户已把焦点移到别处（如搜索框）时不抢回
+            const active = document.activeElement;
+            if (!active || active === document.body) inputRef.current?.focus();
+        };
+
+        const pending = commitPatch(accountId, patch);
+        if (typeof pending?.then !== 'function') {
+            settle(pending);
+            return undefined;
+        }
+        savingSessionRef.current = session;
+        return pending.then(settle, (error) => {
+            console.error('行内保存失败:', error);
+            settle(false);
+        });
     };
 
     const saveEdit = (rawValueOverride) => {
         // 确认框弹出时输入框会失焦，再次触发的保存直接忽略
-        if (confirmingRef.current) return undefined;
+        if (confirmingRef.current || isSavingCurrent()) return undefined;
         if (!editingCell) {
             cancelEdit();
             return undefined;
@@ -195,14 +231,16 @@ const useInlineEdit = ({
         if (confirm) {
             // 例如「同时清除旧接码地址」：取消则放弃本次保存
             confirmingRef.current = true;
-            return confirmDialog(confirm)
-                .then((confirmed) => {
-                    if (confirmed) commitPatch(accountId, patch);
-                })
-                .finally(() => {
+            return (async () => {
+                let confirmed = false;
+                try {
+                    confirmed = await confirmDialog(confirm);
+                } finally {
                     confirmingRef.current = false;
-                    cancelEdit();
-                });
+                }
+                if (confirmed) await submitPatch(accountId, patch);
+                else cancelEdit();
+            })();
         }
         if (error) {
             confirmingRef.current = true;
@@ -222,9 +260,7 @@ const useInlineEdit = ({
             return undefined;
         }
 
-        commitPatch(accountId, patch);
-        cancelEdit();
-        return undefined;
+        return submitPatch(accountId, patch);
     };
 
     const handleEditableInputBlur = () => {
@@ -260,6 +296,7 @@ const useInlineEdit = ({
     };
 
     const selectSuggestion = (value) => {
+        if (confirmingRef.current || isSavingCurrent()) return;
         isSelectingSuggestionRef.current = true;
 
         if (!editingCell) {
@@ -277,19 +314,25 @@ const useInlineEdit = ({
             return;
         }
 
+        setEditValue(value);
+        isSelectingSuggestionRef.current = false;
         // 单选建议：也要走补丁逻辑（如 phone/smsUrl 需要拆分与校验）
         if (editingCell.field === 'phone' || editingCell.field === 'smsUrl') {
             saveEdit(value);
-        } else if (onInlineEdit) {
-            onInlineEdit(editingCell.accountId, editingCell.field, value);
+        } else {
+            submitPatch(editingCell.accountId, { [editingCell.field]: value });
         }
-        cancelEdit();
+    };
+
+    // 保存期间的输入不会被提交，成功后还会随编辑器关闭而丢失，因此不接受
+    const updateEditValue = (value) => {
+        if (!isSavingCurrent()) setEditValue(value);
     };
 
     return {
         editingCell,
         editValue,
-        setEditValue,
+        setEditValue: updateEditValue,
         inputRef,
         showSuggestions,
         filteredSuggestions,
