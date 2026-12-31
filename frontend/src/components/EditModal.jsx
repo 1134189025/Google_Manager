@@ -91,9 +91,11 @@ const EditModal = ({
         value: currentEmail,
     }));
     const latestGroup = (account?.groupName ?? '').replace(/\r\n?/g, '\n');
-    const [groupDraft, setGroupDraft] = useState({ accountId: currentAccountId, base: latestGroup, text: latestGroup });
-    const { base: groupBase, text: groupText } = groupDraft;
-    const groupConflict = groupBase !== latestGroup && groupText !== groupBase && groupText !== latestGroup;
+    const [groupDraft, setGroupDraft] = useState({ accountId: currentAccountId, base: latestGroup, text: latestGroup, conflicted: false });
+    const { base: groupBase, text: groupText, conflicted } = groupDraft;
+    // 冲突出现后，主动清空或改回旧值仍是本地选择，不能视为干净表单。
+    const groupConflict = groupBase !== latestGroup && groupText !== latestGroup
+        && (conflicted || groupText !== groupBase);
     const setGroupText = text => setGroupDraft(prev => ({ ...prev, text }));
     const quickInputVersion = useRef(0);
     const [quickCatName, setQuickCatName] = useState('');
@@ -212,9 +214,11 @@ const EditModal = ({
     // 未编辑时跟随刷新；双方改到相同值时也推进基准，避免下次刷新把旧值当成草稿。
     React.useLayoutEffect(() => {
         if (groupDraft.accountId !== currentAccountId || (groupBase !== latestGroup && !groupConflict)) {
-            setGroupDraft({ accountId: currentAccountId, base: latestGroup, text: latestGroup });
+            setGroupDraft({ accountId: currentAccountId, base: latestGroup, text: latestGroup, conflicted: false });
+        } else if (conflicted !== groupConflict) {
+            setGroupDraft(prev => ({ ...prev, conflicted: groupConflict }));
         }
-    }, [currentAccountId, groupDraft.accountId, groupBase, latestGroup, groupConflict]);
+    }, [currentAccountId, groupDraft.accountId, groupBase, latestGroup, groupConflict, conflicted]);
 
     const activeTags = useMemo(
         () => splitDelimitedGroupNames(groupText),
