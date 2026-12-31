@@ -947,9 +947,11 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
 
 /// 启动时的例行备份最多保留份数
 const KEEP_STARTUP_BACKUPS: usize = 10;
-/// 安全轮换（批量改密 / 换 2FA）触发的自动备份独立保留份数，不挤占迁移/删库/手动备份配额
+/// 迁移前备份独立保留份数：已有数据库时每次启动都会生成一份，不挤占删库/手动备份配额
+const KEEP_MIGRATION_BACKUPS: usize = 10;
+/// 安全轮换（批量改密 / 换 2FA）触发的自动备份独立保留份数，不挤占删库/手动备份配额
 const KEEP_SECURITY_ROTATE_BACKUPS: usize = 10;
-/// 其余备份（删除全部 / 恢复 / 迁移前 / 手动等保护性备份）最多保留份数
+/// 其余备份（删除全部 / 恢复前 / 更新前 / 手动等保护性备份）最多保留份数
 const KEEP_OTHER_BACKUPS: usize = 20;
 
 /// 是否为启动时的例行备份（文件名形如 `data_<时间>_startup_<纳秒>.db`）
@@ -957,6 +959,14 @@ fn is_startup_backup(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.contains("_startup_"))
+        .unwrap_or(false)
+}
+
+/// 是否为迁移前备份（文件名形如 `data_<时间>_before_migration_<纳秒>.db`）
+fn is_migration_backup(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.contains("_before_migration_"))
         .unwrap_or(false)
 }
 
@@ -980,10 +990,14 @@ fn remove_backup_files(path: &Path) {
     }
 }
 
-/// 清理旧备份：启动例行备份、安全轮换自动备份与其余保护性备份分开计数，
-/// 频繁启动或高频轮换不会把删除 / 恢复 / 迁移前 / 手动备份挤掉
-fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
+/// 清理旧备份：启动例行备份、迁移前备份、安全轮换自动备份与其余保护性备份分开计数，
+/// 频繁启动或高频轮换不会把删除 / 恢复前 / 更新前 / 手动备份挤掉。
+///
+/// `protected_name` 指定的备份即使超出份数也不删除；按文件名忽略大小写比较，
+/// 因为 Windows 上同一文件可能以不同大小写传入。
+fn cleanup_old_backups(dir: &Path, protected_name: Option<&str>) -> Result<(), String> {
     let mut startup = Vec::new();
+    let mut migration = Vec::new();
     let mut security_rotate = Vec::new();
     let mut others = Vec::new();
     for entry in fs::read_dir(dir)
@@ -1000,6 +1014,8 @@ fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         if is_startup_backup(&path) {
             startup.push((modified, path));
+        } else if is_migration_backup(&path) {
+            migration.push((modified, path));
         } else if is_security_rotate_backup(&path) {
             security_rotate.push((modified, path));
         } else {
@@ -1009,12 +1025,21 @@ fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
 
     for (mut group, keep) in [
         (startup, KEEP_STARTUP_BACKUPS),
+        (migration, KEEP_MIGRATION_BACKUPS),
         (security_rotate, KEEP_SECURITY_ROTATE_BACKUPS),
         (others, KEEP_OTHER_BACKUPS),
     ] {
         // 先按修改时间降序，时间相同时按文件名（含毫秒+纳秒时间戳）降序稳定排序
         group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         for (_, path) in group.into_iter().skip(keep) {
+            let is_protected = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .zip(protected_name)
+                .is_some_and(|(name, protected)| name.eq_ignore_ascii_case(protected));
+            if is_protected {
+                continue;
+            }
             remove_backup_files(&path);
         }
     }
@@ -1023,6 +1048,15 @@ fn cleanup_old_backups(dir: &Path) -> Result<(), String> {
 
 /// 创建一致性备份（WAL 模式下使用 VACUUM INTO）
 pub fn create_backup(conn: &Connection, reason: Option<&str>) -> Result<PathBuf, String> {
+    create_backup_protecting(conn, reason, None)
+}
+
+/// 创建备份，并保证随后的清理不会删除名为 `protected_name` 的备份
+fn create_backup_protecting(
+    conn: &Connection,
+    reason: Option<&str>,
+    protected_name: Option<&str>,
+) -> Result<PathBuf, String> {
     match conn.path() {
         None => return Ok(PathBuf::from(":memory:backup_skipped")),
         Some(path) if path.is_empty() || path == ":memory:" => {
@@ -1031,11 +1065,25 @@ pub fn create_backup(conn: &Connection, reason: Option<&str>) -> Result<PathBuf,
         _ => {}
     }
 
-    create_backup_in(conn, &backups_dir()?, reason)
+    let dir = backups_dir()?;
+    let backup_path = write_backup_in(conn, &dir, reason)?;
+    cleanup_old_backups(&dir, protected_name)?;
+    Ok(backup_path)
 }
 
 /// 在指定目录创建备份（测试可传临时目录，不依赖全局数据目录）
 fn create_backup_in(
+    conn: &Connection,
+    dir: &Path,
+    reason: Option<&str>,
+) -> Result<PathBuf, String> {
+    let backup_path = write_backup_in(conn, dir, reason)?;
+    cleanup_old_backups(dir, None)?;
+    Ok(backup_path)
+}
+
+/// 写出备份文件与清单，不清理旧备份
+fn write_backup_in(
     conn: &Connection,
     dir: &Path,
     reason: Option<&str>,
@@ -1094,7 +1142,6 @@ fn create_backup_in(
     )
     .map_err(|e| format!("写入备份清单失败: {}", e))?;
 
-    cleanup_old_backups(dir)?;
     Ok(backup_path)
 }
 
@@ -1118,8 +1165,9 @@ pub fn list_backups() -> Result<Vec<BackupInfo>, String> {
         };
         let metadata = fs::metadata(&path).map_err(|e| format!("读取备份信息失败: {}", e))?;
         let modified = metadata.modified().ok();
+        // 与库内时间戳一致使用 UTC，由界面换算成本机时间
         let created_at = modified
-            .map(chrono::DateTime::<chrono::Local>::from)
+            .map(chrono::DateTime::<chrono::Utc>::from)
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| "".to_string());
 
@@ -1247,7 +1295,7 @@ pub fn restore_backup(conn: &Connection, backup_name: &str) -> Result<(), String
     }
 
     check_backup_integrity(&backup_path)?;
-    create_backup(conn, Some("before_restore"))?;
+    create_backup_protecting(conn, Some("before_restore"), Some(&backup_name))?;
     restore_from_file(conn, &backup_path)
 }
 
@@ -1268,6 +1316,10 @@ fn check_backup_integrity(backup_path: &Path) -> Result<(), String> {
 /// 在 commit 之前 DETACH 会报 `database backup_db is locked`。
 /// 无论复制成功与否都要卸载备份库，否则下一次恢复会报「already in use」。
 fn restore_from_file(conn: &Connection, backup_path: &Path) -> Result<(), String> {
+    // ATTACH 遇到不存在的路径会新建空库而不是报错
+    if !backup_path.is_file() {
+        return Err(format!("备份文件不存在: {}", backup_path.display()));
+    }
     conn.execute(
         "ATTACH DATABASE ?1 AS backup_db",
         [backup_path.to_string_lossy().to_string()],
@@ -2815,7 +2867,7 @@ mod tests {
             touch(&format!("data_s{}_startup_{}.db", i, i), 100 + i as u64);
         }
 
-        cleanup_old_backups(tmp.path()).unwrap();
+        cleanup_old_backups(tmp.path(), None).unwrap();
 
         assert!(tmp.path().join("data_1_before_delete_all_1.db").exists());
         assert!(tmp.path().join("data_2_before_migration_2.db").exists());
