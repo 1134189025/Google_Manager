@@ -101,8 +101,10 @@ const ImportView = ({
 
     const [debouncedParse, cancelParse] = useDebounce(parseAndSetPreview, 300);
 
-    const hasDraft = Boolean(text.trim()) || Object.values(singleForm).some(value => String(value || '').trim());
-    useEffect(() => {
+    // 切换模式不会丢弃另一侧的草稿；在下一次快捷键事件前同步到全局监听器。
+    const hasDraft = addingQuickCat || Boolean(text.trim() || batchCategory.trim() || quickCatName.trim())
+        || Object.values(singleForm).some(value => String(value || '').trim());
+    React.useLayoutEffect(() => {
         onDraftChange?.(hasDraft);
         return () => onDraftChange?.(false);
     }, [hasDraft, onDraftChange]);
@@ -708,7 +710,7 @@ const ImportView = ({
                         </div>
                         <div className="gm-modal-footer">
                             <button
-                                onClick={() => { setShowFormatConfirm(false); setText(''); setPreview([]); setDetectedFormats([]); }}
+                                onClick={() => handleParse('')}
                                 className="gbtn glass"
                                 data-lens="cap"
                             >

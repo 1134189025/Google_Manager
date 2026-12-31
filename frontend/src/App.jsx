@@ -1214,25 +1214,29 @@ const AppShell = () => {
         const passwordDirty = submitMeta ? Boolean(submitMeta.passwordDirty) : true;
         const secretDirty = submitMeta ? Boolean(submitMeta.secretDirty) : true;
         const updated = {
-            email: formData.get('email'),
             ...(passwordDirty ? { password: formData.get('password') } : {}),
-            recovery: formData.get('recovery'),
-            phone: normalizePhoneNumber(formData.get('phone') || '') || '',
             ...(secretDirty ? { secret: (formData.get('secret') || '').replace(/\s/g, '') } : {}),
-            smsUrl: normalizeSmsUrlInput(formData.get('smsUrl') || ''),
-            regYear: formData.get('regYear'),
-            country: formData.get('country'),
-            groupName: joinMultiValueLines(splitDelimitedGroupNames(formData.get('groupName') ?? latestAccount.groupName ?? '')),
-            remark: normalizeMultiValueValue('remark', formData.get('remark') ?? ''),
             ...(statusValue ? { status: statusValue } : {}),
         };
+        // 先比较表单原值，再规范化改动项。省略表示保留数据库现值，空串表示主动清空。
+        const patchField = (name, normalize) => {
+            const value = formData.get(name);
+            const original = submitMeta?.initialFields?.[name] ?? editingAccount[name] ?? '';
+            if (value === null || value === String(original).replace(/\r\n?/g, '\n')) return;
+            updated[name] = normalize ? normalize(value) : value;
+        };
+        for (const name of ['email', 'recovery', 'regYear', 'country']) patchField(name);
+        patchField('phone', value => normalizePhoneNumber(value) || '');
+        patchField('smsUrl', normalizeSmsUrlInput);
+        patchField('groupName', value => joinMultiValueLines(splitDelimitedGroupNames(value)));
+        patchField('remark', value => normalizeMultiValueValue('remark', value));
 
         const saveToken = {};
         savingEditRef.current = saveToken;
         setSavingEdit(true);
         try {
             const prevEmail = String(latestAccount.email || '').trim().toLowerCase();
-            const nextEmail = String(updated.email || '').trim().toLowerCase();
+            const nextEmail = String(updated.email ?? prevEmail).trim().toLowerCase();
             const statusChanged = Boolean(updated.status && updated.status !== latestAccount.status);
             const result = await api.updateAccount(editingAccount.id, updated, editingAccount);
             if (!isCurrent()) return false;

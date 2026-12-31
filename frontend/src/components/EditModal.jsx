@@ -42,6 +42,13 @@ const EditModal = ({
     isAutomating = false,
     isSaving = false,
 }) => {
+    // 仅在新表单挂载时记录非受控字段的实际初值，避免后台刷新改变比较基准。
+    const initialFieldsRef = useRef(null);
+    const captureInitialFields = React.useCallback(form => {
+        initialFieldsRef.current = form && Object.fromEntries(
+            ['recovery', 'phone', 'smsUrl', 'regYear', 'country', 'remark'].map(name => [name, form.elements[name].value]),
+        );
+    }, []);
     const phoneRef = useRef(null);
     const smsUrlRef = useRef(null);
     const passwordRef = useRef(null);
@@ -416,29 +423,25 @@ const EditModal = ({
             return;
         }
         const rawSmsInput = smsUrlRef.current?.value ?? '';
-        const normalizedSmsUrl = normalizeSmsUrlInput(rawSmsInput);
-
-        const parsed = extractPhoneAndSmsUrl(rawSmsInput);
-        const finalSmsUrl = normalizedSmsUrl || parsed.smsUrl;
-
-        if (rawSmsInput.trim() && !finalSmsUrl) {
-            setSmsError('接码地址必须是 https 链接');
-            event.preventDefault();
-            return;
-        }
-
-        if (parsed.phone && phoneRef.current) {
-            const currentPhone = phoneRef.current.value.trim();
-            if (!currentPhone || currentPhone !== parsed.phone) {
+        if (rawSmsInput !== initialFieldsRef.current?.smsUrl) {
+            const parsed = extractPhoneAndSmsUrl(rawSmsInput);
+            const finalSmsUrl = normalizeSmsUrlInput(rawSmsInput) || parsed.smsUrl;
+            if (rawSmsInput.trim() && !finalSmsUrl) {
+                setSmsError('接码地址必须是 https 链接');
+                event.preventDefault();
+                return;
+            }
+            if (parsed.phone && phoneRef.current && phoneRef.current.value.trim() !== parsed.phone) {
                 phoneRef.current.value = normalizePhoneNumber(parsed.phone) || parsed.phone;
             }
-        }
-        if (finalSmsUrl && smsUrlRef.current) {
-            smsUrlRef.current.value = finalSmsUrl;
+            if (finalSmsUrl && smsUrlRef.current) {
+                smsUrlRef.current.value = finalSmsUrl;
+            }
         }
         const currentPwdVal = passwordRef.current?.value ?? '';
         const currentSecretNormalized = String(secretRef.current?.value ?? '').replace(/\s/g, '');
         const meta = {
+            initialFields: initialFieldsRef.current,
             passwordDirty: currentPwdVal !== initialCredentialsRef.current.password,
             secretDirty: currentSecretNormalized !== initialCredentialsRef.current.secret,
             statusDirty: Boolean(statusRef.current)
@@ -465,7 +468,7 @@ const EditModal = ({
                         <X size={16} />
                     </button>
                 </div>
-                <form key={account.id} onSubmit={handleSubmit}>
+                <form key={account.id} ref={captureInitialFields} onSubmit={handleSubmit}>
                     <div className="gm-modal-body space-y-4">
                         {isAutomating && (
                             <div
