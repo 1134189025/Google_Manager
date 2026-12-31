@@ -275,6 +275,15 @@ pub fn validate_agent_base_url(raw: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+// 保存、测试连接和拉取模型共用同一条规则：仅合法的同源接口可以沿用已存密钥。
+pub(crate) fn urls_share_origin(a: &str, b: &str) -> bool {
+    fn origin(raw: &str) -> Option<url::Origin> {
+        let normalized = validate_agent_base_url(raw).ok()?;
+        Some(Url::parse(&normalized).ok()?.origin())
+    }
+    matches!((origin(a), origin(b)), (Some(left), Some(right)) if left == right)
+}
+
 pub fn mask_api_key(key: &str) -> String {
     let chars: Vec<char> = key.trim().chars().collect();
     if chars.len() <= 8 {
@@ -368,14 +377,26 @@ pub fn save_agent_settings(
     conn: &Connection,
     input: &AgentSettingsInput,
 ) -> Result<AgentSettingsView, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let conn = &*tx;
     let existing = get_agent_settings(conn)?;
     let base_trimmed = input.base_url.trim();
-    if base_trimmed.is_empty() {
-        database::set_setting(conn, SETTING_AGENT_BASE_URL, None)?;
-    } else {
-        let normalized = validate_agent_base_url(base_trimmed)?;
-        database::set_setting(conn, SETTING_AGENT_BASE_URL, Some(&normalized))?;
+    let clear_key = input.clear_api_key == Some(true);
+    let new_key = input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if !clear_key && new_key.is_none() && existing.has_api_key
+        && !urls_share_origin(&existing.base_url, base_trimmed)
+    {
+        return Err("接口地址已更换，请填写新 API Key，或勾选清除已存 Key".to_string());
     }
+    let base_url = if base_trimmed.is_empty() {
+        if !clear_key && new_key.is_some() {
+            return Err("请先填写接口地址，再保存 API Key".to_string());
+        }
+        None
+    } else {
+        Some(validate_agent_base_url(base_trimmed)?)
+    };
+    database::set_setting(conn, SETTING_AGENT_BASE_URL, base_url.as_deref())?;
 
     let model_trimmed = input.model.trim();
     let model_capped: String = model_trimmed.chars().take(200).collect();
@@ -454,16 +475,22 @@ pub fn save_agent_settings(
         }
     }
 
-    if input.clear_api_key == Some(true) {
-        database::set_setting(conn, SETTING_AGENT_API_KEY, None)?;
-    } else if let Some(ref key) = input.api_key {
-        let k = key.trim();
-        if !k.is_empty() {
-            database::set_setting(conn, SETTING_AGENT_API_KEY, Some(k))?;
+    if clear_key || new_key.is_some() {
+        let expected_key = if clear_key { None } else { new_key };
+        database::set_setting(conn, SETTING_AGENT_API_KEY, expected_key)
+            .map_err(|_| "保存 API Key 失败，AI 设置未更改".to_string())?;
+        // set_setting 不检查受影响行数，防止写入被忽略后旧 Key 仍与新接口一起提交。
+        if database::get_setting(conn, SETTING_AGENT_API_KEY)?.as_deref() != expected_key {
+            return Err("保存 API Key 失败，AI 设置未更改".to_string());
         }
     }
 
-    get_agent_settings(conn)
+    let saved = get_agent_settings(conn)?;
+    if saved.base_url != base_url.as_deref().unwrap_or_default() || saved.model != model_capped {
+        return Err("保存接口地址或模型失败，AI 设置未更改".to_string());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(saved)
 }
 
 fn json_u32(val: Option<&Value>) -> Option<u32> {

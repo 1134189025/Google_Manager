@@ -71,9 +71,12 @@ function looksLikeValidBaseUrl(raw) {
 
 function getUrlOrigin(raw) {
     const trimmed = String(raw || '').trim();
-    if (!trimmed) return '';
+    if (!looksLikeValidBaseUrl(trimmed) || /[?#]/.test(trimmed)) return '';
     try {
-        return new URL(trimmed).origin.toLowerCase();
+        const url = new URL(trimmed);
+        if (url.username || url.password) return '';
+        if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return '';
+        return url.origin;
     } catch {
         return '';
     }
@@ -99,7 +102,10 @@ const SystemSettingsDialog = ({
 
     // AI 模型配置
     const [baseUrl, setBaseUrl] = useState('');
-    const [apiKey, setApiKey] = useState('');
+    const [draftKey, setDraftKey] = useState(null);
+    const [keyDiscarded, setKeyDiscarded] = useState(false);
+    const currentOrigin = getUrlOrigin(baseUrl);
+    const apiKey = currentOrigin && draftKey?.origin === currentOrigin ? draftKey.value : '';
     const [clearApiKey, setClearApiKey] = useState(false);
     const [apiKeyHint, setApiKeyHint] = useState(null);
     const [model, setModel] = useState('');
@@ -233,7 +239,8 @@ const SystemSettingsDialog = ({
                 setCustomSystemPrompt(d.customSystemPrompt || '');
                 setShowCustomPrompt(Boolean(d.customSystemPrompt));
                 setApiKeyHint(d.apiKeyHint || null);
-                setApiKey('');
+                setDraftKey(null);
+                setKeyDiscarded(false);
                 setClearApiKey(false);
                 setSettingsLoaded(true);
             }
@@ -341,6 +348,9 @@ const SystemSettingsDialog = ({
         setModelsOpen(false);
     };
 
+    const sameSavedOrigin = Boolean(currentOrigin && currentOrigin === getUrlOrigin(savedBaseUrlRef.current));
+    const needsKeyDecision = apiKeyHint && !sameSavedOrigin && !clearApiKey && !apiKey.trim();
+
     const handleSaveAi = async (e) => {
         e.preventDefault();
         setSavingAi(true);
@@ -363,7 +373,7 @@ const SystemSettingsDialog = ({
 
             const res = await api.saveAgentSettings({
                 baseUrl: baseUrl.trim(),
-                apiKey: apiKey.trim() || null,
+                apiKey: clearApiKey ? null : (apiKey.trim() || null),
                 clearApiKey,
                 model: model.trim(),
                 maxTokens: normalizedMax,
@@ -396,7 +406,8 @@ const SystemSettingsDialog = ({
             setMemoryEnabled(d.memoryEnabled ?? memoryEnabled);
             setCustomSystemPrompt(d.customSystemPrompt ?? '');
             setApiKeyHint(d.apiKeyHint || null);
-            setApiKey('');
+            setDraftKey(null);
+            setKeyDiscarded(false);
             setClearApiKey(false);
             onAgentSettingsSaved?.(d);
             onNotify?.('AI 模型配置已保存');
@@ -614,7 +625,16 @@ const SystemSettingsDialog = ({
                                     value={baseUrl}
                                     onChange={e => {
                                         const nextUrl = e.target.value;
+                                        // 同步作废，避免失焦请求复用旧值；切回旧地址也不恢复草稿。
+                                        if (draftKey && draftKey.origin !== getUrlOrigin(nextUrl)) {
+                                            setDraftKey(null);
+                                            setKeyDiscarded(Boolean(draftKey.value.trim()));
+                                        }
                                         setBaseUrl(nextUrl);
+                                        fetchModelsRequestIdRef.current += 1;
+                                        setFetchingModels(false);
+                                        setModelsHint(null);
+                                        setTestResult(null);
                                         if (nextUrl.trim() !== lastAutoFetchedUrlRef.current) {
                                             setModelsList([]);
                                             setModelsOpen(false);
@@ -630,13 +650,7 @@ const SystemSettingsDialog = ({
                                             return;
                                         }
                                         const trimmedKey = apiKey.trim();
-                                        const savedOrigin = getUrlOrigin(savedBaseUrlRef.current);
-                                        const nextOrigin = getUrlOrigin(trimmed);
-                                        const isSameOrigin = Boolean(
-                                            savedOrigin && nextOrigin && savedOrigin === nextOrigin,
-                                        );
-                                        // 仅在同源或用户已手动输入新 Key 时静默拉取，防止旧服务商 Key 泄露至新地址
-                                        if (!isSameOrigin && !trimmedKey) {
+                                        if (!sameSavedOrigin && !trimmedKey) {
                                             return;
                                         }
                                         fetchModels(trimmed, trimmedKey || null, { silent: true });
@@ -665,10 +679,26 @@ const SystemSettingsDialog = ({
                                     type="password"
                                     className="gm-input w-full font-mono"
                                     value={apiKey}
-                                    disabled={clearApiKey}
-                                    onChange={e => setApiKey(e.target.value)}
-                                    placeholder={apiKeyHint ? '留空表示保持原有 Key 不变' : 'sk-...'}
+                                    aria-label="API Key"
+                                    aria-describedby="agent-key-help"
+                                    disabled={clearApiKey || !currentOrigin}
+                                    onChange={e => {
+                                        setDraftKey({ origin: currentOrigin, value: e.target.value });
+                                        setKeyDiscarded(false);
+                                    }}
+                                    placeholder={clearApiKey ? '保存后清除已存 Key'
+                                        : !currentOrigin ? '请先填写有效的接口地址'
+                                        : sameSavedOrigin && apiKeyHint ? '同源地址留空可沿用已存 Key'
+                                        : '请输入当前接口的 API Key'}
                                 />
+                                <div id="agent-key-help" role="status" className="text-xs text-[var(--text-secondary)]">
+                                    {keyDiscarded && <p>接口地址已变更，未保存的 Key 已清空。如需使用，请重新填写。</p>}
+                                    {needsKeyDecision ? (
+                                        <p className="text-[var(--danger)]">接口地址已更换，请填写新 API Key，或勾选清除已存 Key。</p>
+                                    ) : apiKeyHint && !clearApiKey && (
+                                        <p>更换协议、主机或端口时，需填写新 API Key 或清除已存 Key。</p>
+                                    )}
+                                </div>
                             </div>
 
                             {/* 模型名称 + 自动/手动拉取模型列表 */}

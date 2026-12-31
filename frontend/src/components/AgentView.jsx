@@ -1714,8 +1714,8 @@ const AgentView = ({
             >
                 <ShieldCheck size={15} className="text-[var(--primary)] shrink-0" />
                 <span>
-                    隐私保护已启用：密码、2FA 密钥、短信接码地址、银行卡号/CVV、OAuth 令牌、SSH 私钥/口令及 Cloudflare Token
-                    绝不会发送给外部模型；写操作均需人工确认。
+                    助手会排除密码、密钥等专用敏感字段。提问、备注、标签和自定义提示等内容可能发送给模型，请勿填写敏感信息。
+                    写入业务数据需你确认。启用长期记忆后，助手可自动更新记忆。
                 </span>
             </div>
 

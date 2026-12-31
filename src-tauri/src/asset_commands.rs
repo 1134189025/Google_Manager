@@ -838,16 +838,6 @@ pub fn save_agent_settings(
     agent::save_agent_settings(&conn, &settings)
 }
 
-fn urls_share_origin(a: &str, b: &str) -> bool {
-    let Ok(ua) = url::Url::parse(a.trim()) else {
-        return false;
-    };
-    let Ok(ub) = url::Url::parse(b.trim()) else {
-        return false;
-    };
-    ua.origin().is_tuple() && ua.origin() == ub.origin()
-}
-
 /// 解析测试连接 / 拉取模型时最终使用的 API Key：
 /// - 入参为 `Some(raw)`（含前端勾选「清除密钥」时显式传入的 `Some("")`）时直接使用，绝不回退已保存密钥；
 /// - 入参为 `None` 时，仅当目标 URL 与已保存 URL 同源（scheme + host + port 一致）才回退复用 `saved_key`。
@@ -860,7 +850,7 @@ fn resolve_effective_agent_api_key(
     match api_key {
         Some(raw) => raw.trim().to_string(),
         None => {
-            if urls_share_origin(effective_url, saved_url) {
+            if agent::urls_share_origin(effective_url, saved_url) {
                 saved_key.trim().to_string()
             } else {
                 String::new()
