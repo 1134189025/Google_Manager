@@ -172,11 +172,17 @@ pub(crate) fn persist_antigravity_probe(
         updated_tokens,
         outcome.usage.as_ref().map_err(String::as_str),
     )?;
-    if saved.is_none() {
-        if !assets_db::verify_account_email_unchanged(&tx, account_id, expected_email)? {
+    let warning = match saved {
+        assets_db::AiUsageWrite::AuthorizationChanged => Some(WARN_INHERITED_AUTH_CHANGED),
+        assets_db::AiUsageWrite::Stale => Some("已跳过过期或重复的订阅检测结果"),
+        assets_db::AiUsageWrite::Applied(_) => None,
+    };
+    if let Some(warning) = warning {
+        tx.commit().map_err(|e| e.to_string())?;
+        if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
             return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
         }
-        return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
+        return Ok(Some(warning.to_string()));
     }
     let result = persist_antigravity_probe_if_consistent(
         &tx,
@@ -232,6 +238,11 @@ fn persist_antigravity_probe_if_consistent(
     };
 
     let patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
+    if inherited_sub_id.is_some()
+        && !assets_db::newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)?
+    {
+        return Ok(Some("已跳过过期或重复的账号检测结果".to_string()));
+    }
     let err_opt = outcome.usage.as_ref().err().map(String::as_str);
     let _ = assets_db::save_account_antigravity_result(
         conn,

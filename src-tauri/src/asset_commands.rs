@@ -566,17 +566,23 @@ pub async fn refresh_ai_subscription_quota(
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let Some(updated_sub) = assets_db::save_ai_usage_result_if_token_unchanged(
+        let updated_sub = match assets_db::save_ai_usage_result_if_token_unchanged(
             &tx,
             &origin,
             &provider,
             &start,
             &updated_tokens,
             outcome.usage.as_ref().map_err(String::as_str),
-        )?
-        else {
-            log::info!("AI 订阅授权在刷新期间已变更，已放弃旧结果 (sub_id={})", id);
-            return assets_db::get_ai_subscription_by_id(&tx, id);
+        )? {
+            assets_db::AiUsageWrite::Applied(sub) => sub,
+            assets_db::AiUsageWrite::Stale => {
+                tx.commit().map_err(|e| e.to_string())?;
+                return assets_db::get_ai_subscription_by_id(&conn, id);
+            }
+            assets_db::AiUsageWrite::AuthorizationChanged => {
+                log::info!("AI 订阅授权在刷新期间已变更，已放弃旧结果 (sub_id={})", id);
+                return assets_db::get_ai_subscription_by_id(&tx, id);
+            }
         };
         // 双向联动：将识别出的四档权益与反重力健康状态自动回写关联的谷歌账号
         if let Err(e) = assets_db::sync_account_probe_from_ai_subscription(
@@ -606,11 +612,15 @@ pub async fn refresh_ai_subscription_quota(
         usage_res.as_ref().map_err(String::as_str),
     )?;
     match saved {
-        Some(updated_sub) => {
+        assets_db::AiUsageWrite::Applied(updated_sub) => {
             tx.commit().map_err(|e| e.to_string())?;
             Ok(updated_sub)
         }
-        None => {
+        assets_db::AiUsageWrite::Stale => {
+            tx.commit().map_err(|e| e.to_string())?;
+            assets_db::get_ai_subscription_by_id(&conn, id)
+        }
+        assets_db::AiUsageWrite::AuthorizationChanged => {
             log::info!("AI 订阅授权在刷新期间已变更，已放弃旧结果 (sub_id={})", id);
             assets_db::get_ai_subscription_by_id(&tx, id)
         }
