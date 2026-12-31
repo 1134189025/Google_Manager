@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     Terminal as TerminalIcon,
     Plus,
@@ -18,6 +18,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { listen } from '@tauri-apps/api/event';
 import api from '../services/api';
+import { getAdapter } from '../services/adapters/index.ts';
+import { renderInBody } from '../utils/portal';
 import { parseHostKeyMismatch } from './ServersView';
 import { EmptyState, FluentIcon, GlassCapsule, PageToolbar } from './glass';
 
@@ -64,6 +66,108 @@ function getTerminalTheme(darkMode) {
           };
 }
 
+// 每次挂载独占监听器。只在有未返回的 open 时暂存未知 UUID 的事件。
+const MAX_EARLY_SESSIONS = 64;
+const MAX_EARLY_CHARS = 256 * 1024;
+
+function createSessionRouter(controls, patchTab, removeTab) {
+    const attempts = new Map();
+    const opening = new Set();
+    const early = new Map();
+    const subscriptions = new Map();
+    let disposed = false;
+    let overflow = false;
+
+    function receive({ payload }, closed) {
+        const sid = payload?.session_id ?? payload?.sessionId;
+        if (disposed || !sid) return;
+        const reason = closed ? (payload.reason || '远程连接已关闭').slice(0, 512) : '';
+        const data = payload.data || '';
+        for (const attempt of attempts.values()) {
+            if (attempt.sid !== sid && attempt.endedSid !== sid) continue;
+            if (attempt.cancelled) {
+                if (closed) remove(attempt);
+                return;
+            }
+            if (closed) {
+                attempt.release();
+                attempt.endedSid = null;
+                attempt.sid = null;
+                attempt.busy = false;
+                patchTab(attempt.tabId, { sessionId: null, status: 'closed', error: reason });
+            } else {
+                controls.get(attempt.tabId)?.writeOutput(data);
+            }
+            return;
+        }
+        if (!opening.size) return;
+        let pending = early.get(sid);
+        if (!pending) {
+            if (early.size >= MAX_EARLY_SESSIONS) {
+                overflow = true;
+                return;
+            }
+            pending = { text: '', reason: '', truncated: false };
+            early.set(sid, pending);
+        }
+        if (closed) pending.reason = reason;
+        else if (!pending.truncated && !pending.reason) {
+            const space = MAX_EARLY_CHARS - pending.text.length;
+            pending.text += data.slice(0, space);
+            pending.truncated = data.length > space;
+        }
+    }
+
+    function subscribe(name) {
+        if (!subscriptions.has(name)) {
+            const ready = listen(name, event => receive(event, name === 'ssh-closed'))
+                .catch(error => {
+                    subscriptions.delete(name);
+                    throw error;
+                });
+            subscriptions.set(name, ready);
+        }
+        return subscriptions.get(name);
+    }
+
+    function finishOpening(attempt) {
+        opening.delete(attempt);
+        if (!opening.size) {
+            early.clear();
+            overflow = false;
+        }
+    }
+
+    function forget(attempt) {
+        attempts.delete(attempt.tabId);
+        finishOpening(attempt);
+        attempt.release();
+        attempt.resume?.();
+    }
+
+    function remove(attempt) {
+        if (attempts.get(attempt.tabId) !== attempt) return;
+        forget(attempt);
+        removeTab(attempt.tabId, Array.from(attempts.keys()).pop() ?? null);
+    }
+
+    return {
+        attempts, opening, early, forget, remove, finishOpening,
+        isCurrent: attempt => attempts.get(attempt.tabId) === attempt,
+        ready: () => Promise.all([subscribe('ssh-output'), subscribe('ssh-closed')]),
+        lostEvents: () => overflow,
+        dispose() {
+            disposed = true;
+            for (const attempt of attempts.values()) forget(attempt);
+            for (const ready of subscriptions.values()) {
+                ready.then(unlisten => unlisten(), () => {}).catch(() => {
+                    console.warn('卸载 SSH 事件监听失败');
+                });
+            }
+        },
+    };
+}
+
 const TerminalPane = ({
     tab,
     isActive,
@@ -71,18 +175,15 @@ const TerminalPane = ({
     fontSize,
     darkMode,
     registerControls,
+    getWritableSession,
     onRetry,
+    onRetryClose,
     onResetFingerprint,
 }) => {
     const containerRef = useRef(null);
     const termRef = useRef(null);
     const fitRef = useRef(null);
-    const sessionIdRef = useRef(tab.sessionId);
     const [fpInput, setFpInput] = useState('');
-
-    useEffect(() => {
-        sessionIdRef.current = tab.sessionId;
-    }, [tab.sessionId]);
 
     useEffect(() => {
         const el = containerRef.current;
@@ -105,7 +206,7 @@ const TerminalPane = ({
         }
 
         const dataDisposable = term.onData((data) => {
-            const sid = sessionIdRef.current;
+            const sid = getWritableSession(tab.tabId);
             if (sid) {
                 api.sshWriteSession?.(sid, data);
             }
@@ -121,7 +222,7 @@ const TerminalPane = ({
             fitAndResize: () => {
                 try {
                     fitAddon.fit();
-                    const sid = sessionIdRef.current;
+                    const sid = getWritableSession(tab.tabId);
                     if (sid && term.cols > 0 && term.rows > 0) {
                         api.sshResizeSession?.(sid, term.cols, term.rows);
                     }
@@ -138,7 +239,7 @@ const TerminalPane = ({
                 if (!el.offsetParent && el.clientWidth === 0) return;
                 try {
                     fitAddon.fit();
-                    const sid = sessionIdRef.current;
+                    const sid = getWritableSession(tab.tabId);
                     if (sid && term.cols > 0 && term.rows > 0) {
                         api.sshResizeSession?.(sid, term.cols, term.rows);
                     }
@@ -248,6 +349,11 @@ const TerminalPane = ({
                                     ? `正在连接 ${tab.username || 'root'}@${tab.host}:${tab.port}...`
                                     : tab.error || '连接已断开'}
                             </span>
+                            {tab.status === 'cleanup' && (
+                                <button type="button" className="gm-btn gm-btn-primary text-xs py-1 px-2.5" onClick={() => onRetryClose(tab)}>
+                                    重试关闭
+                                </button>
+                            )}
                             {(tab.status === 'closed' || tab.status === 'error') && (
                                 <button
                                     type="button"
@@ -260,21 +366,26 @@ const TerminalPane = ({
                             )}
                         </div>
                     )}
-                    <div
-                        ref={containerRef}
-                        className="flex-1 w-full p-2"
-                        data-testid={`xterm-container-${tab.tabId}`}
-                    />
                 </>
             )}
+            <div
+                ref={containerRef}
+                hidden={Boolean(tab.mismatch)}
+                className="flex-1 w-full p-2"
+                data-testid={`xterm-container-${tab.tabId}`}
+            />
         </div>
     );
 };
+
+const alwaysCurrent = () => true;
 
 const TerminalView = ({
     servers = [],
     darkMode = true,
     isActiveView = true,
+    isCurrent = alwaysCurrent,
+    settingsOpen = false,
     pendingOpenServer = null,
     onConsumePendingOpen,
     onNotify,
@@ -286,110 +397,238 @@ const TerminalView = ({
     const [snippetsOpen, setSnippetsOpen] = useState(true);
     const [focusMode, setFocusMode] = useState(false);
     const [pickerOpen, setPickerOpen] = useState(false);
+    const pickerAnchor = useRef(null);
+    const pickerPanel = useRef(null);
+    const showPicker = pickerOpen && isActiveView && !settingsOpen;
+
+    useLayoutEffect(() => {
+        if (!showPicker) {
+            setPickerOpen(false);
+            return;
+        }
+        const anchor = pickerAnchor.current;
+        const panel = pickerPanel.current;
+        const position = () => {
+            const rect = anchor.getBoundingClientRect();
+            const below = window.innerHeight - rect.bottom - 12;
+            const above = rect.top - 12;
+            const up = below < 200 && above > below;
+            Object.assign(panel.style, {
+                left: `${Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8))}px`,
+                top: up ? 'auto' : `${rect.bottom + 4}px`,
+                bottom: up ? `${window.innerHeight - rect.top + 4}px` : 'auto',
+                maxHeight: `${Math.max(0, up ? above : below)}px`,
+            });
+        };
+        const dismissOutside = event => {
+            if (!anchor.contains(event.target) && !panel.contains(event.target)) setPickerOpen(false);
+        };
+        const onKey = event => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                setPickerOpen(false);
+                anchor.focus();
+            } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                const buttons = Array.from(panel.querySelectorAll('button'));
+                if (!buttons.length) return;
+                event.preventDefault();
+                const index = buttons.indexOf(document.activeElement);
+                const delta = event.key === 'ArrowDown' ? 1 : -1;
+                buttons[(index + delta + buttons.length) % buttons.length].focus();
+            }
+        };
+        position();
+        (panel.querySelector('button') || panel).focus({ preventScroll: true });
+        window.addEventListener('resize', position);
+        window.addEventListener('scroll', position, true);
+        document.addEventListener('pointerdown', dismissOutside, true);
+        document.addEventListener('focusin', dismissOutside, true);
+        document.addEventListener('keydown', onKey, true);
+        return () => {
+            window.removeEventListener('resize', position);
+            window.removeEventListener('scroll', position, true);
+            document.removeEventListener('pointerdown', dismissOutside, true);
+            document.removeEventListener('focusin', dismissOutside, true);
+            document.removeEventListener('keydown', onKey, true);
+        };
+    }, [showPicker]);
 
     const controlsMapRef = useRef(new Map());
-    const tabsRef = useRef([]);
+    const routerRef = useRef(null);
     const tabSeqRef = useRef(0);
+    const consumedSeqRef = useRef(null);
+    const notifyRef = useRef(onNotify);
+    useLayoutEffect(() => { notifyRef.current = onNotify; }, [onNotify]);
 
-    useEffect(() => {
-        tabsRef.current = tabs;
-    }, [tabs]);
+    const patchTab = useCallback((tabId, patch) => {
+        setTabs(prev => prev.map(t => t.tabId === tabId ? { ...t, ...patch } : t));
+    }, []);
+
+    const closeSession = useCallback(async sid => {
+        try {
+            const result = await api.sshCloseSession(sid);
+            if (result?.success) return true;
+        } catch {
+            // IPC 拒绝与业务失败走同一提示，不记录会话内容。
+        }
+        notifyRef.current?.('SSH 会话关闭失败，连接可能仍在运行', 'error');
+        return false;
+    }, []);
+
+    useLayoutEffect(() => {
+        const router = createSessionRouter(controlsMapRef.current, patchTab, (tabId, fallback) => {
+            setActiveTabId(current => current === tabId ? fallback : current);
+            setTabs(prev => prev.filter(t => t.tabId !== tabId));
+        });
+        routerRef.current = router;
+        return () => {
+            routerRef.current = null;
+            for (const attempt of router.attempts.values()) {
+                if (attempt.sid && !attempt.closing) void closeSession(attempt.sid);
+            }
+            router.dispose();
+        };
+    }, [closeSession, patchTab]);
 
     const registerControls = useCallback((tabId, controls) => {
         if (controls) {
             controlsMapRef.current.set(tabId, controls);
+            routerRef.current?.attempts.get(tabId)?.resume?.();
         } else {
             controlsMapRef.current.delete(tabId);
         }
     }, []);
 
-    // 监听来自 Rust 后端的 ssh-output 与 ssh-closed 事件
-    useEffect(() => {
-        let disposed = false;
-        let unlistenOut = null;
-        let unlistenClosed = null;
-
-        const subscribe = async () => {
-            try {
-                unlistenOut = await listen('ssh-output', (event) => {
-                    if (disposed || !event?.payload) return;
-                    const payload = event.payload;
-                    const sid = payload.session_id ?? payload.sessionId;
-                    const data = payload.data ?? '';
-                    const tab = tabsRef.current.find(t => t.sessionId === sid);
-                    if (tab) {
-                        controlsMapRef.current.get(tab.tabId)?.writeOutput(data);
-                    }
-                });
-                unlistenClosed = await listen('ssh-closed', (event) => {
-                    if (disposed || !event?.payload) return;
-                    const payload = event.payload;
-                    const sid = payload.session_id ?? payload.sessionId;
-                    const reason = payload.reason || '远程连接已关闭';
-                    setTabs(prev =>
-                        prev.map(t =>
-                            t.sessionId === sid ? { ...t, status: 'closed', error: reason } : t,
-                        ),
-                    );
-                });
-            } catch {
-                // 非 Tauri 环境静默忽略
-            }
-        };
-        subscribe();
-
-        return () => {
-            disposed = true;
-            if (typeof unlistenOut === 'function') unlistenOut();
-            if (typeof unlistenClosed === 'function') unlistenClosed();
-        };
+    const getWritableSession = useCallback(tabId => {
+        const attempt = routerRef.current?.attempts.get(tabId);
+        return attempt && !attempt.cancelled && !attempt.busy ? attempt.sid : null;
     }, []);
 
+    // 在途打开取消后保留只读标签，直到精确的 UUID 已关闭，或收到该会话自然断开的事件。
+    const closeAttempt = useCallback(async (router, attempt) => {
+        if (!router.isCurrent(attempt) || attempt.closing) return;
+        attempt.cancelled = true;
+        patchTab(attempt.tabId, { sessionId: null, mismatch: null, status: 'closing', error: '正在关闭 SSH 连接…' });
+        if (router.opening.has(attempt)) return;
+        if (!attempt.sid) {
+            router.remove(attempt);
+            return;
+        }
+        attempt.closing = true;
+        const closed = await closeSession(attempt.sid);
+        if (!router.isCurrent(attempt)) return;
+        if (closed) {
+            router.remove(attempt);
+        } else {
+            attempt.closing = false;
+            patchTab(attempt.tabId, { status: 'cleanup', error: 'SSH 连接关闭失败，请重试关闭' });
+        }
+    }, [closeSession, patchTab]);
+
     const connectTab = useCallback(
-        async (tabId, server) => {
-            const dims = controlsMapRef.current.get(tabId)?.getDimensions() || { cols: 100, rows: 30 };
-            setTabs(prev =>
-                prev.map(t =>
-                    t.tabId === tabId
-                        ? { ...t, status: 'connecting', error: '', mismatch: null }
-                        : t,
-                ),
-            );
-            const res = await api.sshOpenSession(server.id, dims.cols, dims.rows);
-            if (res.success && res.data) {
-                const sid = res.data.sessionId;
-                setTabs(prev =>
-                    prev.map(t =>
-                        t.tabId === tabId
-                            ? { ...t, sessionId: sid, status: 'open', error: '', mismatch: null }
-                            : t,
-                    ),
-                );
-                controlsMapRef.current.get(tabId)?.focus();
+        async (tabId, server, previous = null) => {
+            const router = routerRef.current;
+            if (!router || !isCurrent()) return;
+            if (previous && (!router.isCurrent(previous) || previous.busy || previous.cancelled || previous.sid)) return;
+            let release;
+            try {
+                release = getAdapter().beginTerminalActivity();
+            } catch {
+                if (!previous) {
+                    setTabs(prev => prev.filter(t => t.tabId !== tabId));
+                    const fallback = Array.from(router.attempts.keys()).pop() ?? null;
+                    setActiveTabId(current => current === tabId ? fallback : current);
+                }
+                notifyRef.current?.('正在恢复备份，请刷新服务器后重试', 'error');
                 return;
             }
-            const mismatch = parseHostKeyMismatch(res.message);
-            setTabs(prev =>
-                prev.map(t =>
-                    t.tabId === tabId
-                        ? {
-                              ...t,
-                              sessionId: null,
-                              status: 'error',
-                              error: res.message || '连接 SSH 失败',
-                              mismatch,
-                          }
-                        : t,
-                ),
-            );
-            onNotify?.(mismatch ? 'SSH 主机指纹已变更' : res.message || '连接 SSH 失败', 'error');
+            if (previous) router.forget(previous);
+            const attempt = { tabId, token: Symbol(), sid: null, busy: true, release };
+            router.attempts.set(tabId, attempt);
+            patchTab(tabId, { token: attempt.token, sessionId: null, status: 'connecting', error: '', mismatch: null });
+
+            const fail = (message) => {
+                if (!router.isCurrent(attempt)) return;
+                attempt.release();
+                attempt.busy = false;
+                const mismatch = parseHostKeyMismatch(message);
+                patchTab(tabId, { status: 'error', error: message, mismatch });
+                notifyRef.current?.(mismatch ? 'SSH 主机指纹已变更' : message, 'error');
+            };
+            try {
+                await router.ready();
+            } catch {
+                fail('无法监听 SSH 事件，请重新连接');
+                return;
+            }
+            if (!router.isCurrent(attempt)) return;
+            // 先等 xterm 挂载，再允许后端启动；不用 React 提交的 sessionId 路由事件。
+            if (!controlsMapRef.current.has(tabId)) {
+                await new Promise(resolve => { attempt.resume = resolve; });
+                delete attempt.resume;
+                if (!router.isCurrent(attempt)) return;
+            }
+            const controls = controlsMapRef.current.get(tabId);
+            const { cols, rows } = controls.getDimensions();
+            router.opening.add(attempt);
+            let res;
+            try {
+                res = await api.sshOpenSession(server.id, cols, rows);
+            } catch {
+                res = { success: false, message: '连接 SSH 失败' };
+            }
+            const sid = res.success && res.data?.sessionId;
+            const pending = router.early.get(sid);
+            const lost = !pending && router.lostEvents();
+            router.early.delete(sid);
+            router.finishOpening(attempt);
+            if (!router.isCurrent(attempt)) {
+                if (sid) await closeSession(sid);
+                return;
+            }
+            if (attempt.cancelled) {
+                if (!sid || pending?.reason) router.remove(attempt);
+                else {
+                    attempt.sid = sid;
+                    await closeAttempt(router, attempt);
+                }
+                return;
+            }
+            if (!sid) {
+                fail(res.message || '连接 SSH 失败');
+                return;
+            }
+            if (pending?.text) controls.writeOutput(pending.text);
+            if (pending?.truncated || lost) notifyRef.current?.('SSH 首屏输出超过缓存上限，内容可能不完整', 'error');
+            if (pending?.reason) {
+                attempt.release();
+                attempt.busy = false;
+                patchTab(tabId, { status: 'closed', error: pending.reason });
+                return;
+            }
+            attempt.sid = sid;
+            // 后端先移除会话，再等待 disconnect 并发送 closed。只核对一次，期间仍接收输出。
+            const sessions = await api.sshListSessions?.();
+            if (!router.isCurrent(attempt) || attempt.cancelled || !attempt.sid) return;
+            attempt.busy = false;
+            if (sessions?.success && !sessions.data.some(item => item.sessionId === sid)) {
+                attempt.release();
+                // 只保留尾部事件的路由，不再允许输入。重试会整体替换这条记录。
+                attempt.endedSid = sid;
+                attempt.sid = null;
+                patchTab(tabId, { status: 'closed', error: '远程连接已关闭' });
+                return;
+            }
+            patchTab(tabId, { sessionId: sid, status: 'open' });
+            controls.focus();
         },
-        [onNotify],
+        [closeAttempt, closeSession, patchTab, isCurrent],
     );
 
     const openServerTab = useCallback(
         (server) => {
-            if (!server) return;
+            if (!server || !isCurrent() || !routerRef.current) return;
             tabSeqRef.current += 1;
             const tabId = `ssh-tab-${tabSeqRef.current}`;
             const newTab = {
@@ -409,36 +648,31 @@ const TerminalView = ({
             setPickerOpen(false);
             connectTab(tabId, server);
         },
-        [connectTab],
+        [connectTab, isCurrent],
     );
 
     // 处理从「服务器台账 -> 打开终端」跳转过来的目标服务器
     useEffect(() => {
-        if (!pendingOpenServer?.seq) return;
-        const target =
-            pendingOpenServer.server ||
-            servers.find(s => s.id === pendingOpenServer.serverId);
-        if (target) {
+        const seq = pendingOpenServer?.seq;
+        if (!seq || consumedSeqRef.current === seq) return;
+        const target = pendingOpenServer.server || servers.find(s => s.id === pendingOpenServer.serverId);
+        if (!target) return;
+        // StrictMode 首次模拟卸载时撤销尚未消费的指令。
+        let cancelled = false;
+        queueMicrotask(() => {
+            if (cancelled || !routerRef.current || consumedSeqRef.current === seq) return;
+            consumedSeqRef.current = seq;
             openServerTab(target);
-        }
-        onConsumePendingOpen?.(pendingOpenServer.seq);
+            onConsumePendingOpen?.(seq);
+        });
+        return () => { cancelled = true; };
     }, [pendingOpenServer, servers, openServerTab, onConsumePendingOpen]);
 
-    const closeTab = useCallback(
-        async (tab) => {
-            if (tab.sessionId) {
-                await api.sshCloseSession?.(tab.sessionId);
-            }
-            setTabs(prev => {
-                const next = prev.filter(t => t.tabId !== tab.tabId);
-                if (activeTabId === tab.tabId) {
-                    setActiveTabId(next.length > 0 ? next[next.length - 1].tabId : null);
-                }
-                return next;
-            });
-        },
-        [activeTabId],
-    );
+    const closeTab = useCallback(tab => {
+        const router = routerRef.current;
+        const attempt = router?.attempts.get(tab.tabId);
+        if (attempt && attempt.token === tab.token) void closeAttempt(router, attempt);
+    }, [closeAttempt]);
 
     const activeTab = useMemo(
         () => tabs.find(t => t.tabId === activeTabId) || null,
@@ -458,7 +692,7 @@ const TerminalView = ({
     };
 
     const handleInsertSnippet = async (snippet) => {
-        if (!activeTab?.sessionId || activeTab.status !== 'open') {
+        if (!activeTab?.sessionId || activeTab.status !== 'open' || getWritableSession(activeTab.tabId) !== activeTab.sessionId) {
             onNotify?.('当前没有已连接的终端会话', 'error');
             return;
         }
@@ -468,18 +702,19 @@ const TerminalView = ({
     };
 
     const handleRetryTab = (tab) => {
-        const srv = servers.find(s => s.id === tab.serverId) || {
-            id: tab.serverId,
-            name: tab.serverName,
-            host: tab.host,
-            port: tab.port,
-            username: tab.username,
-        };
-        connectTab(tab.tabId, srv);
+        const previous = routerRef.current?.attempts.get(tab.tabId);
+        if (!previous || previous.token !== tab.token) return;
+        connectTab(tab.tabId, { id: tab.serverId }, previous);
     };
 
     const handleResetFingerprintAndRetry = async (tab) => {
+        const router = routerRef.current;
+        const attempt = router?.attempts.get(tab.tabId);
+        if (!isCurrent() || !attempt || attempt.token !== tab.token || attempt.busy || !tab.mismatch) return;
+        attempt.busy = true;
         const res = await api.resetServerHostFingerprint(tab.serverId);
+        if (!router.isCurrent(attempt)) return;
+        attempt.busy = false;
         if (!res.success) {
             onNotify?.(res.message || '重置主机指纹失败', 'error');
             return;
@@ -567,7 +802,7 @@ const TerminalView = ({
             >
                 {/* 顶部标签栏 */}
                 <div className="gm-card px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 overflow-x-auto">
+                    <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 max-w-full whitespace-nowrap">
                         <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] pr-2">
                             <FluentIcon name="terminal" size={16} style={{ color: 'var(--accent)' }} />
                             <span>会话标签</span>
@@ -597,7 +832,7 @@ const TerminalView = ({
                                                         : 'var(--danger)',
                                         }}
                                     />
-                                    <span>{tab.serverName}</span>
+                                    <span>{tab.serverName}{tab.status === 'cleanup' ? '（待清理）' : tab.status === 'closing' ? '（关闭中）' : ''}</span>
                                 </button>
                                 <button
                                     type="button"
@@ -614,13 +849,21 @@ const TerminalView = ({
                                 type="button"
                                 className="btn"
                                 style={{ height: 28, padding: '0 10px', fontSize: '12px' }}
+                                ref={pickerAnchor}
+                                aria-expanded={showPicker}
                                 onClick={() => setPickerOpen(v => !v)}
                             >
                                 <Plus size={13} />
                                 <span>新建连接</span>
                             </button>
-                            {pickerOpen && (
-                                <div className="gm-panel glass absolute left-0 top-full mt-1 w-64 p-2 z-30 space-y-1" data-lens="panel">
+                            {showPicker && renderInBody(
+                                <div
+                                    ref={pickerPanel}
+                                    tabIndex={-1}
+                                    className="gm-panel glass w-64 p-2 space-y-1"
+                                    style={{ position: 'fixed', zIndex: 55, maxWidth: 'calc(100vw - 16px)', overflowY: 'auto', overscrollBehavior: 'contain' }}
+                                    data-lens="panel"
+                                >
                                     {servers.length === 0 ? (
                                         <div className="p-2 text-xs text-[var(--text-secondary)] space-y-2">
                                             <div>暂无可用服务器</div>
@@ -642,13 +885,14 @@ const TerminalView = ({
                                             <button
                                                 key={srv.id}
                                                 type="button"
+                                                title={`${srv.name} · ${srv.host}`}
                                                 className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs flex items-center justify-between gap-2"
                                                 onClick={() => openServerTab(srv)}
                                             >
                                                 <span className="truncate font-medium text-[var(--text-primary)]">
                                                     {srv.name}
                                                 </span>
-                                                <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                                                <span className="font-mono text-[10px] text-[var(--text-muted)] max-w-[55%] truncate shrink-0">
                                                     {srv.host}
                                                 </span>
                                             </button>
@@ -729,6 +973,8 @@ const TerminalView = ({
                                 fontSize={fontSize}
                                 darkMode={darkMode}
                                 registerControls={registerControls}
+                                getWritableSession={getWritableSession}
+                                onRetryClose={closeTab}
                                 onRetry={handleRetryTab}
                                 onResetFingerprint={handleResetFingerprintAndRetry}
                             />

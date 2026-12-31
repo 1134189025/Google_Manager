@@ -172,10 +172,18 @@ pub fn list_backups(_db: State<Database>) -> Result<AccountSnapshot<Vec<BackupIn
 pub fn restore_backup(
     db: State<Database>,
     mgr: State<crate::automation::BrowserAutomationManager>,
+    ssh: State<crate::ssh_client::SshSessionManager>,
     generation: u64,
     backup_name: String,
 ) -> Result<(), String> {
-    let mut current = GENERATION.try_write().map_err(|_| "账号操作进行中，请稍后再恢复备份".to_string())?;
+    let mut current = match GENERATION.try_write() {
+        Ok(guard) => guard,
+        Err(_) => {
+            ssh.ensure_restore_idle()?;
+            return Err("账号操作进行中，请稍后再恢复备份".to_string());
+        }
+    };
+    ssh.ensure_restore_idle()?;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     if *current != generation {
         return Err("备份已恢复过，请先刷新账号数据".to_string());

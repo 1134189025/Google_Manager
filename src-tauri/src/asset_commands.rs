@@ -725,11 +725,18 @@ pub async fn ssh_open_session(
     cols: Option<u32>,
     rows: Option<u32>,
 ) -> Result<SshSessionInfo, String> {
+    // 仅持有非阻塞代际读许可；服务器快照和指纹写回各自短暂取得数据库锁。
+    let _permit = crate::commands::generation()?;
     let server = load_server_snapshot(&db, server_id)?;
     let (info, pinned) = ssh
         .open_session(app, &server, cols.unwrap_or(100), rows.unwrap_or(30))
         .await?;
-    persist_pinned_fingerprint(&db, server_id, pinned)?;
+    if let Err(error) = persist_pinned_fingerprint(&db, server_id, pinned) {
+        if ssh.close_session(&info.session_id).await.is_err() {
+            eprintln!("保存主机指纹失败后未能关闭 SSH 会话");
+        }
+        return Err(error);
+    }
     Ok(info)
 }
 
