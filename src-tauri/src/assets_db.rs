@@ -4498,7 +4498,7 @@ pub fn save_account_browser_login_status(
     checked_at: &str,
 ) -> Result<AccountProbeView, String> {
     ensure_account_probe_row(conn, account_id)?;
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE account_probes
          SET browser_login_status = ?1,
              browser_login_checked_at = ?2,
@@ -4506,8 +4506,14 @@ pub fn save_account_browser_login_status(
          WHERE account_id = ?3",
         params![status, checked_at, account_id],
     )
-    .map_err(|e| e.to_string())?;
-    get_account_probe_by_id(conn, account_id)
+    .map_err(|_| "登录状态写入失败")?;
+    let actual = get_account_probe_by_id(conn, account_id)?;
+    if changed != 1 || actual.browser_login_status.as_deref() != Some(status)
+        || actual.browser_login_checked_at.as_deref() != Some(checked_at)
+    {
+        return Err("登录状态未按预期保存".into());
+    }
+    Ok(actual)
 }
 
 pub fn save_account_membership_result(
@@ -4694,8 +4700,20 @@ pub fn save_account_appeal_result(
     account_id: i64,
     patch: &AccountAppealPatch,
 ) -> Result<AccountProbeView, String> {
+    // 在同一短事务内先辨认应保留的强回执。其余写入即使字段相同也不能接受零行。
+    let rank = |outcome: Option<&str>| match outcome {
+        Some("approved" | "not_banned") => 4,
+        Some("submitted") => 3,
+        Some("family_restricted") => 2,
+        Some("unconfirmed") => 1,
+        _ => 0,
+    };
+    let previous = get_account_probe_by_id(conn, account_id)?;
+    if rank(previous.appeal_outcome.as_deref()) > rank(patch.appeal_outcome.as_deref()) {
+        return Ok(previous);
+    }
     ensure_account_probe_row(conn, account_id)?;
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE account_probes
          SET appeal_outcome = ?1,
              appeal_mode = ?2,
@@ -4718,8 +4736,17 @@ pub fn save_account_appeal_result(
             account_id,
         ],
     )
-    .map_err(|e| e.to_string())?;
-    get_account_probe_by_id(conn, account_id)
+    .map_err(|_| "回执写入失败")?;
+    let actual = get_account_probe_by_id(conn, account_id)?;
+    if changed != 1 || actual.appeal_outcome != patch.appeal_outcome
+        || actual.appeal_mode != patch.appeal_mode
+        || actual.appeal_message != patch.appeal_message
+        || actual.appeal_checked_at.as_deref() != Some(patch.appeal_checked_at.as_str())
+        || actual.last_checked_at != actual.appeal_checked_at
+    {
+        return Err("回执未按预期保存".into());
+    }
+    Ok(actual)
 }
 
 // ─── 账号会话 Cookie 存储 (account_cookies) ────────────────────────
@@ -4845,7 +4872,7 @@ pub fn save_account_cookies(
     let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
     let clean_extracted_at = extracted_at.trim();
 
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO account_cookies (
              account_id, cookies_json, source, source_path, verified_email,
              status, cookie_count, extracted_at, updated_at
@@ -4871,8 +4898,10 @@ pub fn save_account_cookies(
             clean_extracted_at,
         ],
     )
-    .map_err(|e| e.to_string())?;
-
+    .map_err(|_| "本地会话写入失败")?;
+    if changed != 1 {
+        return Err("本地会话未写入，已中止状态更新".into());
+    }
     get_account_cookie_summary(conn, account_id)
 }
 

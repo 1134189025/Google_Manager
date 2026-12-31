@@ -103,14 +103,16 @@ impl CookieSession {
     fn write(
         &self,
         conn: &Connection,
-        action: impl FnOnce(&Connection) -> Result<(), String>,
+        action: impl FnOnce(&Connection, &mut StoredAccountCookies) -> Result<(), String>,
     ) -> Result<bool, String> {
         let mut rev = self.revision.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         if !self.matches(&tx, *rev)? {
             return Ok(false);
         }
-        action(&tx)?;
+        let mut expected = read_record(&tx, self.id)?;
+        action(&tx, &mut expected)?;
+        check_record(&tx, &expected, &self.email)?;
         let next = revision(&tx, self.id)?;
         tx.commit().map_err(|e| e.to_string())?;
         *rev = next;
@@ -127,7 +129,10 @@ impl CookieSession {
             return Err("本地记录已变更".into());
         }
         let result = assets_db::save_account_appeal_result(&tx, self.id, patch)?;
-        tx.commit().map_err(|e| e.to_string())?;
+        if !self.is_current(&tx)? {
+            return Err("保存回执时本地记录已变更".into());
+        }
+        tx.commit().map_err(|_| "本地回执提交失败")?;
         Ok(result)
     }
 
@@ -140,8 +145,8 @@ impl CookieSession {
         if !email.is_some_and(|v| matches_email(v, &self.email)) || self.reloaded {
             return Err("缺少与本地记录一致的身份依据，已中止".into());
         }
-        if !self.write(conn, |tx| {
-            write_status(tx, self.id, "valid", email, at)?;
+        if !self.write(conn, |tx, expected| {
+            write_status(tx, expected, "valid", email, at)?;
             assets_db::save_account_browser_login_status(tx, self.id, "logged_in", at)?;
             Ok(())
         })? {
@@ -160,8 +165,8 @@ impl CookieSession {
         if self.reloaded {
             return Ok(false);
         }
-        self.write(conn, |tx| {
-            write_status(tx, self.id, status, None, at)?;
+        self.write(conn, |tx, expected| {
+            write_status(tx, expected, status, None, at)?;
             if let Some(login) = login {
                 assets_db::save_account_browser_login_status(tx, self.id, login, at)?;
             }
@@ -178,9 +183,11 @@ impl CookieSession {
             return Ok(false);
         }
         let json = serde_json::to_string(&snapshot).map_err(|_| "无法保存本地记录")?;
-        self.write(conn, |tx| {
-            let changed = tx.execute("UPDATE account_cookies SET cookies_json=?1, cookie_count=?2, updated_at=CURRENT_TIMESTAMP WHERE account_id=?3 AND status='valid' AND verified_email=?4 COLLATE NOCASE", params![json, snapshot.len(), self.id, self.email]).map_err(|e| e.to_string())?;
+        self.write(conn, |tx, expected| {
+            let changed = tx.execute("UPDATE account_cookies SET cookies_json=?1, cookie_count=?2, updated_at=CURRENT_TIMESTAMP WHERE account_id=?3 AND status='valid' AND verified_email=?4 COLLATE NOCASE", params![json, snapshot.len(), self.id, self.email]).map_err(|_| "本地会话更新失败")?;
             if changed != 1 { return Err("本地核验状态已变更".into()); }
+            expected.cookies_json = json;
+            expected.cookie_count = snapshot.len() as i64;
             Ok(())
         })
     }
@@ -239,26 +246,67 @@ impl CookieReplacement<'_> {
             status,
             extracted,
         )?;
+        // 先确认整条替换确已生效，不能把旧内容标成新记录的核验状态。
+        let mut expected = read_record(&tx, id)?;
+        if expected.cookies_json != json
+            || expected.cookie_count != self.cookies.len() as i64
+            || expected.source != self.source.trim()
+            || expected.source_path.as_deref() != self.source_path.map(str::trim).filter(|v| !v.is_empty())
+            || expected.verified_email.as_deref() != email.map(str::trim)
+            || expected.status != status
+            || expected.extracted_at.as_deref() != Some(extracted.trim())
+            || expected.last_verified_at.is_some()
+        {
+            return Err("本地会话替换未生效，已中止状态更新".into());
+        }
         if let Some(at) = checked {
-            write_status(&tx, id, status, email, at)?;
+            write_status(&tx, &mut expected, status, email, at)?;
             if email.is_some() {
                 assets_db::save_account_browser_login_status(&tx, id, "logged_in", at)?;
             }
         }
-        tx.commit().map_err(|e| e.to_string())
+        check_record(&tx, &expected, self.email)?;
+        tx.commit().map_err(|_| "本地记录提交失败".into())
     }
+}
+
+fn read_record(conn: &Connection, id: i64) -> Result<StoredAccountCookies, String> {
+    assets_db::get_account_cookies(conn, id)
+        .map_err(|_| "无法回读本地会话")?
+        .ok_or_else(|| "本地会话不存在".into())
+}
+
+// 在最后一次关联写入之后再比对，避免触发器改动前面已写入的内容。
+fn check_record(conn: &Connection, expected: &StoredAccountCookies, email: &str) -> Result<(), String> {
+    let actual = read_record(conn, expected.account_id)?;
+    if actual.cookies_json != expected.cookies_json
+        || actual.cookie_count != expected.cookie_count
+        || actual.source != expected.source
+        || actual.source_path != expected.source_path
+        || actual.extracted_at != expected.extracted_at
+        || actual.verified_email != expected.verified_email
+        || actual.status != expected.status
+        || actual.last_verified_at != expected.last_verified_at
+        || !assets_db::verify_account_email_unchanged(conn, expected.account_id, email)?
+    {
+        return Err("本地会话或关联状态未按预期保存".into());
+    }
+    Ok(())
 }
 
 fn write_status(
     conn: &Connection,
-    id: i64,
+    expected: &mut StoredAccountCookies,
     status: &str,
     email: Option<&str>,
     at: &str,
 ) -> Result<(), String> {
-    let changed = conn.execute("UPDATE account_cookies SET status=?1, verified_email=?2, last_verified_at=?3, updated_at=CURRENT_TIMESTAMP WHERE account_id=?4", params![status,email,at,id]).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE account_cookies SET status=?1, verified_email=?2, last_verified_at=?3, updated_at=CURRENT_TIMESTAMP WHERE account_id=?4", params![status,email,at,expected.account_id]).map_err(|_| "本地核验状态写入失败")?;
     if changed != 1 {
         return Err("未能更新本地核验状态".into());
     }
+    expected.status = status.to_string();
+    expected.verified_email = email.map(str::to_string);
+    expected.last_verified_at = Some(at.to_string());
     Ok(())
 }

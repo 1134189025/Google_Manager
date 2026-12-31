@@ -218,6 +218,23 @@ const APPEAL_MODE_OPTIONS = [
 
 const isProtocolOnlyJobMode = (value) => value === 'protocol_probe' || value === 'protocol_appeal';
 
+// 只认原任务行和同一账号的本地回执，不能把不明确的结果当作未发送。
+function appealReceipt(item, probesById) {
+    if (!['failed', 'skipped', 'cancelled'].includes(item?.status)) return null;
+    const probe = probesById?.[item?.accountId];
+    const outcome = probe?.accountId == null || probe.accountId === item?.accountId
+        ? probe?.appealOutcome : null;
+    const codes = [item?.step, outcome].map(value => String(value || '').trim().toLowerCase());
+    if (codes.includes('unconfirmed')) return 'unconfirmed';
+    return codes.find(code => ['submitted', 'approved', 'not_banned'].includes(code)) || null;
+}
+
+function appealReportKey(job, probesById) {
+    if (job?.mode !== 'protocol_appeal' || !Array.isArray(job.items)) return null;
+    return JSON.stringify(job.items.map(item => [item?.accountId, item?.status, item?.step,
+        appealReceipt(item, probesById), probesById?.[item?.accountId]?.appealOutcome]));
+}
+
 const DEFAULT_PROTOCOL_CONCURRENCY = 6;
 
 const QUEUE_FILTERS = [
@@ -986,6 +1003,21 @@ const AutomationCenterModal = ({
         circuitBreakerThreshold,
     ]);
 
+    // 报告打开期间锁定原名单依据。回执晚到时拒绝旧操作，重新打开后再核对。
+    const appealKey = isOpen && hasFinishedJob ? appealReportKey(job, probesById) : null;
+    const [appealLock, setAppealLock] = useState(null);
+    const latestAppeal = useRef(null);
+    latestAppeal.current = { job, probesById, appealKey, appealLock };
+    useEffect(() => {
+        setAppealLock(previous => {
+            if (appealKey == null) return null;
+            if (previous && previous.jobId === job.jobId && previous.openSeq === openSeq) {
+                return previous.key === appealKey || previous.invalid ? previous : { ...previous, invalid: true };
+            }
+            return { jobId: job.jobId, openSeq, key: appealKey };
+        });
+    }, [appealKey, job?.jobId, openSeq]);
+
     const rerunGuard = useMemo(() => {
         const targets = [];
         const guard = { jobId: job?.jobId, targets };
@@ -996,6 +1028,7 @@ const AutomationCenterModal = ({
         for (const it of job.items) {
             const id = it?.accountId;
             const st = it?.status;
+            if (job.mode === 'protocol_appeal' && appealReceipt(it, probesById)) continue;
             const probeStatus = includeProbeError ? probesById?.[id]?.antigravityStatus : null;
             if (
                 st === 'failed'
@@ -1198,6 +1231,17 @@ const AutomationCenterModal = ({
         if (scopeWarning) return scopeWarning;
         if (!hasFinishedJob || typeof guard.jobId !== 'string' || !guard.jobId.trim()
             || guard.jobId !== job.jobId || !Array.isArray(job.items)) return '原报告已失效，请发起新任务';
+        if (job.mode === 'protocol_appeal') {
+            const latest = latestAppeal.current;
+            if (!appealLock || appealLock.invalid || latest.appealLock !== appealLock
+                || appealLock.jobId !== guard.jobId || appealLock.openSeq !== openSeq
+                || appealLock.key !== appealKey || latest.job?.jobId !== guard.jobId
+                || latest.appealKey !== appealKey || appealReportKey(latest.job, latest.probesById) !== appealKey
+                || ids.length !== failedOrCancelledIds.length || ids.some((id, i) => id !== failedOrCancelledIds[i])
+                || ids.some(id => latest.probesById?.[id]?.accountId != null && latest.probesById[id].accountId !== id)) {
+                return '申诉记录已变化，请重新打开任务中心核对回执';
+            }
+        }
         const emailKey = value => typeof value === 'string'
             ? value.trim().replace(/[A-Z]/g, ch => ch.toLowerCase()) : '';
         const original = new Map(job.items.map(item => [item?.accountId, emailKey(item?.email)]));
@@ -1456,8 +1500,12 @@ const AutomationCenterModal = ({
 
     const total = Number(job?.total || 0);
     const doneCount = Number(job?.succeeded || 0) + Number(job?.skipped || 0) + Number(job?.failed || 0);
-    const cancelledCount = job?.items?.filter(item => item.status === 'cancelled').length || 0;
-    const failedCount = Math.max(0, Number(job?.failed || 0) - cancelledCount);
+    const unconfirmed = job?.mode === 'protocol_appeal'
+        ? (job.items || []).filter(item => appealReceipt(item, probesById) === 'unconfirmed') : [];
+    const cancelledTotal = job?.items?.filter(item => item.status === 'cancelled').length || 0;
+    const cancelledCount = cancelledTotal - unconfirmed.filter(item => item.status === 'cancelled').length;
+    const skippedCount = Math.max(0, Number(job?.skipped || 0) - unconfirmed.filter(item => item.status === 'skipped').length);
+    const failedCount = Math.max(0, Number(job?.failed || 0) - cancelledTotal - unconfirmed.filter(item => item.status === 'failed').length);
     const progressPct = total <= 0 ? 0 : doneCount >= total ? 100 : Math.min(99, Math.round((doneCount / total) * 100));
 
     return renderInBody(
@@ -2185,8 +2233,13 @@ const AutomationCenterModal = ({
                                             已完成 <strong className="font-mono">{job?.succeeded || 0}</strong>
                                         </span>
                                         <span className="gm-auto-count-badge is-muted">
-                                            已跳过 <strong className="font-mono">{job?.skipped || 0}</strong>
+                                            已跳过 <strong className="font-mono">{skippedCount}</strong>
                                         </span>
+                                        {unconfirmed.length > 0 && (
+                                            <span className="gm-auto-count-badge is-human has-alert">
+                                                结果未确认 <strong className="font-mono">{unconfirmed.length}</strong>
+                                            </span>
+                                        )}
                                         <span className="gm-auto-count-badge is-error">
                                             失败 <strong className="font-mono">{failedCount}</strong>
                                         </span>
@@ -2449,7 +2502,8 @@ const AutomationCenterModal = ({
                                         </div>
                                     ) : (
                                         filteredQueueItems.map((item) => {
-                                            const meta = getAutomationItemStatusMeta(item.status);
+                                            const uncertain = job.mode === 'protocol_appeal' && appealReceipt(item, probesById) === 'unconfirmed';
+                                            const meta = uncertain ? { label: '结果未确认', tone: 'human' } : getAutomationItemStatusMeta(item.status);
                                             const logs = Array.isArray(item.logs) ? item.logs.slice(-30) : [];
                                             const isExpanded = expandedLogIds.has(item.accountId);
                                             const probe = probesById?.[item.accountId] || null;
@@ -2483,7 +2537,9 @@ const AutomationCenterModal = ({
                                                 deadEndBadgeLabel && rawStatusMessage.includes('密码已修改并保存'),
                                             );
                                             const message = cleanAutomationLogText(item.message || item.step);
-                                            const cleanedMessage = /^(pending|preparing)$/i.test(message.trim()) ? '' : message;
+                                            const cleanedMessage = uncertain
+                                                ? '申诉可能已受理，请先人工核对。此项不参与异常重跑。'
+                                                : /^(pending|preparing)$/i.test(message.trim()) ? '' : message;
                                             return (
                                                 <div
                                                     key={item.accountId}
@@ -2604,7 +2660,7 @@ const AutomationCenterModal = ({
                                                     {(cleanedMessage || showOauthConfigGuide) && (
                                                         <div className="pl-7 mt-0.5 text-[11px] gm-text-3 flex items-center gap-2 min-w-0">
                                                             <span
-                                                                className="truncate min-w-0"
+                                                                className={uncertain ? 'min-w-0 gm-text-1' : 'truncate min-w-0'}
                                                                 title={cleanedMessage || '未配置 Gemini OAuth 客户端'}
                                                             >
                                                                 {cleanedMessage || '未配置 Gemini OAuth 客户端'}
