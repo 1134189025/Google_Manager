@@ -423,6 +423,9 @@ pub fn save_agent_settings(
     if let Some(keep) = input.keep_recent_tokens {
         writes.push((SETTING_AGENT_KEEP_RECENT_TOKENS, Some(normalize_keep_recent_tokens(keep).to_string())));
     }
+    if let Some(enabled) = input.memory_enabled {
+        writes.push((SETTING_AGENT_MEMORY_ENABLED, Some(u8::from(enabled).to_string())));
+    }
     if let Some(prompt) = &input.custom_system_prompt {
         writes.push((SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, capped(prompt, MAX_CUSTOM_SYSTEM_PROMPT_CHARS)));
     }
