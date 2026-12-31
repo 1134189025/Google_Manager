@@ -1475,7 +1475,7 @@ async fn extract_and_save_cookies_from_cdp(
     email: &str,
     verified_email: Option<&str>,
     clear_epoch: crate::cookie_session::Revision,
-) -> Result<usize, String> {
+) -> Result<(usize, crate::cookie_session::Revision), String> {
     let raw_cdp_cookies = cdp.get_google_cookies().await?;
     let cookies = google_protocol::cookies::from_cdp_cookies(raw_cdp_cookies);
     if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
@@ -1497,7 +1497,8 @@ async fn extract_and_save_cookies_from_cdp(
         source_path: None,
     }
     .save(&conn, "unknown", verified, None, &now)?;
-    Ok(cookies.len())
+    let revision = crate::cookie_session::revision(&conn, account_id)?;
+    Ok((cookies.len(), revision))
 }
 
 /// 在自动化任务成功节点尝试沉淀浏览器 Cookie：仅写条目日志，绝不让主流程失败
@@ -1528,7 +1529,12 @@ async fn try_extract_cookies_with_log(
     )
     .await
     {
-        Ok(count) => format!("{}：已自动沉淀 {} 条 Google 会话 Cookie", stage_label, count),
+        Ok((count, revision)) => {
+            advance_cookie_epoch(inner, account_id, |from| {
+                (from == clear_epoch).then_some(revision)
+            });
+            format!("{}：已自动沉淀 {} 条 Google 会话 Cookie", stage_label, count)
+        }
         Err(err) => format!("{}：自动沉淀 Cookie 未写入（{}）", stage_label, err),
     };
     update_item_state(
@@ -1544,6 +1550,64 @@ async fn try_extract_cookies_with_log(
             push_item_log(it, &log_line);
         },
     );
+}
+
+/// 登录流程实际核验出邮箱时才沉淀 Cookie；任务目标邮箱不能充当身份依据
+#[allow(clippy::too_many_arguments)]
+async fn save_login_cookies_if_verified(
+    app: &AppHandle,
+    inner: &AutomationInner,
+    job_id: &str,
+    cdp: &CdpClient,
+    db: &Database,
+    account_id: i64,
+    email: &str,
+    verified_email: Option<&str>,
+    stage_label: &str,
+) {
+    if verified_email.is_some_and(|v| !v.trim().is_empty()) {
+        try_extract_cookies_with_log(
+            app,
+            inner,
+            job_id,
+            cdp,
+            db,
+            account_id,
+            email,
+            verified_email,
+            stage_label,
+        )
+        .await;
+        return;
+    }
+    let log_line = format!("{}：未取得核验邮箱，本次不保存会话 Cookie", stage_label);
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        false,
+        |it| {
+            push_item_log(it, &log_line);
+        },
+    );
+}
+
+/// 本任务自己的写入会推进记录版本，须同步到任务基准；外部变更不同步，仍会拦住后续保存
+fn advance_cookie_epoch(
+    inner: &AutomationInner,
+    account_id: i64,
+    next: impl FnOnce(crate::cookie_session::Revision) -> Option<crate::cookie_session::Revision>,
+) {
+    let mut active = inner.active_items.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = active.get_mut(&account_id) {
+        if let Some(revision) = next(item.cookie_clear_epoch) {
+            item.cookie_clear_epoch = revision;
+        }
+    }
 }
 
 /// 短锁加载账号协议 Cookie 的判定结果（区分可用、缺失与串号 `mismatch`）。
@@ -2535,6 +2599,7 @@ async fn execute_login_only(
                     let (cookie_st, _, login_st) = classify_protocol_session_error(&err);
                     if let Some(st) = cookie_st {
                         record_session_failure(db, &session, st, login_st);
+                        advance_cookie_epoch(inner, account_id, |from| session.revision_since(from));
                     }
                     // 仅在非串号/非登录失效时才考虑回写；verify_google_session 未通过意味着会话归属未确认，绝不回写脏 Cookie
                     let log_msg = format!(
@@ -2846,7 +2911,18 @@ async fn execute_login_only(
             Ok(outcome) => match outcome.status.as_str() {
                 "already_logged_in" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
-                    // 仅有任务目标邮箱，不将它作为新记录的身份依据。
+                    save_login_cookies_if_verified(
+                        app,
+                        inner,
+                        job_id,
+                        &cdp_client,
+                        db,
+                        account_id,
+                        email,
+                        outcome.verified_email.as_deref(),
+                        "登录确认",
+                    )
+                    .await;
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -2871,7 +2947,18 @@ async fn execute_login_only(
                 }
                 "done" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
-                    // 登录完成本身不能证明新记录归属。
+                    save_login_cookies_if_verified(
+                        app,
+                        inner,
+                        job_id,
+                        &cdp_client,
+                        db,
+                        account_id,
+                        email,
+                        outcome.verified_email.as_deref(),
+                        "登录完成",
+                    )
+                    .await;
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -3528,6 +3615,7 @@ async fn execute_full_probe(
                     );
                 }
             }
+            advance_cookie_epoch(inner, account_id, |from| session.revision_since(from));
         }
     }
 

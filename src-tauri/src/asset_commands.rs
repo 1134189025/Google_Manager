@@ -2220,7 +2220,7 @@ pub async fn sync_firefox_profile_cookies(
     generation: u64,
 ) -> Result<SyncFirefoxCookiesResult, String> {
     let _operation = crate::commands::account_operation(generation)?;
-    let (settings, accounts, revisions) = {
+    let (settings, accounts, mut revisions) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let settings = assets_db::get_protocol_settings(&conn)?;
         let accounts = database::query_accounts(&conn, None)?;
@@ -2430,23 +2430,38 @@ pub async fn sync_firefox_profile_cookies(
         let extracted_at = Utc::now().to_rfc3339();
         let save_res = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if verified_email.is_none() {
-                if has_usable_verified_cookies(&conn, account_id, &account_email)? {
-                    result.kept += 1;
-                } else {
-                    result.failed += 1;
-                }
-                push_sync_detail(&mut result.details, "[拒绝写入] 新 Cookie 未经归属核验".to_string());
+            if verified_email.is_none()
+                && has_usable_verified_cookies(&conn, account_id, &account_email)?
+            {
+                result.kept += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!(
+                        "[保留原会话] {} ← {}: 新 Cookie 未经归属核验，不能替换已核验的有效会话",
+                        account_email, dir_name
+                    ),
+                );
                 continue;
             }
-            CookieReplacement {
+            let saved = CookieReplacement {
                 account_id,
                 email: &account_email,
                 clear_epoch: *revisions.get(&account_id).ok_or("缺少本地记录版本")?,
                 cookies: &cookies,
                 source: "firefox_sqlite",
                 source_path: Some(&dir_str),
-            }.save(&conn, status, verified_email.as_deref(), Some(&extracted_at), &extracted_at).map(|_| true)
+            }.save(
+                &conn,
+                status,
+                verified_email.as_deref(),
+                verified_email.as_ref().map(|_| extracted_at.as_str()),
+                &extracted_at,
+            );
+            // 同一账号可能对应多个目录，后续目录须以本次写入后的版本为准
+            if saved.is_ok() {
+                revisions.insert(account_id, crate::cookie_session::revision(&conn, account_id)?);
+            }
+            saved.map(|_| true)
         };
 
         match save_res {

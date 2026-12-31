@@ -1,9 +1,11 @@
 //! 仅在数据库短事务内核对异步操作的本地归属。版本只存在于当前连接，不进入备份。
 use crate::assets_db::{self, StoredAccountCookies};
+use crate::browser_probe::canonicalize_google_email;
 use crate::google_protocol::cookies::{
-    has_valid_google_auth_cookies, GoogleCookie, GoogleCookieJar,
+    has_valid_google_auth_cookies, sanitize_and_dedupe_cookies, GoogleCookie, GoogleCookieJar,
 };
 use rusqlite::{params, Connection};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,8 +46,10 @@ pub(crate) struct CookieSession {
     id: i64,
     email: String,
     jar: Arc<GoogleCookieJar>,
+    loaded_revision: Revision,
     revision: Mutex<Revision>,
-    reloaded: bool,
+    /// 内容来自来源目录且尚未核验入库；此时库中记录与 jar 不是同一份内容
+    pending_reload: AtomicBool,
     pub(crate) previously_verified: bool,
     identity_conflict: bool,
 }
@@ -61,10 +65,13 @@ impl CookieSession {
             id: stored.account_id,
             email: email.to_string(),
             jar: Arc::new(GoogleCookieJar::new(cookies)),
+            loaded_revision: stored.revision,
             revision: Mutex::new(stored.revision),
-            reloaded,
+            pending_reload: AtomicBool::new(reloaded),
+            // 旧核验结论只针对库中旧内容，不用于判定重新读取的内容
             identity_conflict: stored.status.trim().eq_ignore_ascii_case("mismatch")
-                || (stored.status.trim().eq_ignore_ascii_case("valid")
+                || (!reloaded
+                    && stored.status.trim().eq_ignore_ascii_case("valid")
                     && !stored
                         .verified_email
                         .as_deref()
@@ -83,10 +90,22 @@ impl CookieSession {
     }
 
     fn matches(&self, conn: &Connection, expected: Revision) -> Result<bool, String> {
-        Ok(!self.reloaded
-            && !self.identity_conflict
+        Ok(!self.identity_conflict
             && revision(conn, self.id)? == expected
             && assets_db::verify_account_email_unchanged(conn, self.id, &self.email)?)
+    }
+
+    fn is_pending_reload(&self) -> bool {
+        self.pending_reload.load(Ordering::SeqCst)
+    }
+
+    /// 若会话加载时的版本就是 `from`，返回仅由本会话自身写入推进到的版本；
+    /// 外部变更不会反映在返回值里，后续写入仍会因版本不符被拒。
+    pub(crate) fn revision_since(&self, from: Revision) -> Option<Revision> {
+        if self.loaded_revision != from {
+            return None;
+        }
+        self.revision.lock().ok().map(|rev| *rev)
     }
 
     pub(crate) fn is_current(&self, conn: &Connection) -> Result<bool, String> {
@@ -124,6 +143,9 @@ impl CookieSession {
         conn: &Connection,
         patch: &assets_db::AccountAppealPatch,
     ) -> Result<assets_db::AccountProbeView, String> {
+        if self.is_pending_reload() {
+            return Err("会话尚未通过归属核验".into());
+        }
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         if !self.is_current(&tx)? {
             return Err("本地记录已变更".into());
@@ -142,19 +164,54 @@ impl CookieSession {
         email: Option<&str>,
         at: &str,
     ) -> Result<(), String> {
-        if !email.is_some_and(|v| matches_email(v, &self.email)) || self.reloaded {
+        if !email.is_some_and(|v| matches_email(v, &self.email)) {
             return Err("缺少与本地记录一致的身份依据，已中止".into());
         }
+        let reloaded = if self.is_pending_reload() {
+            let snapshot = self.jar.snapshot();
+            if !has_valid_google_auth_cookies(&snapshot) {
+                return Err("重新读取的会话已失去有效登录凭据，已中止".into());
+            }
+            let json = serde_json::to_string(&snapshot).map_err(|_| "无法保存本地记录")?;
+            Some((json, snapshot.len() as i64))
+        } else {
+            None
+        };
         if !self.write(conn, |tx, expected| {
+            if let Some((json, count)) = reloaded {
+                assets_db::save_account_cookies(
+                    tx,
+                    self.id,
+                    &json,
+                    count,
+                    "firefox_sqlite",
+                    expected.source_path.as_deref(),
+                    email,
+                    "valid",
+                    at,
+                )?;
+                expected.cookies_json = json;
+                expected.cookie_count = count;
+                expected.source = "firefox_sqlite".to_string();
+                expected.source_path = expected
+                    .source_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                expected.extracted_at = Some(at.trim().to_string());
+            }
             write_status(tx, expected, "valid", email, at)?;
             assets_db::save_account_browser_login_status(tx, self.id, "logged_in", at)?;
             Ok(())
         })? {
             return Err("本地记录已变更，已中止".into());
         }
+        self.pending_reload.store(false, Ordering::SeqCst);
         Ok(())
     }
 
+    /// 返回 `false` 表示库中记录已被更换；未核验的重读会话只报告是否仍为当前记录，不改动库中内容。
     pub(crate) fn record_failure(
         &self,
         conn: &Connection,
@@ -162,8 +219,8 @@ impl CookieSession {
         login: Option<&str>,
         at: &str,
     ) -> Result<bool, String> {
-        if self.reloaded {
-            return Ok(false);
+        if self.is_pending_reload() {
+            return self.is_current(conn);
         }
         self.write(conn, |tx, expected| {
             write_status(tx, expected, status, None, at)?;
@@ -175,7 +232,7 @@ impl CookieSession {
     }
 
     pub(crate) fn record_refreshed(&self, conn: &Connection) -> Result<bool, String> {
-        if self.reloaded || !self.jar.is_dirty() {
+        if self.is_pending_reload() || !self.jar.is_dirty() {
             return self.is_current(conn);
         }
         let snapshot = self.jar.snapshot();
@@ -191,6 +248,19 @@ impl CookieSession {
             Ok(())
         })
     }
+}
+
+/// 记录已通过该账号的归属核验且仍含有效鉴权 Cookie；这样的记录不得被未核验内容替换
+fn is_usable_verified(stored: &StoredAccountCookies, email: &str) -> bool {
+    let expected = canonicalize_google_email(email);
+    stored.status.trim().eq_ignore_ascii_case("valid")
+        && !expected.is_empty()
+        && stored
+            .verified_email
+            .as_deref()
+            .is_some_and(|v| canonicalize_google_email(v) == expected)
+        && serde_json::from_str::<Vec<GoogleCookie>>(&stored.cookies_json)
+            .is_ok_and(|c| has_valid_google_auth_cookies(&sanitize_and_dedupe_cookies(c)))
 }
 
 pub(crate) struct CookieReplacement<'a> {
@@ -226,9 +296,8 @@ impl CookieReplacement<'_> {
             }
             Some(_) => return Err("身份依据不一致，已拒绝写入".into()),
             None if unverified == "valid"
-                || assets_db::get_account_cookies(&tx, id)?.is_some_and(|s| {
-                    s.status.eq_ignore_ascii_case("valid") || s.verified_email.is_some()
-                }) =>
+                || assets_db::get_account_cookies(&tx, id)?
+                    .is_some_and(|s| is_usable_verified(&s, self.email)) =>
             {
                 return Err("未确认归属，已保留原记录".into())
             }

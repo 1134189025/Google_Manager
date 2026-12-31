@@ -59,6 +59,8 @@ pub struct AutoLoginOutcome {
     pub url: String,
     pub message: String,
     pub oauth_callback_url: Option<String>,
+    /// 仅在浏览器会话实际核验通过时有值；不得用任务目标邮箱填充
+    pub verified_email: Option<String>,
     pub steps_completed: Vec<String>,
 }
 
@@ -487,6 +489,7 @@ where
             url: target_url.to_string(),
             message: "已取消自动登录".to_string(),
             oauth_callback_url: None,
+            verified_email: None,
             steps_completed: Vec::new(),
         });
     }
@@ -504,6 +507,7 @@ where
                     url: target_url.to_string(),
                     message: format!("账号 {} 已在独立浏览器中登录", matched_email),
                     oauth_callback_url: None,
+                    verified_email: Some(matched_email),
                     steps_completed: vec!["already_logged_in".to_string()],
                 });
             }
@@ -583,6 +587,7 @@ where
                             push_unique_step(&mut steps_completed, "session_verified");
                             outcome.steps_completed = steps_completed;
                             outcome.message = format!("账号 {} 已完成登录并通过会话核验", matched);
+                            outcome.verified_email = Some(matched);
                             return Ok(outcome);
                         }
                         Err(err) if err.contains("BROWSER_ACCOUNT_MISMATCH:") => {
@@ -649,6 +654,7 @@ where
                             url: cb_url,
                             message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
                             oauth_callback_url: None,
+                            verified_email: None,
                             steps_completed,
                         });
                     }
@@ -661,6 +667,7 @@ where
                         url: cb_url.clone(),
                         message: "OAuth 授权回调已完成".to_string(),
                         oauth_callback_url: Some(cb_url),
+                        verified_email: None,
                         steps_completed,
                     });
                 }
@@ -695,6 +702,7 @@ where
                         url: outcome.url,
                         message: message.to_string(),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed,
                     });
                 }
@@ -710,6 +718,7 @@ where
                     url: outcome.url,
                     message: msg,
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed,
                 });
             }
@@ -720,6 +729,7 @@ where
                     url: outcome.url,
                     message: "等待人工完成验证超时".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed,
                 });
             }
@@ -730,6 +740,7 @@ where
                     url: outcome.url,
                     message: "浏览器窗口已关闭或 CDP 连接已断开".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed,
                 });
             }
@@ -742,6 +753,7 @@ where
         url: target_url.to_string(),
         message: "自动登录未能完成，请在浏览器窗口中人工处理".to_string(),
         oauth_callback_url: None,
+        verified_email: None,
         steps_completed,
     })
 }
@@ -859,6 +871,7 @@ where
                 url: last_url,
                 message: "已取消自动登录".to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -869,6 +882,7 @@ where
                 url: last_url,
                 message: "浏览器窗口已关闭或 CDP 连接已断开".to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -886,6 +900,7 @@ where
                         url: cb_url,
                         message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed: steps_completed.clone(),
                     });
                 }
@@ -897,6 +912,7 @@ where
                     url: cb_url.clone(),
                     message: "OAuth 授权回调已完成".to_string(),
                     oauth_callback_url: Some(cb_url),
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -912,6 +928,7 @@ where
                     url: last_url,
                     message: "已取消自动登录".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -928,6 +945,7 @@ where
                         url: last_url,
                         message: "浏览器窗口已关闭或 CDP 连接已断开".to_string(),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed: steps_completed.clone(),
                     });
                 }
@@ -938,6 +956,7 @@ where
                         url: last_url,
                         message: format!("读取页面状态持续失败: {}", err),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed: steps_completed.clone(),
                     });
                 }
@@ -960,6 +979,7 @@ where
                     url: snap.url,
                     message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -971,6 +991,7 @@ where
                 url: snap.url.clone(),
                 message: "OAuth 授权回调已完成".to_string(),
                 oauth_callback_url: Some(snap.url),
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -993,6 +1014,7 @@ where
                 url: snap.url,
                 message: "Google 提示「此浏览器或应用可能不安全」，已停止自动输入，请在浏览器中人工处理".to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1010,6 +1032,7 @@ where
                 message: "Google 提示「无法验证你的身份」，已自动终止当前账号，避免无效卡死"
                     .to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1026,6 +1049,7 @@ where
                 message: "Google 风控提示当前暂时无法修改此安全设置，已自动终止当前账号"
                     .to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1044,6 +1068,7 @@ where
                 url: snap.url,
                 message: "检测到账号被停用或登录被拒绝，请人工检查账号状态".to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1057,6 +1082,7 @@ where
                 url: snap.url,
                 message: "遇到图形验证码 / reCAPTCHA，请在浏览器中完成验证，通过后将自动继续".to_string(),
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1074,6 +1100,7 @@ where
                         url: snap.url,
                         message: "已完成 Google 登录".to_string(),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed: steps_completed.clone(),
                     });
                 }
@@ -1099,6 +1126,7 @@ where
                             url: snap.url,
                             message: "已完成 myaccount 二次验证".to_string(),
                             oauth_callback_url: None,
+                            verified_email: None,
                             steps_completed: steps_completed.clone(),
                         });
                     }
@@ -1289,6 +1317,7 @@ where
                         url: snap.url,
                         message: "已多次点击 OAuth 同意按钮但页面未完成跳转，请人工确认授权".to_string(),
                         oauth_callback_url: None,
+                        verified_email: None,
                         steps_completed: steps_completed.clone(),
                     });
                 }
@@ -1324,6 +1353,7 @@ where
                     url: snap.url,
                     message,
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1378,6 +1408,7 @@ where
                     url: snap.url,
                     message: format!("邮箱校验失败：{}", snap.inline_error),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1389,6 +1420,7 @@ where
                     message: "当前仍停留在邮箱错误步骤，请在浏览器中手动修正并推进后再点击继续"
                         .to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1400,6 +1432,7 @@ where
                     url: snap.url,
                     message: "邮箱步骤多次提交未推进，请人工检查".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1437,6 +1470,7 @@ where
                     url: snap.url,
                     message: "需要输入 2FA 动态验证码，但当前账号未配置 2FA 密钥，请人工输入".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             };
@@ -1454,6 +1488,7 @@ where
                     url: snap.url,
                     message: detail,
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1481,6 +1516,7 @@ where
                             url: snap.url,
                             message: format!("生成 2FA 验证码失败（{}），请人工输入", err),
                             oauth_callback_url: None,
+                            verified_email: None,
                             steps_completed: steps_completed.clone(),
                         });
                     }
@@ -1496,6 +1532,7 @@ where
                                 url: snap.url,
                                 message: format!("生成 2FA 验证码失败（{}），请人工输入", err),
                                 oauth_callback_url: None,
+                                verified_email: None,
                                 steps_completed: steps_completed.clone(),
                             });
                         }
@@ -1554,6 +1591,7 @@ where
                     url: snap.url,
                     message: "当前账号未保存密码，请在浏览器中人工输入密码".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1567,6 +1605,7 @@ where
                     url: snap.url,
                     message: format!("密码验证失败：{}", snap.inline_error),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1578,6 +1617,7 @@ where
                     message: "当前仍停留在密码错误步骤，请在浏览器中手动输入正确密码后再点击继续"
                         .to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1589,6 +1629,7 @@ where
                     url: snap.url,
                     message: "密码多次提交后未推进，请人工核对密码".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1647,6 +1688,7 @@ where
                     url: snap.url,
                     message: "Google 要求确认辅助邮箱，但该账号未配置辅助邮箱，请人工处理".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             };
@@ -1662,6 +1704,7 @@ where
                     url: snap.url,
                     message: msg,
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1699,6 +1742,7 @@ where
                     url: snap.url,
                     message: "已尝试自动填入手机短信验证码但未通过，请在浏览器中人工完成手机验证".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1759,6 +1803,7 @@ where
                     url: snap.url,
                     message: "接码地址暂未获取到有效短信验证码，请在浏览器中人工完成手机验证".to_string(),
                     oauth_callback_url: None,
+                    verified_email: None,
                     steps_completed: steps_completed.clone(),
                 });
             }
@@ -1808,6 +1853,7 @@ where
                 url: snap.url,
                 message,
                 oauth_callback_url: None,
+                verified_email: None,
                 steps_completed: steps_completed.clone(),
             });
         }
@@ -1835,6 +1881,7 @@ where
         url: last_url,
         message: "自动登录轮次已达上限，请在浏览器中继续人工处理".to_string(),
         oauth_callback_url: None,
+        verified_email: None,
         steps_completed: steps_completed.clone(),
     })
 }
@@ -3768,6 +3815,7 @@ where
             url: cb_url,
             message: format!("OAuth 授权被拒绝或取消（error={}）", err_code),
             oauth_callback_url: None,
+            verified_email: None,
             steps_completed: steps_completed.clone(),
         });
     }
@@ -3779,6 +3827,7 @@ where
         url: cb_url.clone(),
         message: "OAuth 授权回调已完成".to_string(),
         oauth_callback_url: Some(cb_url),
+        verified_email: None,
         steps_completed: steps_completed.clone(),
     })
 }
