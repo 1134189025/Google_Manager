@@ -39,7 +39,8 @@ pub(crate) fn revision(conn: &Connection, id: i64) -> Result<Revision, String> {
 }
 
 fn matches_email(actual: &str, expected: &str) -> bool {
-    !actual.trim().is_empty() && actual.trim().eq_ignore_ascii_case(expected.trim())
+    let actual = canonicalize_google_email(actual);
+    !actual.is_empty() && actual == canonicalize_google_email(expected)
 }
 
 pub(crate) struct CookieSession {
@@ -241,7 +242,10 @@ impl CookieSession {
         }
         let json = serde_json::to_string(&snapshot).map_err(|_| "无法保存本地记录")?;
         self.write(conn, |tx, expected| {
-            let changed = tx.execute("UPDATE account_cookies SET cookies_json=?1, cookie_count=?2, updated_at=CURRENT_TIMESTAMP WHERE account_id=?3 AND status='valid' AND verified_email=?4 COLLATE NOCASE", params![json, snapshot.len(), self.id, self.email]).map_err(|_| "本地会话更新失败")?;
+            if !expected.verified_email.as_deref().is_some_and(|v| matches_email(v, &self.email)) {
+                return Err("本地核验状态已变更".into());
+            }
+            let changed = tx.execute("UPDATE account_cookies SET cookies_json=?1, cookie_count=?2, updated_at=CURRENT_TIMESTAMP WHERE account_id=?3 AND status='valid'", params![json, snapshot.len(), self.id]).map_err(|_| "本地会话更新失败")?;
             if changed != 1 { return Err("本地核验状态已变更".into()); }
             expected.cookies_json = json;
             expected.cookie_count = snapshot.len() as i64;
@@ -252,13 +256,11 @@ impl CookieSession {
 
 /// 记录已通过该账号的归属核验且仍含有效鉴权 Cookie；这样的记录不得被未核验内容替换
 fn is_usable_verified(stored: &StoredAccountCookies, email: &str) -> bool {
-    let expected = canonicalize_google_email(email);
     stored.status.trim().eq_ignore_ascii_case("valid")
-        && !expected.is_empty()
         && stored
             .verified_email
             .as_deref()
-            .is_some_and(|v| canonicalize_google_email(v) == expected)
+            .is_some_and(|v| matches_email(v, email))
         && serde_json::from_str::<Vec<GoogleCookie>>(&stored.cookies_json)
             .is_ok_and(|c| has_valid_google_auth_cookies(&sanitize_and_dedupe_cookies(c)))
 }
