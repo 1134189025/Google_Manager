@@ -5808,6 +5808,7 @@ async fn call_chat_completions_streaming(
         let mut pending_bytes: Vec<u8> = Vec::new();
         let mut raw_fallback: Vec<u8> = Vec::new();
         let mut saw_sse_data = false;
+        let mut previous_cr = false;
 
         'stream: loop {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -5823,7 +5824,14 @@ async fn call_chat_completions_streaming(
                 .map_err(|_| "模型流式响应超时".to_string())?
                 .map_err(|_| "读取流式响应失败".to_string())?;
             if let Some(bytes) = &next_chunk {
-                pending_bytes.extend_from_slice(bytes);
+                // CR 立即结束当前行；只跳过紧跟它的 LF，即使两者跨网络块。
+                for &byte in bytes.iter() {
+                    let skip_lf = previous_cr && byte == b'\n';
+                    previous_cr = byte == b'\r';
+                    if !skip_lf {
+                        pending_bytes.push(if previous_cr { b'\n' } else { byte });
+                    }
+                }
                 if !saw_sse_data && raw_fallback.len() < 256 * 1024 {
                     raw_fallback.extend_from_slice(bytes);
                 }
