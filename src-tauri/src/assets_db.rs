@@ -4990,8 +4990,12 @@ pub fn save_account_cookies(
     get_account_cookie_summary(conn, account_id)
 }
 
-pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), String> {
+pub fn clear_account_cookies(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<AccountCookieSummary, String> {
     let tx = conn.unchecked_transaction().map_err(|_| "无法开始清除本地会话")?;
+    ensure_active_account_exists(&tx, account_id)?;
     if tx.execute("DELETE FROM main.account_cookies WHERE account_id = ?1", [account_id])
         .map_err(|_| "清除本地会话失败")? == 0 {
         // 无现存记录也要阻止正在进行的导入在清除之后写入。
@@ -5006,7 +5010,14 @@ pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), S
     if remains {
         return Err("本地会话清除未生效，已中止提交".into());
     }
-    tx.commit().map_err(|_| "本地会话清除提交失败".into())
+    // 摘要查询会再次确认账号仍活动；失败时连同删除和版本变更一起回滚。
+    let summary = get_account_cookie_summary(&tx, account_id)
+        .map_err(|_| "无法确认清除后的账号状态与摘要")?;
+    if summary.account_id != account_id || summary.has_cookies || summary.cookie_count != 0 {
+        return Err("清除后的本地会话摘要异常，已中止提交".into());
+    }
+    tx.commit().map_err(|_| "本地会话清除提交失败")?;
+    Ok(summary)
 }
 
 pub fn set_account_manual_status_lock(

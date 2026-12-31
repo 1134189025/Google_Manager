@@ -2511,8 +2511,7 @@ pub fn clear_account_cookies(
     generation: u64,
 ) -> Result<AccountCookieSummary, String> {
     let conn = crate::commands::account_connection(&db, generation)?;
-    assets_db::clear_account_cookies(&conn, account_id)?;
-    assets_db::get_account_cookie_summary(&conn, account_id)
+    assets_db::clear_account_cookies(&conn, account_id)
 }
 
 #[tauri::command]
