@@ -718,7 +718,12 @@ pub async fn ssh_open_session(
     let (info, pinned) = ssh
         .open_session(app, &server, cols.unwrap_or(100), rows.unwrap_or(30))
         .await?;
-    persist_pinned_fingerprint(&db, server_id, pinned)?;
+    if let Err(error) = persist_pinned_fingerprint(&db, server_id, pinned) {
+        if ssh.close_session(&info.session_id).await.is_err() {
+            eprintln!("保存主机指纹失败后未能关闭 SSH 会话");
+        }
+        return Err(error);
+    }
     Ok(info)
 }
 

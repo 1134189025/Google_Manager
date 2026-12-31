@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     Terminal as TerminalIcon,
     Plus,
@@ -62,6 +62,96 @@ function getTerminalTheme(darkMode) {
               cursor: '#007aff',
               selectionBackground: 'rgba(0, 122, 255, 0.22)',
           };
+}
+
+// 每次挂载独占监听器。只在有未返回的 open 时暂存未知 UUID 的事件。
+const MAX_EARLY_SESSIONS = 64;
+const MAX_EARLY_CHARS = 256 * 1024;
+
+function createSessionRouter(controls, patchTab) {
+    const attempts = new Map();
+    const opening = new Set();
+    const early = new Map();
+    const subscriptions = new Map();
+    let disposed = false;
+    let overflow = false;
+
+    function receive({ payload }, closed) {
+        const sid = payload?.session_id ?? payload?.sessionId;
+        if (disposed || !sid) return;
+        const reason = closed ? (payload.reason || '远程连接已关闭').slice(0, 512) : '';
+        const data = payload.data || '';
+        for (const attempt of attempts.values()) {
+            if (attempt.sid !== sid && attempt.endedSid !== sid) continue;
+            if (closed) {
+                attempt.endedSid = null;
+                attempt.sid = null;
+                attempt.busy = false;
+                patchTab(attempt.tabId, { sessionId: null, status: 'closed', error: reason });
+            } else {
+                controls.get(attempt.tabId)?.writeOutput(data);
+            }
+            return;
+        }
+        if (!opening.size) return;
+        let pending = early.get(sid);
+        if (!pending) {
+            if (early.size >= MAX_EARLY_SESSIONS) {
+                overflow = true;
+                return;
+            }
+            pending = { text: '', reason: '', truncated: false };
+            early.set(sid, pending);
+        }
+        if (closed) pending.reason = reason;
+        else if (!pending.truncated && !pending.reason) {
+            const space = MAX_EARLY_CHARS - pending.text.length;
+            pending.text += data.slice(0, space);
+            pending.truncated = data.length > space;
+        }
+    }
+
+    function subscribe(name) {
+        if (!subscriptions.has(name)) {
+            const ready = listen(name, event => receive(event, name === 'ssh-closed'))
+                .catch(error => {
+                    subscriptions.delete(name);
+                    throw error;
+                });
+            subscriptions.set(name, ready);
+        }
+        return subscriptions.get(name);
+    }
+
+    function finishOpening(attempt) {
+        opening.delete(attempt);
+        if (!opening.size) {
+            early.clear();
+            overflow = false;
+        }
+    }
+
+    function forget(attempt) {
+        attempts.delete(attempt.tabId);
+        finishOpening(attempt);
+        attempt.resume?.();
+    }
+
+    return {
+        attempts, opening, early, forget, finishOpening,
+        isCurrent: attempt => attempts.get(attempt.tabId) === attempt,
+        ready: () => Promise.all([subscribe('ssh-output'), subscribe('ssh-closed')]),
+        lostEvents: () => overflow,
+        dispose() {
+            disposed = true;
+            for (const attempt of attempts.values()) forget(attempt);
+            for (const ready of subscriptions.values()) {
+                ready.then(unlisten => unlisten(), () => {}).catch(() => {
+                    console.warn('卸载 SSH 事件监听失败');
+                });
+            }
+        },
+    };
 }
 
 const TerminalPane = ({
@@ -260,13 +350,14 @@ const TerminalPane = ({
                             )}
                         </div>
                     )}
-                    <div
-                        ref={containerRef}
-                        className="flex-1 w-full p-2"
-                        data-testid={`xterm-container-${tab.tabId}`}
-                    />
                 </>
             )}
+            <div
+                ref={containerRef}
+                hidden={Boolean(tab.mismatch)}
+                className="flex-1 w-full p-2"
+                data-testid={`xterm-container-${tab.tabId}`}
+            />
         </div>
     );
 };
@@ -288,103 +379,128 @@ const TerminalView = ({
     const [pickerOpen, setPickerOpen] = useState(false);
 
     const controlsMapRef = useRef(new Map());
-    const tabsRef = useRef([]);
+    const routerRef = useRef(null);
     const tabSeqRef = useRef(0);
+    const consumedSeqRef = useRef(null);
+    const notifyRef = useRef(onNotify);
+    useLayoutEffect(() => { notifyRef.current = onNotify; }, [onNotify]);
 
-    useEffect(() => {
-        tabsRef.current = tabs;
-    }, [tabs]);
+    const patchTab = useCallback((tabId, patch) => {
+        setTabs(prev => prev.map(t => t.tabId === tabId ? { ...t, ...patch } : t));
+    }, []);
+
+    const closeSession = useCallback(async sid => {
+        try {
+            const result = await api.sshCloseSession(sid);
+            if (result?.success) return true;
+        } catch {
+            // IPC 拒绝与业务失败走同一提示，不记录会话内容。
+        }
+        notifyRef.current?.('SSH 会话关闭失败，连接可能仍在运行', 'error');
+        return false;
+    }, []);
+
+    useLayoutEffect(() => {
+        const router = createSessionRouter(controlsMapRef.current, patchTab);
+        routerRef.current = router;
+        return () => {
+            routerRef.current = null;
+            for (const attempt of router.attempts.values()) {
+                if (attempt.sid && !attempt.closing) void closeSession(attempt.sid);
+            }
+            router.dispose();
+        };
+    }, [closeSession, patchTab]);
 
     const registerControls = useCallback((tabId, controls) => {
         if (controls) {
             controlsMapRef.current.set(tabId, controls);
+            routerRef.current?.attempts.get(tabId)?.resume?.();
         } else {
             controlsMapRef.current.delete(tabId);
         }
     }, []);
 
-    // 监听来自 Rust 后端的 ssh-output 与 ssh-closed 事件
-    useEffect(() => {
-        let disposed = false;
-        let unlistenOut = null;
-        let unlistenClosed = null;
-
-        const subscribe = async () => {
-            try {
-                unlistenOut = await listen('ssh-output', (event) => {
-                    if (disposed || !event?.payload) return;
-                    const payload = event.payload;
-                    const sid = payload.session_id ?? payload.sessionId;
-                    const data = payload.data ?? '';
-                    const tab = tabsRef.current.find(t => t.sessionId === sid);
-                    if (tab) {
-                        controlsMapRef.current.get(tab.tabId)?.writeOutput(data);
-                    }
-                });
-                unlistenClosed = await listen('ssh-closed', (event) => {
-                    if (disposed || !event?.payload) return;
-                    const payload = event.payload;
-                    const sid = payload.session_id ?? payload.sessionId;
-                    const reason = payload.reason || '远程连接已关闭';
-                    setTabs(prev =>
-                        prev.map(t =>
-                            t.sessionId === sid ? { ...t, status: 'closed', error: reason } : t,
-                        ),
-                    );
-                });
-            } catch {
-                // 非 Tauri 环境静默忽略
-            }
-        };
-        subscribe();
-
-        return () => {
-            disposed = true;
-            if (typeof unlistenOut === 'function') unlistenOut();
-            if (typeof unlistenClosed === 'function') unlistenClosed();
-        };
-    }, []);
-
     const connectTab = useCallback(
-        async (tabId, server) => {
-            const dims = controlsMapRef.current.get(tabId)?.getDimensions() || { cols: 100, rows: 30 };
-            setTabs(prev =>
-                prev.map(t =>
-                    t.tabId === tabId
-                        ? { ...t, status: 'connecting', error: '', mismatch: null }
-                        : t,
-                ),
-            );
-            const res = await api.sshOpenSession(server.id, dims.cols, dims.rows);
-            if (res.success && res.data) {
-                const sid = res.data.sessionId;
-                setTabs(prev =>
-                    prev.map(t =>
-                        t.tabId === tabId
-                            ? { ...t, sessionId: sid, status: 'open', error: '', mismatch: null }
-                            : t,
-                    ),
-                );
-                controlsMapRef.current.get(tabId)?.focus();
+        async (tabId, server, previous = null) => {
+            const router = routerRef.current;
+            if (!router) return;
+            if (previous) {
+                if (!router.isCurrent(previous) || previous.busy || previous.closing || previous.sid) return;
+                router.forget(previous);
+            }
+            const attempt = { tabId, token: Symbol(), sid: null, busy: true };
+            router.attempts.set(tabId, attempt);
+            patchTab(tabId, { token: attempt.token, sessionId: null, status: 'connecting', error: '', mismatch: null });
+
+            const fail = (message) => {
+                if (!router.isCurrent(attempt)) return;
+                attempt.busy = false;
+                const mismatch = parseHostKeyMismatch(message);
+                patchTab(tabId, { status: 'error', error: message, mismatch });
+                notifyRef.current?.(mismatch ? 'SSH 主机指纹已变更' : message, 'error');
+            };
+            try {
+                await router.ready();
+            } catch {
+                fail('无法监听 SSH 事件，请重新连接');
                 return;
             }
-            const mismatch = parseHostKeyMismatch(res.message);
-            setTabs(prev =>
-                prev.map(t =>
-                    t.tabId === tabId
-                        ? {
-                              ...t,
-                              sessionId: null,
-                              status: 'error',
-                              error: res.message || '连接 SSH 失败',
-                              mismatch,
-                          }
-                        : t,
-                ),
-            );
-            onNotify?.(mismatch ? 'SSH 主机指纹已变更' : res.message || '连接 SSH 失败', 'error');
+            if (!router.isCurrent(attempt)) return;
+            // 先等 xterm 挂载，再允许后端启动；不用 React 提交的 sessionId 路由事件。
+            if (!controlsMapRef.current.has(tabId)) {
+                await new Promise(resolve => { attempt.resume = resolve; });
+                delete attempt.resume;
+                if (!router.isCurrent(attempt)) return;
+            }
+            const controls = controlsMapRef.current.get(tabId);
+            const { cols, rows } = controls.getDimensions();
+            router.opening.add(attempt);
+            let res;
+            try {
+                res = await api.sshOpenSession(server.id, cols, rows);
+            } catch {
+                fail('连接 SSH 失败');
+                router.finishOpening(attempt);
+                return;
+            }
+            const sid = res.success && res.data?.sessionId;
+            const pending = router.early.get(sid);
+            const lost = !pending && router.lostEvents();
+            router.early.delete(sid);
+            router.finishOpening(attempt);
+            if (!router.isCurrent(attempt)) {
+                if (sid) await closeSession(sid);
+                return;
+            }
+            if (!sid) {
+                fail(res.message || '连接 SSH 失败');
+                return;
+            }
+            if (pending?.text) controls.writeOutput(pending.text);
+            if (pending?.truncated || lost) notifyRef.current?.('SSH 首屏输出超过缓存上限，内容可能不完整', 'error');
+            if (pending?.reason) {
+                attempt.busy = false;
+                patchTab(tabId, { status: 'closed', error: pending.reason });
+                return;
+            }
+            attempt.sid = sid;
+            // 后端先移除会话，再等待 disconnect 并发送 closed。只核对一次，期间仍接收输出。
+            const sessions = await api.sshListSessions();
+            if (attempt.closing && await attempt.closing) return;
+            if (!router.isCurrent(attempt) || !attempt.sid) return;
+            attempt.busy = false;
+            if (sessions.success && !sessions.data.some(item => item.sessionId === sid)) {
+                // 只保留尾部事件的路由，不再允许输入。重试会整体替换这条记录。
+                attempt.endedSid = sid;
+                attempt.sid = null;
+                patchTab(tabId, { status: 'closed', error: '远程连接已关闭' });
+                return;
+            }
+            patchTab(tabId, { sessionId: sid, status: 'open' });
+            controls.focus();
         },
-        [onNotify],
+        [closeSession, patchTab],
     );
 
     const openServerTab = useCallback(
@@ -414,30 +530,41 @@ const TerminalView = ({
 
     // 处理从「服务器台账 -> 打开终端」跳转过来的目标服务器
     useEffect(() => {
-        if (!pendingOpenServer?.seq) return;
-        const target =
-            pendingOpenServer.server ||
-            servers.find(s => s.id === pendingOpenServer.serverId);
-        if (target) {
+        const seq = pendingOpenServer?.seq;
+        if (!seq || consumedSeqRef.current === seq) return;
+        const target = pendingOpenServer.server || servers.find(s => s.id === pendingOpenServer.serverId);
+        if (!target) return;
+        // StrictMode 首次模拟卸载时撤销尚未消费的指令。
+        let cancelled = false;
+        queueMicrotask(() => {
+            if (cancelled || !routerRef.current || consumedSeqRef.current === seq) return;
+            consumedSeqRef.current = seq;
             openServerTab(target);
-        }
-        onConsumePendingOpen?.(pendingOpenServer.seq);
+            onConsumePendingOpen?.(seq);
+        });
+        return () => { cancelled = true; };
     }, [pendingOpenServer, servers, openServerTab, onConsumePendingOpen]);
 
     const closeTab = useCallback(
         async (tab) => {
-            if (tab.sessionId) {
-                await api.sshCloseSession?.(tab.sessionId);
-            }
-            setTabs(prev => {
-                const next = prev.filter(t => t.tabId !== tab.tabId);
-                if (activeTabId === tab.tabId) {
-                    setActiveTabId(next.length > 0 ? next[next.length - 1].tabId : null);
+            const router = routerRef.current;
+            const attempt = router?.attempts.get(tab.tabId);
+            if (!attempt || attempt.closing) return;
+            if (attempt.sid) {
+                attempt.closing = closeSession(attempt.sid);
+                const closed = await attempt.closing;
+                if (!router.isCurrent(attempt)) return;
+                if (!closed) {
+                    attempt.closing = false;
+                    return;
                 }
-                return next;
-            });
+            }
+            router.forget(attempt);
+            const fallback = Array.from(router.attempts.keys()).pop() ?? null;
+            setActiveTabId(current => current === tab.tabId ? fallback : current);
+            setTabs(prev => prev.filter(t => t.tabId !== tab.tabId));
         },
-        [activeTabId],
+        [closeSession],
     );
 
     const activeTab = useMemo(
@@ -468,18 +595,19 @@ const TerminalView = ({
     };
 
     const handleRetryTab = (tab) => {
-        const srv = servers.find(s => s.id === tab.serverId) || {
-            id: tab.serverId,
-            name: tab.serverName,
-            host: tab.host,
-            port: tab.port,
-            username: tab.username,
-        };
-        connectTab(tab.tabId, srv);
+        const previous = routerRef.current?.attempts.get(tab.tabId);
+        if (!previous || previous.token !== tab.token) return;
+        connectTab(tab.tabId, { id: tab.serverId }, previous);
     };
 
     const handleResetFingerprintAndRetry = async (tab) => {
+        const router = routerRef.current;
+        const attempt = router?.attempts.get(tab.tabId);
+        if (!attempt || attempt.token !== tab.token || attempt.busy || !tab.mismatch) return;
+        attempt.busy = true;
         const res = await api.resetServerHostFingerprint(tab.serverId);
+        if (!router.isCurrent(attempt)) return;
+        attempt.busy = false;
         if (!res.success) {
             onNotify?.(res.message || '重置主机指纹失败', 'error');
             return;
