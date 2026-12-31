@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import api from '../services/api';
 import {
     BrandLogo,
@@ -73,6 +73,9 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
     const fxInfo = externalFxInfo || localFxInfo;
     const [reminders, setReminders] = useState([]);
     const [loading, setLoading] = useState(true);
+    const selectedDays = useRef(withinDays);
+    const requestId = useRef(0);
+    const [loadedDays, setLoadedDays] = useState(null);
     const [advancingKey, setAdvancingKey] = useState('');
     const [modalOpen, setModalOpen] = useState(false);
     const [editingId, setEditingId] = useState(null);
@@ -109,29 +112,53 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         }
     };
 
-    const loadData = useCallback(async (days = withinDays) => {
+    // 顺延和备忘操作完成时，按此刻选中的窗口刷新，不沿用点击时的范围。
+    const loadData = useCallback(async () => {
+        const days = selectedDays.current;
+        const id = ++requestId.current;
         setLoading(true);
+        setLoadedDays(null);
         try {
             const [renRes, remRes] = await Promise.all([
                 api.getRenewalsSummary(days),
                 api.getReminders(),
             ]);
-            if (renRes.success && renRes.data) {
-                setSummary(renRes.data);
+            if (id !== requestId.current) return;
+            if (!renRes.success || !Array.isArray(renRes.data?.timeline)) {
+                throw new Error(renRes.message || '加载续费失败');
             }
-            if (remRes.success && Array.isArray(remRes.data)) {
-                setReminders(remRes.data);
+            if (!remRes.success || !Array.isArray(remRes.data)) {
+                throw new Error(remRes.message || '加载备忘失败');
             }
+            setSummary(renRes.data);
+            setReminders(remRes.data);
+            setLoadedDays(days);
         } catch (err) {
-            onNotify?.(err instanceof Error ? err.message : '加载续费与备忘失败', 'error');
+            if (id === requestId.current) {
+                onNotify?.(err instanceof Error ? err.message : '加载续费与备忘失败', 'error');
+            }
         } finally {
-            setLoading(false);
+            if (id === requestId.current) setLoading(false);
         }
-    }, [withinDays, onNotify]);
+    }, [onNotify]);
 
     useEffect(() => {
-        loadData(withinDays);
-    }, [withinDays, loadData]);
+        loadData();
+        return () => { requestId.current += 1; };
+    }, [loadData]);
+
+    const changeRange = (days) => {
+        if (days === selectedDays.current) return;
+        selectedDays.current = days;
+        setWithinDays(days);
+        loadData();
+    };
+
+    const ready = !loading && loadedDays === withinDays;
+    const timeline = ready ? summary.timeline : [];
+    const overdueCount = timeline.filter(item => item.days < 0).length;
+    const dueCount = timeline.filter(item => item.days >= 0 && item.days <= withinDays).length;
+    const canExport = ready && !advancingKey;
 
     useEffect(() => {
         if (!externalFxInfo) {
@@ -151,7 +178,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
             const res = await api.advanceRenewal(item.kind, item.id);
             if (res.success) {
                 onNotify?.(`已顺延「${item.name}」至 ${res.data}`);
-                await loadData(withinDays);
+                await loadData();
                 onOverviewChanged?.();
             } else {
                 onNotify?.(res.message || '顺延失败', 'error');
@@ -162,7 +189,9 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
     };
 
     const handleExportIcs = async () => {
-        const ics = buildRenewalsIcs(summary.timeline, reminders);
+        if (!canExport) return;
+        const calendarItems = timeline.filter(item => item.days >= -30 && item.days <= withinDays);
+        const ics = buildRenewalsIcs(calendarItems, reminders);
         const filename = `googlemanager-renewals-${localTodayDay()}.ics`;
 
         if (isTauriRuntime()) {
@@ -234,7 +263,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
             if (res.success) {
                 onNotify?.(editingId ? '备忘已更新' : '备忘已创建');
                 setModalOpen(false);
-                await loadData(withinDays);
+                await loadData();
                 onOverviewChanged?.();
             } else {
                 onNotify?.(res.message || '保存备忘失败', 'error');
@@ -252,7 +281,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                     ? `已完成「${rem.title}」`
                     : `已顺延「${rem.title}」至 ${res.data?.dueAt || '下一期'}`,
             );
-            await loadData(withinDays);
+            await loadData();
             onOverviewChanged?.();
         } else {
             onNotify?.(res.message || '操作失败', 'error');
@@ -269,7 +298,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         const res = await api.deleteReminder(rem.id);
         if (res.success) {
             onNotify?.('已删除备忘');
-            await loadData(withinDays);
+            await loadData();
             onOverviewChanged?.();
         } else {
             onNotify?.(res.message || '删除失败', 'error');
@@ -299,14 +328,18 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                             label="续费时间范围"
                             options={RANGE_OPTIONS}
                             value={withinDays}
-                            onChange={setWithinDays}
+                            onChange={changeRange}
                         />
                         <GlassCapsule>
-                            <GlassButton onClick={() => loadData(withinDays)} disabled={loading} title="刷新数据">
+                            <GlassButton onClick={() => loadData()} disabled={loading} title="刷新数据">
                                 <FluentIcon name="sync" size={16} className={loading ? 'animate-spin' : ''} />
                                 <span>刷新</span>
                             </GlassButton>
-                            <GlassButton onClick={handleExportIcs} title="导出 iCalendar 日历文件">
+                            <GlassButton
+                                onClick={handleExportIcs}
+                                disabled={!canExport}
+                                title={`导出从 30 天前到 ${withinDays} 天后到期的资产（含首尾）及所有未完成备忘`}
+                            >
                                 <FluentIcon name="export" size={16} />
                                 <span>导出 .ics</span>
                             </GlassButton>
@@ -381,9 +414,16 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                         </div>
                         <div className="prov">
                             <FluentIcon name="calendar" size={16} style={{ color: 'var(--orange)' }} />
-                            <span>{withinDays} 天内即将到期</span>
-                            <span className="muted font-semibold" style={{ color: 'var(--text)' }}>
-                                {summary.timeline.length} 项
+                            <span>{withinDays} 天内到期（含今天）</span>
+                            <span className="muted font-semibold whitespace-nowrap" style={{ color: 'var(--text)' }}>
+                                {ready ? `${dueCount} 项` : '—'}
+                            </span>
+                        </div>
+                        <div className="prov">
+                            <FluentIcon name="calendar" size={16} style={{ color: 'var(--orange)' }} />
+                            <span>已逾期</span>
+                            <span className="muted font-semibold whitespace-nowrap" style={{ color: 'var(--text)' }}>
+                                {ready ? `${overdueCount} 项` : '—'}
                             </span>
                         </div>
                         <div className="prov">
@@ -400,20 +440,20 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                         <div className="section-h">
                             <h2>到期与续费时间线</h2>
                             <span className="muted text-[12px] tabular-nums">
-                                共 {summary.timeline.length} 项
+                                {ready && `共 ${timeline.length} 项`}
                             </span>
                         </div>
 
                         <div className="group">
-                            {summary.timeline.length === 0 ? (
+                            {timeline.length === 0 ? (
                                 <EmptyState
                                     icon="calendar"
-                                    title={loading ? '正在统计到期数据…' : `未来 ${withinDays} 天内暂无待续费资产`}
-                                    description="已配置到期日或计费周期的服务器、域名、AI 订阅与支付卡会自动汇聚到这里。"
+                                    title={loading ? '正在统计到期数据…' : ready ? `暂无逾期或 ${withinDays} 天内到期的资产` : '续费与备忘加载失败'}
+                                    description={!loading && !ready ? '请点击上方「刷新」重试。' : '已配置到期日或计费周期的服务器、域名、AI 订阅与支付卡会自动汇聚到这里。'}
                                 />
                             ) : (
                                 <ul className="rows logo-rows">
-                                    {summary.timeline.map(item => {
+                                    {timeline.map(item => {
                                         const badge = formatDaysBadge(item.days);
                                         const key = `${item.kind}:${item.id}`;
                                         const canAdvance = !item.fixedExpiry && (item.billingCycle === 'month' || item.billingCycle === 'year');

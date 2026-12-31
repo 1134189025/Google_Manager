@@ -1080,18 +1080,40 @@ pub fn advance_renewal(conn: &Connection, kind: &str, id: i64) -> Result<String,
     let anchor_day = anchor.filter(|d| (1..=31).contains(d)).unwrap_or(date.day());
     let shifted = add_months_clamped(date, months, anchor_day);
     let next = shifted.format("%Y-%m-%d").to_string();
-    tx.execute(
-        &format!("UPDATE {table} SET {col} = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"),
-        params![next, id],
-    )
-    .map_err(|e| e.to_string())?;
-    // 日期变化已触发旧锚点清理。仅短月截断时需要另存原定日，连续平年也逐次补写。
-    if shifted.day() < anchor_day {
-        tx.execute(
-            &format!("UPDATE {table} SET renewal_anchor_day = ?1 WHERE id = ?2"),
-            params![anchor_day, id],
+    let changed = tx
+        .execute(
+            &format!("UPDATE {table} SET {col} = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"),
+            params![next, id],
         )
         .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("顺延失败：到期日期未写入".to_string());
+    }
+    // 日期变化已触发旧锚点清理。仅短月截断时需要另存原定日，连续平年也逐次补写。
+    let expected_anchor = (shifted.day() < anchor_day).then_some(anchor_day);
+    if let Some(day) = expected_anchor {
+        let changed = tx
+            .execute(
+                &format!("UPDATE {table} SET renewal_anchor_day = ?1 WHERE id = ?2"),
+                params![day, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("顺延失败：原定日未写入".to_string());
+        }
+    }
+    // 影响行数不包含触发器内部更新，提交前还要核对原定日是否正确复位。
+    let saved: Option<(Option<String>, Option<u32>)> = tx
+        .query_row(
+            &format!("SELECT {col}, renewal_anchor_day FROM {table} WHERE id = ?1"),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("顺延失败：无法核对写入结果：{e}"))?;
+    let (saved_date, saved_anchor) = saved.ok_or("顺延失败：目标资产已不存在")?;
+    if saved_date.as_deref() != Some(next.as_str()) || saved_anchor != expected_anchor {
+        return Err("顺延失败：到期日期或原定日与预期不符".to_string());
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(next)

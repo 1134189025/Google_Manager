@@ -51,7 +51,7 @@ const mapBadgeTone = (tone) => {
  * Windows 11 Liquid Glass 首页总控台
  * - 顶部粘性工具栏 + 快捷操作玻璃胶囊（Ctrl+K 搜索 / Alt+N 导入 / Alt+E 导出）
  * - 排版数字统计条 + 统一人民币费用概览卡
- * - 即将到期续费与待办备忘双栏 + 8 大数字资产工作区磁贴 + 活跃浏览器与最近更新
+ * - 近期到期与续费与待办备忘双栏 + 8 大数字资产工作区磁贴 + 活跃浏览器与最近更新
  */
 const HomeView = ({
     summary,
@@ -150,7 +150,7 @@ const HomeView = ({
                 icon: 'calendar',
                 value: String(upcomingRenewals.length + pendingRemindersCount),
                 unit: '项',
-                sub: `到期 ${upcomingRenewals.length} · 备忘 ${pendingRemindersCount}`,
+                sub: `近期提醒 ${upcomingRenewals.length} · 备忘 ${pendingRemindersCount}`,
                 warn: upcomingRenewals.length > 0,
                 brands: [],
                 onClick: () => onNavigate?.('renewals'),
@@ -270,8 +270,8 @@ const HomeView = ({
                             {summaryFailed && <button type="button" className="btn link" onClick={onRetrySummary}>重试</button>}
                         </span>
                     ) : <>当前管理 <b>{stats.total}</b> 个谷歌账号</>}，本月周期费用折合{' '}
-                    <b>{formatCnyAmount(unifiedSpend.monthlyCny)}</b>，90 天内有{' '}
-                    <b>{upcomingRenewals.length}</b> 项待续费、<b>{pendingRemindersCount}</b> 条待办提醒。
+                    <b>{formatCnyAmount(unifiedSpend.monthlyCny)}</b>，首页展示{' '}
+                    <b>{upcomingRenewals.length}</b> 项近期续费提醒，另有 <b>{pendingRemindersCount}</b> 条待办提醒。
                 </p>
 
                 {/* 排版数字统计条（完整保留 aria-label="账号统计" 与 .gm-stat-item / .gm-stat-value） */}
@@ -370,7 +370,7 @@ const HomeView = ({
 
                         <div className="prov">
                             <FluentIcon name="calendar" size={16} style={{ color: 'var(--orange)' }} />
-                            <span>90 天内到期续费</span>
+                            <span title="从 30 天前到 90 天后，最多展示 6 项">近期续费提醒</span>
                             <span className="muted font-semibold" style={{ color: 'var(--text)' }}>
                                 {upcomingRenewals.length} 项
                             </span>
@@ -390,11 +390,11 @@ const HomeView = ({
                     </div>
                 </section>
 
-                {/* 即将到期续费 & 待办备忘提醒双栏 */}
+                {/* 近期到期与续费 & 待办备忘提醒双栏 */}
                 <div className="section cols">
-                    <section aria-label="即将到期续费">
+                    <section aria-label="近期到期与续费">
                         <div className="section-h">
-                            <h2>即将到期续费</h2>
+                            <h2>近期到期与续费</h2>
                             <button
                                 type="button"
                                 onClick={() => onNavigate?.('renewals')}
@@ -407,7 +407,7 @@ const HomeView = ({
                         <div className="group">
                             {upcomingRenewals.length > 0 ? (
                                 <ul className="rows logo-rows">
-                                    {upcomingRenewals.slice(0, 5).map(item => {
+                                    {upcomingRenewals.map(item => {
                                         const badge = formatDaysBadge(item.days);
                                         const cnyAmt = typeof item.billingAmount === 'number'
                                             ? convertToCny(item.billingAmount, item.billingCurrency, unifiedSpend.rate)
@@ -441,7 +441,7 @@ const HomeView = ({
                                     })}
                                 </ul>
                             ) : (
-                                <div className="gm-home-empty">近期暂无即将到期的资产续费</div>
+                                <div className="gm-home-empty">暂无近期到期与续费提醒</div>
                             )}
                         </div>
                     </section>
