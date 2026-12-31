@@ -225,10 +225,13 @@ const ServersView = ({
     const [mkdirName, setMkdirName] = useState('');
     const [showMkdirInput, setShowMkdirInput] = useState(false);
 
-    const sftpViewRef = useRef({ server: null, path: '.' });
-    useEffect(() => {
-        sftpViewRef.current = { server: sftpServer, path: sftpPath };
-    }, [sftpServer, sftpPath]);
+    // 目录请求开始即使旧请求失效，不等新路径渲染；关闭后重开同一目录也视为新面板。
+    const sftpRevision = useRef(0);
+    useEffect(() => () => { sftpRevision.current += 1; }, []);
+    const closeSftpBrowser = () => {
+        sftpRevision.current += 1;
+        setSftpServer(null);
+    };
 
     const serversRef = useRef([]);
     useEffect(() => {
@@ -512,9 +515,11 @@ const ServersView = ({
     // ─── SFTP 操作 ────────────────────────────────────────────────
     const loadSftpDir = useCallback(
         async (server, path = '.', { silent = false } = {}) => {
+            const revision = ++sftpRevision.current;
             setSftpLoading(true);
             try {
                 const res = await api.sftpListDir(server.id, path);
+                if (revision !== sftpRevision.current) return false;
                 if (!res.success || !res.data) {
                     if (silent) return false;
                     const mismatch = parseHostKeyMismatch(res.message);
@@ -535,7 +540,7 @@ const ServersView = ({
                 setSftpTruncated(Boolean(res.data.truncated));
                 return true;
             } finally {
-                setSftpLoading(false);
+                if (revision === sftpRevision.current) setSftpLoading(false);
             }
         },
         [onNotify],
@@ -543,6 +548,8 @@ const ServersView = ({
 
     const openSftpBrowser = async (server) => {
         setSftpServer(server);
+        setSftpPath('.');
+        setSftpPathInput('.');
         setSftpEntries([]);
         setShowMkdirInput(false);
         setMkdirName('');
@@ -571,42 +578,46 @@ const ServersView = ({
     };
 
     const handleSftpUpload = async () => {
-        if (!sftpServer) return;
+        if (!sftpServer || sftpLoading || sftpBusy) return;
+        const revision = sftpRevision.current;
         try {
             const localPath = await openFileDialog({
                 title: '选择要上传的本地文件',
                 multiple: false,
             });
-            if (!localPath || Array.isArray(localPath)) return;
+            if (!localPath || Array.isArray(localPath) || revision !== sftpRevision.current) return;
             const fileName = localPath.split(/[\\/]/).pop() || 'upload.bin';
             const remote = joinRemotePath(sftpPath, fileName);
             setSftpBusy(true);
             let res = await api.sftpUploadFile(sftpServer.id, localPath, remote, false);
             if (!res.success && res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)) {
+                if (revision !== sftpRevision.current) {
+                    onNotify?.(`上传已停止：${sftpServer.host} 已存在同名文件 ${remote}`, 'error');
+                    return;
+                }
                 const ok = await confirmDialog(
                     `远端已存在同名文件 "${remote}"，确定要覆盖吗？原内容将被替换，此操作不可撤销。`,
                     { title: '覆盖远端文件', okLabel: '覆盖', cancelLabel: '取消', kind: 'warning' },
                 );
-                if (!ok) return;
+                if (!ok || revision !== sftpRevision.current) return;
                 res = await api.sftpUploadFile(sftpServer.id, localPath, remote, true);
             }
             if (res.success) {
                 onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
-                await loadSftpDir(sftpServer, sftpPath);
             } else {
                 const message = res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)
                     ? res.message.slice(REMOTE_FILE_EXISTS_PREFIX.length)
                     : res.message;
                 if (UPLOAD_ATTENTION_PATTERN.test(message || '')) {
-                    await messageDialog(message, { title: '上传未正常完成', kind: 'error' });
+                    await messageDialog(`服务器：${sftpServer.host}:${sftpServer.port}\n${message}`, {
+                        title: '上传未正常完成', kind: 'error',
+                    });
                 } else {
                     onNotify?.(message || '上传失败', 'error');
                 }
-                // 等待期间用户可能已关闭窗口或切到别的服务器、目录
-                const view = sftpViewRef.current;
-                if (view.server?.id === sftpServer.id) {
-                    await loadSftpDir(view.server, view.path, { silent: true });
-                }
+            }
+            if (revision === sftpRevision.current) {
+                await loadSftpDir(sftpServer, sftpPath, { silent: !res.success });
             }
         } finally {
             setSftpBusy(false);
@@ -1511,7 +1522,7 @@ const ServersView = ({
                                 <button
                                     type="button"
                                     className="gm-btn gm-btn-ghost p-1"
-                                    onClick={() => setSftpServer(null)}
+                                    onClick={closeSftpBrowser}
                                 >
                                     <X size={16} />
                                 </button>
