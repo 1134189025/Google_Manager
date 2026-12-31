@@ -139,6 +139,14 @@ export function useMonitorSettings(active, isCurrent) {
                 if (res?.success) apply(null);
                 throw new Error(res?.message || '保存采集周期失败');
             }
+            if (saved !== minutes) {
+                const actual = saved === 0 ? '已关闭' : `每 ${saved} 分钟`;
+                // 读回旧周期不重置计时；意外的非零周期不能开启或加快采集。
+                const pause = saved !== 0 && saved !== current.current?.minutes;
+                if (pause) apply(null);
+                else if (saved === 0) apply(0);
+                throw new Error(`采集设置未保存，实际读回：${actual}。${pause ? '本页已暂停自动采集。' : ''}请再次点击「保存采集设置」重试。`);
+            }
             apply(saved);
             return true;
         } finally {
