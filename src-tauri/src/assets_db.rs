@@ -2858,7 +2858,8 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// 库中授权与请求开始时不是同一份则返回 None；否则返回应保存的令牌，以及库中令牌是否仍对应本次请求的结果。
+/// 调用方须先证明库中凭据与本次请求属于同一代授权。本次凭据已被另一路取代则返回 None；
+/// 否则返回应保存的令牌，以及本次请求的结果是否仍对应该令牌。
 /// 同一授权可能有多路请求并发刷新，附属字段或 JSON 格式的差异不能算作授权变更，否则会丢掉已轮换的 refresh token。
 fn merge_ai_oauth_tokens(
     start: &crate::ai_quota::StoredOAuthTokens,
@@ -2866,19 +2867,26 @@ fn merge_ai_oauth_tokens(
     stored: &crate::ai_quota::StoredOAuthTokens,
 ) -> Option<(crate::ai_quota::StoredOAuthTokens, bool)> {
     let start_refresh = non_blank(start.refresh_token.as_deref());
+    let updated_refresh = non_blank(updated.refresh_token.as_deref());
+    let rotated = updated_refresh.is_some() && updated_refresh != start_refresh;
+    let expiry = |t: &crate::ai_quota::StoredOAuthTokens| {
+        chrono::DateTime::parse_from_rfc3339(&t.token_expires_at).ok()
+    };
     if non_blank(stored.refresh_token.as_deref()) != start_refresh {
-        return None;
+        // 两路各自轮换时服务端只认后签发的一份；到期时间是换取时刻加有效期，可据此判断签发先后。
+        let issued_later = matches!(
+            (expiry(updated), expiry(stored)),
+            (Some(updated), Some(stored)) if updated > stored
+        );
+        if start_refresh.is_none() || !rotated || !issued_later {
+            return None;
+        }
     }
     let stored_access_changed = stored.access_token != start.access_token;
     if start_refresh.is_none() && stored_access_changed {
         return None;
     }
 
-    let updated_refresh = non_blank(updated.refresh_token.as_deref());
-    let rotated = updated_refresh.is_some() && updated_refresh != start_refresh;
-    let expiry = |t: &crate::ai_quota::StoredOAuthTokens| {
-        chrono::DateTime::parse_from_rfc3339(&t.token_expires_at).ok()
-    };
     let adopt = rotated
         || (updated.access_token != start.access_token
             && (!stored_access_changed || expiry(updated) > expiry(stored)));
