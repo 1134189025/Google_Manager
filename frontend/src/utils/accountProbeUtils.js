@@ -476,6 +476,8 @@ export function getAppealOutcomeMeta(outcome) {
             return { label: '已提交审核', tone: 'info' };
         case 'family_restricted':
             return { label: '家庭组受限', tone: 'warn' };
+        case 'unconfirmed':
+            return { label: '结果未确认', tone: 'warn' };
         case 'failed':
             return { label: '申诉失败', tone: 'error' };
         default:

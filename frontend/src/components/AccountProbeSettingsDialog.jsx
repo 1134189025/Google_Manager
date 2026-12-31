@@ -342,9 +342,13 @@ const AccountProbeSettingsDialog = ({
             const rootDir = String(protocolForm.firefoxProfileRoot ?? '').trim() || null;
             const res = await api.syncFirefoxProfileCookies(rootDir);
             if (res?.success && res.data) {
-                const { scanned = 0, matched = 0, imported = 0, failed = 0 } = res.data;
-                const summary = `Firefox / Camoufox Cookie 导入完成：扫描 ${scanned} 个目录，匹配 ${matched} 个，成功导入 ${imported} 个${failed > 0 ? `，失败 ${failed} 个` : ''}`;
-                onNotify?.(summary, failed > 0 && imported === 0 ? 'error' : 'success');
+                const { scanned = 0, matched = 0, imported = 0, kept = 0, failed = 0, details = [] } = res.data;
+                const summary = `Firefox / Camoufox Cookie 导入完成：扫描 ${scanned} 个目录，匹配 ${matched} 个，成功导入 ${imported} 个${kept > 0 ? `，未导入并保留原会话 ${kept} 个` : ''}${failed > 0 ? `，失败 ${failed} 个` : ''}`;
+                onNotify?.(summary, failed + kept > 0 && imported === 0 ? 'error' : 'success');
+                if (kept > 0) {
+                    setError(details.filter((line) => line.startsWith('[保留原会话]')).join('；')
+                        || `${kept} 个账号的新 Cookie 未通过归属核验，已保留原有会话`);
+                }
                 if (imported > 0) {
                     notifySettingsSaved({ cookiesSynced: res.data });
                 }

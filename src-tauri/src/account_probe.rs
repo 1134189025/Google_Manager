@@ -307,10 +307,13 @@ pub(crate) fn load_account_cookie_jar_and_config(
         Vec::new()
     };
 
+    // 来源目录可能已换号，旧记录的核验结论不适用于重新读取的 Cookie
+    let mut reloaded_from_firefox = false;
     if cookies.is_empty() {
         if let Some(ref src_path) = source_path {
             if let Ok(ff_cookies) = read_firefox_profile_cookies(Path::new(src_path)) {
                 cookies = ff_cookies;
+                reloaded_from_firefox = true;
             }
         }
     }
@@ -328,7 +331,7 @@ pub(crate) fn load_account_cookie_jar_and_config(
         runtime_config,
         protocol_enabled: settings.enabled,
         is_mismatch: false,
-        is_previously_verified,
+        is_previously_verified: is_previously_verified && !reloaded_from_firefox,
     })
 }
 

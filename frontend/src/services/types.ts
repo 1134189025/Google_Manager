@@ -1107,6 +1107,7 @@ export interface SyncFirefoxCookiesResult {
   scanned: number;
   matched: number;
   imported: number;
+  kept: number;
   failed: number;
   details: string[];
 }

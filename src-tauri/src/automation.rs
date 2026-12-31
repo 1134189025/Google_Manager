@@ -1556,6 +1556,8 @@ fn load_protocol_jar_status_for_account(
             Vec::new()
         };
 
+    // 来源目录可能已换号，旧记录的核验结论不适用于重新读取的 Cookie
+    let mut reloaded_from_firefox = false;
     if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
         if let Some(ref src_path) = stored.source_path {
             let trimmed = src_path.trim();
@@ -1565,6 +1567,7 @@ fn load_protocol_jar_status_for_account(
                 {
                     if google_protocol::cookies::has_valid_google_auth_cookies(&ff_cookies) {
                         cookies = ff_cookies;
+                        reloaded_from_firefox = true;
                     }
                 }
             }
@@ -1577,7 +1580,7 @@ fn load_protocol_jar_status_for_account(
 
     LoadedProtocolJar::Ready {
         jar: Arc::new(GoogleCookieJar::new(cookies)),
-        verified_for_email,
+        verified_for_email: verified_for_email && !reloaded_from_firefox,
     }
 }
 
@@ -6266,51 +6269,16 @@ async fn execute_protocol_appeal(
         },
     );
 
-    let appeal_fut = google_protocol::appeal::submit_antigravity_appeal(
+    // 停止/跳过由申诉流程内部响应；在外层 select! 丢弃 future 会连同已拿到的通路回执一起丢失
+    let is_cancelled = || check_abort_reason(inner, skip_requested, control).is_some();
+    let appeal_res = google_protocol::appeal::submit_antigravity_appeal(
         Arc::clone(&jar),
         email,
         &config.appeal_mode,
         &config.protocol_runtime,
-    );
-    let appeal_outcome = tokio::select! {
-        res = appeal_fut => Some(res),
-        _ = async {
-            loop {
-                if check_abort_reason(inner, skip_requested, control).is_some() {
-                    break;
-                }
-                sleep(Duration::from_millis(120)).await;
-            }
-        } => None,
-    };
-
-    let Some(appeal_res) = appeal_outcome else {
-        // 请求尚未完成即被用户取消/跳过，及时释放 worker，不落库未完成的申诉结果
-        if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
-            let (probe, account, status_synced) =
-                read_final_account_and_probe(db, account_id, old_status);
-            let finished_at = Utc::now().to_rfc3339();
-            update_item_state(
-                app,
-                inner,
-                job_id,
-                account_id,
-                probe,
-                account,
-                status_synced,
-                false,
-                |it| {
-                    it.status = status.to_string();
-                    it.step = status.to_string();
-                    it.message = Some(msg.to_string());
-                    it.finished_at = Some(finished_at);
-                    it.window_open = false;
-                    push_item_log(it, msg);
-                },
-            );
-        }
-        return;
-    };
+        &is_cancelled,
+    )
+    .await;
 
     let mut extra_logs: Vec<String> = Vec::new();
     let mut final_human_reason: Option<String> = None;
@@ -6353,18 +6321,30 @@ async fn execute_protocol_appeal(
                 "解封申诉未完全成功".to_string()
             };
 
-            // 无论随后是否收到停止/跳过信号，只要已拿到 Google 受理回执必先落库，绝不丢单
-            let patch = AccountAppealPatch {
-                appeal_outcome: Some(outcome_code.clone()),
-                appeal_mode: Some(result.mode.clone()),
-                appeal_message: Some(summary_msg.clone()),
-                appeal_checked_at: result.checked_at.clone(),
-            };
-            if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch) {
-                extra_logs.push(format!("写入申诉结果失败：{}", db_err));
+            // 无论随后是否收到停止/跳过信号，只要已拿到 Google 受理回执必先落库，绝不丢单；
+            // 提交前就已停止的没有新结论，保留库里上一次的申诉结果
+            if result.has_reportable_outcome() {
+                let patch = AccountAppealPatch {
+                    appeal_outcome: Some(outcome_code.clone()),
+                    appeal_mode: Some(result.mode.clone()),
+                    appeal_message: Some(summary_msg.clone()),
+                    appeal_checked_at: result.checked_at.clone(),
+                };
+                if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch)
+                {
+                    extra_logs.push(format!("写入申诉结果失败：{}", db_err));
+                }
             }
 
-            if result.ok {
+            if result.cancelled {
+                let (status, msg) = check_abort_reason(inner, skip_requested, control)
+                    .unwrap_or(("cancelled", "任务已停止"));
+                (
+                    status.to_string(),
+                    status.to_string(),
+                    format!("{}：{}", msg, summary_msg),
+                )
+            } else if result.ok {
                 ("succeeded".to_string(), outcome_code, summary_msg)
             } else {
                 ("failed".to_string(), outcome_code, summary_msg)

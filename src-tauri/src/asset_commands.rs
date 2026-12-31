@@ -1624,6 +1624,8 @@ pub struct SyncFirefoxCookiesResult {
     pub scanned: usize,
     pub matched: usize,
     pub imported: usize,
+    /// 新 Cookie 未通过归属核验，因而保留原有有效会话的账号数
+    pub kept: usize,
     pub failed: usize,
     pub details: Vec<String>,
 }
@@ -1723,6 +1725,23 @@ fn stored_cookies_verified_for_email(
         return false;
     };
     canonicalize_google_email_local(verified) == canonicalize_google_email_local(target_email)
+}
+
+/// 账号是否已有通过归属核验且仍含有效鉴权 Cookie 的记录；有则只允许被同样通过核验的 Cookie 替换
+fn has_usable_verified_cookies(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    email: &str,
+) -> Result<bool, String> {
+    let stored = assets_db::get_account_cookies(conn, account_id)?;
+    if !stored_cookies_verified_for_email(stored.as_ref(), false, email) {
+        return Ok(false);
+    }
+    let cookies = stored
+        .and_then(|record| serde_json::from_str::<Vec<GoogleCookie>>(&record.cookies_json).ok())
+        .map(google_protocol::cookies::sanitize_and_dedupe_cookies)
+        .unwrap_or_default();
+    Ok(google_protocol::cookies::has_valid_google_auth_cookies(&cookies))
 }
 
 async fn ensure_session_verified_before_protocol_op(
@@ -2178,6 +2197,12 @@ pub async fn import_account_cookies(
                 if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
                     return Err("导入校验期间该账号邮箱已变更或账号已删除，已放弃写入".to_string());
                 }
+                if has_usable_verified_cookies(&conn, account_id, &email)? {
+                    return Err(format!(
+                        "新 Cookie 未通过归属核验（{}），未导入，已保留该账号原有的有效 Cookie",
+                        err.to_user_message()
+                    ));
+                }
                 let _ = assets_db::save_account_cookies(
                     &conn,
                     account_id,
@@ -2209,6 +2234,12 @@ pub async fn import_account_cookies(
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
         return Err("导入期间该账号邮箱已变更或账号已删除，已放弃写入".to_string());
+    }
+    if has_usable_verified_cookies(&conn, account_id, &email)? {
+        return Err(
+            "该账号已有通过核验的有效 Cookie，未核验的新 Cookie 不能替换它，未导入；请开启导入后验活再试"
+                .to_string(),
+        );
     }
     assets_db::save_account_cookies(
         &conn,
@@ -2316,6 +2347,7 @@ pub async fn sync_firefox_profile_cookies(
         scanned: candidate_dirs.len(),
         matched: 0,
         imported: 0,
+        kept: 0,
         failed: 0,
         details: Vec::new(),
     };
@@ -2338,7 +2370,7 @@ pub async fn sync_firefox_profile_cookies(
             .unwrap_or_default();
 
         let dir_for_read = dir.clone();
-        let cookies = match tokio::task::spawn_blocking(move || {
+        let mut cookies = match tokio::task::spawn_blocking(move || {
             google_protocol::cookies::read_firefox_profile_cookies(&dir_for_read)
         })
         .await
@@ -2434,6 +2466,37 @@ pub async fn sync_firefox_profile_cookies(
 
         result.matched += 1;
 
+        let mut keep_reason = "新 Cookie 未经归属核验".to_string();
+        if status != "valid" {
+            let has_verified = {
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                has_usable_verified_cookies(&conn, account_id, &account_email)?
+            };
+            if has_verified {
+                let jar = Arc::new(GoogleCookieJar::new(cookies.clone()));
+                match google_protocol::session::verify_google_session(
+                    Arc::clone(&jar),
+                    &account_email,
+                    &runtime_cfg,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        status = "valid";
+                        verified_email = res.verified_email.or(Some(account_email.clone()));
+                        let snapshot = jar.snapshot();
+                        if !snapshot.is_empty() {
+                            cookies = snapshot;
+                        }
+                    }
+                    Err(err) => {
+                        keep_reason =
+                            format!("新 Cookie 未通过归属核验：{}", err.to_user_message());
+                    }
+                }
+            }
+        }
+
         let cookies_json = match serde_json::to_string(&cookies) {
             Ok(j) => j,
             Err(err) => {
@@ -2451,6 +2514,18 @@ pub async fn sync_firefox_profile_cookies(
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             if !assets_db::verify_account_email_unchanged(&conn, account_id, &account_email)? {
                 Ok(false)
+            } else if status != "valid"
+                && has_usable_verified_cookies(&conn, account_id, &account_email)?
+            {
+                result.kept += 1;
+                push_sync_detail(
+                    &mut result.details,
+                    format!(
+                        "[保留原会话] {} ← {}: {}",
+                        account_email, dir_name, keep_reason
+                    ),
+                );
+                continue;
             } else {
                 assets_db::save_account_cookies(
                     &conn,
@@ -2683,6 +2758,7 @@ pub async fn submit_antigravity_appeal(
         &email,
         requested_mode,
         &runtime_cfg,
+        &|| false,
     )
     .await;
     let now_rfc3339 = Utc::now().to_rfc3339();
