@@ -1262,7 +1262,7 @@ const AccountListView = ({
 
     const handleBatchRotateSecurity = useCallback(() => {
         if (selectedAccountIds.length === 0) {
-            onNotify?.('请先勾选至少一个账号后再执行批量改密 / 换 2FA', 'warning');
+            onNotify?.('请先勾选至少一个账号再打开批量改密设置', 'warning');
             return;
         }
         openAutomationCenter('rotate_security', 'selected', { startNew: true });
@@ -1909,10 +1909,10 @@ const AccountListView = ({
                                         selectedAccountIds.length > 0 ? 'selected' : 'filtered',
                                         { startNew: true },
                                     )}
-                                    title="批量自动修改 Google 登录密码与更换 Authenticator 2FA 密钥并写回管理器"
+                                    title="打开批量改密设置。自动更换或新增 2FA 已暂停"
                                 >
                                     <FluentIcon name="key" size={16} />
-                                    <span>改密/换2FA</span>
+                                    <span>改密设置</span>
                                 </GlassButton>
                             </>
                         )}

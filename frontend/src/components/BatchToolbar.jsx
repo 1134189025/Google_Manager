@@ -220,10 +220,10 @@ const BatchToolbar = ({
                         onMouseDown={preventFocusLoss}
                         disabled={busy}
                         className={btnClass}
-                        title="批量自动修改选中账号的 Google 登录密码与更换 Authenticator 2FA 密钥并写回管理器"
+                        title="打开批量改密设置。自动更换或新增 2FA 已暂停"
                     >
                         <FluentIcon name="key" size={15} />
-                        <span>批量改密/换2FA</span>
+                        <span>批量改密设置</span>
                     </button>
                 )}
 

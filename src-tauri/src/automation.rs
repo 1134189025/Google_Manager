@@ -307,9 +307,14 @@ impl BrowserAutomationManager {
         request: StartAutomationJobRequest,
         generation: u64,
     ) -> Result<AutomationJobSnapshot, String> {
+        let mode = request.mode.trim().to_ascii_lowercase();
+        // 缺省包含 2FA。新任务和重跑均在占位前整体拒绝，不降级为仅改密。
+        let rotate_totp = request.rotate_totp.unwrap_or(true);
+        if mode == "rotate_security" && rotate_totp {
+            return Err("目前无法可靠核实并同步 2FA，本次任务未执行，请手动核对。".into());
+        }
         // 先核对代际并阻止恢复，再占位；调度器接手后由 job_running 继续互斥。
         let _operation = crate::commands::account_operation(generation)?;
-        let mode = request.mode.trim().to_ascii_lowercase();
         if !matches!(
             mode.as_str(),
             "login_only"
@@ -411,7 +416,6 @@ impl BrowserAutomationManager {
             };
 
             let rotate_password = request.rotate_password.unwrap_or(true);
-            let rotate_totp = request.rotate_totp.unwrap_or(true);
             let password_mode = request
                 .password_mode
                 .as_deref()

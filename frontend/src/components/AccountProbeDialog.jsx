@@ -2121,10 +2121,10 @@ const AccountProbeDialog = ({
                                 className="gm-btn gm-btn-secondary text-xs"
                                 title={accountAutomating
                                     ? '该账号正在自动化任务中'
-                                    : '自动修改该账号的 Google 登录密码或更换 Authenticator 2FA 密钥并写回管理器'}
+                                    : '打开改密设置。自动更换或新增 2FA 已暂停'}
                             >
                                 <KeyRound size={13} />
-                                <span>改密 / 换 2FA</span>
+                                <span>改密设置</span>
                             </button>
                         )}
                         <button

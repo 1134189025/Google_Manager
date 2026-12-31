@@ -693,11 +693,11 @@ const EditModal = ({
                         {account?.id && typeof onOpenRotateSecurity === 'function' && (
                             <div className="gm-browser-panel flex items-center justify-between gap-2.5 flex-wrap">
                                 <div className="min-w-0">
-                                    <div className="text-xs font-medium gm-text-1">自动安全换密 / 换 2FA</div>
+                                    <div className="text-xs font-medium gm-text-1">自动改密设置</div>
                                     <p className="text-[11px] gm-text-3 leading-5">
                                         {hasUnsavedEmailChange
-                                            ? '邮箱已修改但尚未保存，请先保存后再执行自动改密 / 换 2FA'
-                                            : '通过该账号的独立浏览器自动修改 Google 登录密码或更换 Authenticator 2FA 密钥，并同步写回本地数据库。'}
+                                            ? '邮箱已修改但尚未保存，请先保存再打开改密设置'
+                                            : '目前无法可靠核实并同步 2FA，包含自动更换或新增 2FA 的任务已暂停。'}
                                     </p>
                                 </div>
                                 <button
@@ -713,10 +713,10 @@ const EditModal = ({
                                         ? '该账号正在自动化任务队列中'
                                         : hasUnsavedEmailChange
                                             ? '请先保存修改后的邮箱'
-                                            : '打开自动化任务中心为该账号自动修改密码或更换 2FA'}
+                                            : '打开改密设置。自动更换或新增 2FA 已暂停'}
                                 >
                                     <KeyRound size={13} />
-                                    <span>自动改密 / 换 2FA</span>
+                                    <span>改密设置</span>
                                 </button>
                             </div>
                         )}

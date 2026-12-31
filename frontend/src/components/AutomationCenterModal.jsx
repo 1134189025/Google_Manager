@@ -191,9 +191,9 @@ const MODE_CARDS = [
     },
     {
         id: 'rotate_security',
-        title: '自动改密 / 换 2FA',
-        subtitle: '安全修改登录密码并换绑 Authenticator 2FA 密钥',
-        desc: '有头自动修改登录密码与换绑 Authenticator 2FA，生效后自动写回管理器并刷新验证码',
+        title: '改密与 2FA 设置',
+        subtitle: '自动更换或新增 2FA 已暂停',
+        desc: '目前无法可靠核实并同步 2FA。包含此项的任务无法启动或重跑。',
         icon: KeyRound,
     },
 ];
@@ -247,6 +247,13 @@ const RUNNING_STATUS_SET = new Set([
 const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24];
 
 const ROTATE_META_STORAGE_KEY = 'gm.automation.rotateMetaByJobId';
+const TOTP_BLOCK_REASON = '目前无法可靠核实并同步 2FA，本次任务未执行，请手动核对。';
+const TOTP_RERUN_BLOCK_REASON = '目前无法可靠核实并同步 2FA，本次重跑未执行。原任务结果已保留，请手动核对。';
+
+function formatRerunAlert(reason) {
+    return reason === TOTP_RERUN_BLOCK_REASON ? reason : `无法重跑：${reason}`;
+}
+
 const JOB_OPTIONS_STORAGE_KEY = 'gm.automation.jobOptionsByJobId';
 const VALID_APPEAL_MODES = new Set(['both', 'appeal', 'form']);
 
@@ -314,7 +321,7 @@ function readStoredRotateMeta(jobId) {
         if (!entry || typeof entry !== 'object') return null;
         return {
             rotatePassword: Boolean(entry.rotatePassword),
-            rotateTotp: Boolean(entry.rotateTotp),
+            rotateTotp: entry.rotateTotp !== false,
             passwordMode: entry.passwordMode === 'custom' ? 'custom' : (entry.passwordMode === 'random' ? 'random' : null),
             passwordLength: entry.passwordLength != null ? Number(entry.passwordLength) || 16 : null,
             circuitBreakerThreshold: entry.circuitBreakerThreshold != null ? Number(entry.circuitBreakerThreshold) : 4,
@@ -402,7 +409,7 @@ const DEAD_END_STEP_BADGES = {
 };
 
 const PARTIAL_ROTATE_STEP_BADGES = {
-    partial_rotated_totp_failed: '密码已改 · 2FA 未完成',
+    partial_rotated_totp_failed: '密码已改 · 2FA 待核对',
     partial_rotated_totp_cancelled: '密码已改 · 2FA 已跳过',
 };
 
@@ -958,9 +965,8 @@ const AutomationCenterModal = ({
 
     const rotateValidationError = useMemo(() => {
         if (mode !== 'rotate_security') return '';
-        if (!rotatePassword && !rotateTotp) {
-            return '请至少勾选「修改 Google 登录密码」或「更换 / 新增 Authenticator 2FA 密钥」中的一项';
-        }
+        if (rotateTotp !== false) return TOTP_BLOCK_REASON;
+        if (!rotatePassword) return '未选择变更项，无法启动任务。';
         if (customPasswordError) {
             return customPasswordError;
         }
@@ -1199,6 +1205,12 @@ const AutomationCenterModal = ({
         if (scopeWarning) return scopeWarning;
         if (!hasFinishedJob || typeof guard.jobId !== 'string' || !guard.jobId.trim()
             || guard.jobId !== job.jobId || !Array.isArray(job.items)) return '原报告已失效，请发起新任务';
+        if (job.mode === 'rotate_security') {
+            const meta = lastRotateMetaByJobIdRef.current[guard.jobId] || readStoredRotateMeta(guard.jobId);
+            if (meta?.rotateTotp !== false || job.items.some(item =>
+                ['partial_rotated_totp_failed', 'partial_rotated_totp_cancelled'].includes(item?.step)
+            )) return TOTP_RERUN_BLOCK_REASON;
+        }
         const emailKey = value => typeof value === 'string'
             ? value.trim().replace(/[A-Z]/g, ch => ch.toLowerCase()) : '';
         const original = new Map(job.items.map(item => [item?.accountId, emailKey(item?.email)]));
@@ -1308,18 +1320,9 @@ const AutomationCenterModal = ({
             const storedMeta = (jobIdKey && lastRotateMetaByJobIdRef.current[jobIdKey])
                 || readStoredRotateMeta(jobIdKey);
 
-            // 找不回上次策略元数据（如跨会话重启）：绝不静默按默认「改密+换 2FA」开跑，退回配置页并预选失败账号
-            if (!storedMeta) {
-                markConfigEdited();
-                resetRotateConfigToDefault();
-                setMode('rotate_security');
-                setLockedSingleAccountId(null);
-                setLockedRerun(rerunGuard);
-                setViewMode('config');
-                onNotify?.(
-                    '未找到上次改密 / 换 2FA 策略记录，已为您预选异常账号，请确认策略与密码后再启动',
-                    'warning',
-                );
+            // 策略缺失或未明确排除 2FA 时保留原报告，不重置选择或替换任务。
+            if (storedMeta?.rotateTotp !== false) {
+                onNotify?.(TOTP_RERUN_BLOCK_REASON, 'warning');
                 return;
             }
 
@@ -1350,7 +1353,7 @@ const AutomationCenterModal = ({
             }
 
             if (!storedMeta.rotatePassword && !storedMeta.rotateTotp) {
-                onNotify?.('请先配置至少一项改密或换 2FA 策略后再重跑', 'error');
+                onNotify?.('原任务未选择变更项，无法重跑。', 'error');
                 return;
             }
 
@@ -1721,7 +1724,7 @@ const AutomationCenterModal = ({
                                             <KeyRound size={14} style={{ color: 'var(--primary)' }} />
                                             <span>改密与 2FA 换绑策略</span>
                                         </div>
-                                        <span className="text-[11px] gm-text-3">仅在 Google 页面确认生效后写回本地库</span>
+                                        <span className="text-[11px] gm-text-3">自动更换或新增 2FA 已暂停</span>
                                     </div>
 
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1737,7 +1740,7 @@ const AutomationCenterModal = ({
                                             />
                                             <span>
                                                 <span className="font-medium block">修改 Google 登录密码</span>
-                                                <span className="text-[10.5px] gm-text-3">自动跳转安全改密页，生效后立即更新账号密码</span>
+                                                <span className="text-[10.5px] gm-text-3">结果未确认时保留本地旧密码，请手动核对</span>
                                             </span>
                                         </label>
                                         <label className="flex items-start gap-2 text-xs cursor-pointer">
@@ -1752,15 +1755,15 @@ const AutomationCenterModal = ({
                                             />
                                             <span>
                                                 <span className="font-medium block">更换 / 新增 Authenticator 2FA 密钥</span>
-                                                <span className="text-[10.5px] gm-text-3">自动读取新密钥、校验 6 位码并回写 2FA 密钥</span>
+                                                <span className="text-[10.5px] gm-text-3">勾选后整项任务无法启动，密码也不会修改</span>
                                             </span>
                                         </label>
                                     </div>
 
-                                    {!rotatePassword && !rotateTotp && (
-                                        <div className="flex items-center gap-1.5 text-[11px] text-red-500 font-medium">
+                                    {(rotateTotp !== false || !rotatePassword) && (
+                                        <div role="alert" className="flex items-center gap-1.5 text-[11px] text-red-500 font-medium">
                                             <AlertTriangle size={13} className="shrink-0" />
-                                            <span>请至少勾选「修改 Google 登录密码」或「更换 / 新增 Authenticator 2FA 密钥」中的一项</span>
+                                            <span>{rotateValidationError}</span>
                                         </div>
                                     )}
 
@@ -1921,7 +1924,7 @@ const AutomationCenterModal = ({
                                     <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] text-[11px] gm-text-2 leading-relaxed">
                                         <ShieldCheck size={14} style={{ color: 'var(--primary)' }} className="shrink-0 mt-0.5" />
                                         <span>
-                                            启动前自动备份数据库；仅在 Google 页面明确确认生效后写回管理器；遇『无法验证身份』将自动结束该账号避免卡死；遇人机验证码将暂停等待人工后自动续跑
+                                            包含 2FA 变更的任务不会执行。仅改密任务启动前会备份数据库，结果未确认时请手动核对。
                                         </span>
                                     </div>
                                 </div>
@@ -2112,7 +2115,7 @@ const AutomationCenterModal = ({
                         </div>
 
                         {lockedWarning && (
-                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">无法重跑：{lockedWarning}</p>
+                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">{formatRerunAlert(lockedWarning)}</p>
                         )}
                         <div className="gm-modal-footer justify-between">
                             <div>
@@ -2489,7 +2492,13 @@ const AutomationCenterModal = ({
                                             const showDeadEndPasswordSavedBadge = Boolean(
                                                 deadEndBadgeLabel && rawStatusMessage.includes('密码已修改并保存'),
                                             );
-                                            const message = cleanAutomationLogText(item.message || item.step);
+                                            const normalizedMessage = String(item.message || '').trim().toLowerCase();
+                                            const usePartialReason = hasFinishedJob && job.mode === 'rotate_security'
+                                                && typeof partialRotateBadgeLabel === 'string'
+                                                && (!normalizedMessage || normalizedMessage === normalizedStep);
+                                            const message = usePartialReason
+                                                ? formatAutomationHumanReason(normalizedStep)
+                                                : cleanAutomationLogText(item.message || item.step);
                                             const cleanedMessage = /^(pending|preparing)$/i.test(message.trim()) ? '' : message;
                                             return (
                                                 <div
@@ -2536,10 +2545,10 @@ const AutomationCenterModal = ({
                                                             {showDeadEndPasswordSavedBadge && (
                                                                 <span
                                                                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium shrink-0 border border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200"
-                                                                    title="登录密码已修改并保存到本地，但后续 2FA 更换因风控/验证限制未完成"
+                                                                    title="登录密码已保存，2FA 变更结果未确认，请手动核对"
                                                                 >
                                                                     <AlertTriangle size={10} className="shrink-0" />
-                                                                    <span>密码已改 · 2FA 未完成</span>
+                                                                    <span>密码已改 · 2FA 待核对</span>
                                                                 </span>
                                                             )}
                                                             {agyMeta && (
@@ -2643,7 +2652,7 @@ const AutomationCenterModal = ({
                         </div>
 
                         {rerunWarning && (
-                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">无法重跑：{rerunWarning}</p>
+                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">{formatRerunAlert(rerunWarning)}</p>
                         )}
                         <div className="gm-modal-footer justify-between">
                             <div className="flex items-center gap-2">

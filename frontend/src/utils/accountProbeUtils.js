@@ -275,9 +275,9 @@ export function formatAutomationHumanReason(reason) {
         case 'worker_aborted':
             return '执行工作线程异常退出，任务项已自动终止';
         case 'partial_rotated_totp_failed':
-            return '新密码已修改并保存，仅 2FA 换绑未完成；请单独勾选「仅换 2FA」补齐，无需重复改密';
+            return '密码已修改并保存，2FA 变更结果未确认。自动换绑已暂停，请手动核对';
         case 'partial_rotated_totp_cancelled':
-            return '新密码已修改并保存，后续 2FA 换绑已跳过或取消；请按需单独补换 2FA';
+            return '密码已修改并保存，后续 2FA 换绑已跳过或取消。自动换绑已暂停，请手动核对';
         case 'unexpected_page':
             return '页面跳转异常（已自动退出）';
         case 'cookie_missing':
