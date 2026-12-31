@@ -26,6 +26,7 @@ use crate::browser;
 use crate::browser_probe::BrowserProbeCoordinator;
 use crate::cloudflare::{CloudflareDnsRecord, CloudflareZone, DnsRecordInput};
 use crate::colab_probe::{self, ColabOAuthConfigInput, ColabOAuthConfigView};
+use crate::cookie_session::{CookieReplacement, CookieSession};
 use crate::database::{self, Account, Database};
 use crate::fx::{self, ExchangeRateInfo};
 use crate::google_protocol::{
@@ -1664,9 +1665,10 @@ fn protocol_runtime_config_from_settings(settings: &ProtocolSettings) -> Protoco
     }
 }
 
-async fn parse_stored_cookies_or_reload_firefox(
+async fn load_stored_session_or_reload_firefox(
     stored: Option<&StoredAccountCookies>,
-) -> Result<(Vec<GoogleCookie>, bool, Option<String>), String> {
+    email: &str,
+) -> Result<CookieSession, String> {
     if let Some(record) = stored {
         if record.status.trim().eq_ignore_ascii_case("mismatch") {
             return Err(
@@ -1678,7 +1680,7 @@ async fn parse_stored_cookies_or_reload_firefox(
             if let Ok(parsed) = serde_json::from_str::<Vec<GoogleCookie>>(raw_json) {
                 let cleaned = google_protocol::cookies::sanitize_and_dedupe_cookies(parsed);
                 if google_protocol::cookies::has_valid_google_auth_cookies(&cleaned) {
-                    return Ok((cleaned, false, record.source_path.clone()));
+                    return Ok(CookieSession::new(record, email, cleaned, false));
                 }
             }
         }
@@ -1693,7 +1695,7 @@ async fn parse_stored_cookies_or_reload_firefox(
                 .map_err(|e| format!("读取 Firefox Cookie 线程异常: {e}"))?;
                 if let Ok(reloaded) = reloaded_res {
                     if google_protocol::cookies::has_valid_google_auth_cookies(&reloaded) {
-                        return Ok((reloaded, true, Some(trimmed)));
+                        return Ok(CookieSession::new(record, email, reloaded, true));
                     }
                 }
             }
@@ -1704,12 +1706,8 @@ async fn parse_stored_cookies_or_reload_firefox(
 
 fn stored_cookies_verified_for_email(
     stored: Option<&StoredAccountCookies>,
-    reloaded_from_firefox: bool,
     target_email: &str,
 ) -> bool {
-    if reloaded_from_firefox {
-        return false;
-    }
     let Some(record) = stored else {
         return false;
     };
@@ -1734,7 +1732,7 @@ fn has_usable_verified_cookies(
     email: &str,
 ) -> Result<bool, String> {
     let stored = assets_db::get_account_cookies(conn, account_id)?;
-    if !stored_cookies_verified_for_email(stored.as_ref(), false, email) {
+    if !stored_cookies_verified_for_email(stored.as_ref(), email) {
         return Ok(false);
     }
     let cookies = stored
@@ -1744,105 +1742,38 @@ fn has_usable_verified_cookies(
     Ok(google_protocol::cookies::has_valid_google_auth_cookies(&cookies))
 }
 
+/// 已有本地核验依据时仍需确认当前记录未被替换。
 async fn ensure_session_verified_before_protocol_op(
     db: &State<'_, Database>,
     account_id: i64,
     email: &str,
-    stored: Option<&StoredAccountCookies>,
-    reloaded_from_firefox: bool,
-    reloaded_source_path: Option<&str>,
-    jar: &Arc<GoogleCookieJar>,
+    session: &CookieSession,
     runtime_cfg: &ProtocolRuntimeConfig,
 ) -> Result<(), String> {
-    if stored_cookies_verified_for_email(stored, reloaded_from_firefox, email) {
-        return Ok(());
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        if !session.is_current(&conn)? { return Err("本地记录已变更，已中止".into()); }
+        if session.previously_verified { return Ok(()); }
     }
-
     let verify_res =
-        google_protocol::session::verify_google_session(Arc::clone(jar), email, runtime_cfg).await;
+        google_protocol::session::verify_google_session(session.jar(), email, runtime_cfg).await;
     let checked_at = Utc::now().to_rfc3339();
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     match verify_res {
         Ok(res) => {
-            let final_verified_email = res.verified_email.as_deref().or(Some(email));
-            let snapshot = jar.snapshot();
-            let snapshot_json = serde_json::to_string(&snapshot)
-                .map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
-
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
             if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
                 return Err("校验期间该账号邮箱已变更或账号已删除，已中止操作".to_string());
             }
-            if reloaded_from_firefox {
-                let _ = assets_db::save_account_cookies(
-                    &conn,
-                    account_id,
-                    &snapshot_json,
-                    snapshot.len() as i64,
-                    "firefox_sqlite",
-                    reloaded_source_path,
-                    final_verified_email,
-                    "valid",
-                    &checked_at,
-                );
-            }
-            let _ = assets_db::update_account_cookie_status(
-                &conn,
-                account_id,
-                &res.status,
-                final_verified_email,
-                &res.checked_at,
-            );
-            if res.status == "valid" {
-                let _ = assets_db::save_account_browser_login_status(
-                    &conn,
-                    account_id,
-                    "logged_in",
-                    &res.checked_at,
-                );
-            }
-            if !reloaded_from_firefox {
-                persist_dirty_cookies_if_changed(&conn, account_id, jar);
-            }
+            session.record_verified(&conn, res.verified_email.as_deref().filter(|_| res.ok), &res.checked_at)?;
             Ok(())
         }
         Err(err) => {
             if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
-                    let _ = assets_db::update_account_cookie_status(
-                        &conn,
-                        account_id,
-                        cookie_status,
-                        None,
-                        &checked_at,
-                    );
-                }
+                session.record_failure(&conn, cookie_status, None, &checked_at)?;
             }
             Err(format!("会话归属核验未通过，已中止操作：{}", err.to_user_message()))
         }
-    }
-}
-
-fn persist_dirty_cookies_if_changed(
-    conn: &rusqlite::Connection,
-    account_id: i64,
-    jar: &GoogleCookieJar,
-) {
-    if !jar.is_dirty() {
-        return;
-    }
-    let snapshot = jar.snapshot();
-    if snapshot.is_empty() {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string(&snapshot) {
-        let _ = assets_db::update_account_cookies_json_only(
-            conn,
-            account_id,
-            &json,
-            snapshot.len() as i64,
-        );
     }
 }
 
@@ -2074,6 +2005,16 @@ pub async fn import_account_cookies(
     generation: u64,
 ) -> Result<AccountCookieSummary, String> {
     let _operation = crate::commands::account_operation(generation)?;
+    let (email, runtime_cfg, clear_epoch) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let account = database::get_account_by_id(&conn, account_id)?;
+        let settings = assets_db::get_protocol_settings(&conn)?;
+        (
+            account.email,
+            protocol_runtime_config_from_settings(&settings),
+            crate::cookie_session::revision(&conn, account_id)?,
+        )
+    };
     let raw_cookies_opt = input
         .raw_cookies
         .as_deref()
@@ -2116,14 +2057,13 @@ pub async fn import_account_cookies(
         );
     }
 
-    let (email, runtime_cfg) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let account = database::get_account_by_id(&conn, account_id)?;
-        let settings = assets_db::get_protocol_settings(&conn)?;
-        (
-            account.email,
-            protocol_runtime_config_from_settings(&settings),
-        )
+    let replacement = |cookies| CookieReplacement {
+        account_id,
+        email: &email,
+        clear_epoch,
+        cookies,
+        source,
+        source_path: source_path.as_deref(),
     };
 
     if input.verify_now.unwrap_or(true) {
@@ -2153,105 +2093,50 @@ pub async fn import_account_cookies(
                 } else {
                     &final_cookies
                 };
-                let cookies_json = serde_json::to_string(to_save)
-                    .map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
-                let verified_email = res.verified_email.as_deref().or(Some(email.as_str()));
+                let verified_email = Some(res.verified_email.as_deref().filter(|_| res.ok).ok_or("缺少明确身份依据，已拒绝导入")?);
 
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
-                    return Err("导入校验期间该账号邮箱已变更或账号已删除，已放弃写入".to_string());
-                }
-                let _ = assets_db::save_account_cookies(
+                replacement(to_save).save(
                     &conn,
-                    account_id,
-                    &cookies_json,
-                    to_save.len() as i64,
-                    source,
-                    source_path.as_deref(),
+                    "unknown",
                     verified_email,
-                    "valid",
+                    Some(&res.checked_at),
                     &now_rfc3339,
                 )?;
-                let _ = assets_db::update_account_cookie_status(
-                    &conn,
-                    account_id,
-                    "valid",
-                    verified_email,
-                    &res.checked_at,
-                );
-                let _ = assets_db::save_account_browser_login_status(
-                    &conn,
-                    account_id,
-                    "logged_in",
-                    &res.checked_at,
-                );
                 return assets_db::get_account_cookie_summary(&conn, account_id);
             }
             Err(err) => {
-                let cookies_json = serde_json::to_string(&cookies)
-                    .map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
                 let cookie_status_opt = map_protocol_err_to_cookie_status(&err);
-                let save_status = cookie_status_opt.unwrap_or("unknown");
 
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
-                    return Err("导入校验期间该账号邮箱已变更或账号已删除，已放弃写入".to_string());
-                }
                 if has_usable_verified_cookies(&conn, account_id, &email)? {
                     return Err(format!(
                         "新 Cookie 未通过归属核验（{}），未导入，已保留该账号原有的有效 Cookie",
                         err.to_user_message()
                     ));
                 }
-                let _ = assets_db::save_account_cookies(
+                replacement(&cookies).save(
                     &conn,
-                    account_id,
-                    &cookies_json,
-                    cookies.len() as i64,
-                    source,
-                    source_path.as_deref(),
+                    cookie_status_opt.unwrap_or("unknown"),
                     None,
-                    save_status,
+                    cookie_status_opt.map(|_| now_rfc3339.as_str()),
                     &now_rfc3339,
                 )?;
-                if let Some(cookie_status) = cookie_status_opt {
-                    let _ = assets_db::update_account_cookie_status(
-                        &conn,
-                        account_id,
-                        cookie_status,
-                        None,
-                        &now_rfc3339,
-                    );
-                }
                 return assets_db::get_account_cookie_summary(&conn, account_id);
             }
         }
     }
 
-    let cookies_json =
-        serde_json::to_string(&cookies).map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
     let now_rfc3339 = Utc::now().to_rfc3339();
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
-        return Err("导入期间该账号邮箱已变更或账号已删除，已放弃写入".to_string());
-    }
     if has_usable_verified_cookies(&conn, account_id, &email)? {
         return Err(
             "该账号已有通过核验的有效 Cookie，未核验的新 Cookie 不能替换它，未导入；请开启导入后验活再试"
                 .to_string(),
         );
     }
-    assets_db::save_account_cookies(
-        &conn,
-        account_id,
-        &cookies_json,
-        cookies.len() as i64,
-        source,
-        source_path.as_deref(),
-        None,
-        "unknown",
-        &now_rfc3339,
-    )
+    replacement(&cookies).save(&conn, "unknown", None, None, &now_rfc3339)?;
+    assets_db::get_account_cookie_summary(&conn, account_id)
 }
 
 #[tauri::command]
@@ -2261,11 +2146,13 @@ pub async fn sync_firefox_profile_cookies(
     generation: u64,
 ) -> Result<SyncFirefoxCookiesResult, String> {
     let _operation = crate::commands::account_operation(generation)?;
-    let (settings, accounts) = {
+    let (settings, accounts, revisions) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let settings = assets_db::get_protocol_settings(&conn)?;
         let accounts = database::query_accounts(&conn, None)?;
-        (settings, accounts)
+        let revisions = accounts.iter().map(|a| Ok((a.id, crate::cookie_session::revision(&conn, a.id)?)))
+            .collect::<Result<HashMap<_, _>, String>>()?;
+        (settings, accounts, revisions)
     };
 
     let resolved_root = root_dir
@@ -2483,7 +2370,7 @@ pub async fn sync_firefox_profile_cookies(
                 {
                     Ok(res) => {
                         status = "valid";
-                        verified_email = res.verified_email.or(Some(account_email.clone()));
+                        verified_email = res.verified_email.filter(|_| res.ok);
                         let snapshot = jar.snapshot();
                         if !snapshot.is_empty() {
                             cookies = snapshot;
@@ -2497,64 +2384,26 @@ pub async fn sync_firefox_profile_cookies(
             }
         }
 
-        let cookies_json = match serde_json::to_string(&cookies) {
-            Ok(j) => j,
-            Err(err) => {
-                result.failed += 1;
-                push_sync_detail(
-                    &mut result.details,
-                    format!("[序列化失败] {}: {}", account_email, err),
-                );
-                continue;
-            }
-        };
-
         let extracted_at = Utc::now().to_rfc3339();
-        let save_res: Result<bool, String> = {
+        let save_res = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if !assets_db::verify_account_email_unchanged(&conn, account_id, &account_email)? {
-                Ok(false)
-            } else if status != "valid"
-                && has_usable_verified_cookies(&conn, account_id, &account_email)?
-            {
-                result.kept += 1;
-                push_sync_detail(
-                    &mut result.details,
-                    format!(
-                        "[保留原会话] {} ← {}: {}",
-                        account_email, dir_name, keep_reason
-                    ),
-                );
-                continue;
-            } else {
-                assets_db::save_account_cookies(
-                    &conn,
-                    account_id,
-                    &cookies_json,
-                    cookies.len() as i64,
-                    "firefox_sqlite",
-                    Some(&dir_str),
-                    verified_email.as_deref(),
-                    status,
-                    &extracted_at,
-                )?;
-                if status == "valid" {
-                    let _ = assets_db::update_account_cookie_status(
-                        &conn,
-                        account_id,
-                        "valid",
-                        verified_email.as_deref(),
-                        &extracted_at,
-                    );
-                    let _ = assets_db::save_account_browser_login_status(
-                        &conn,
-                        account_id,
-                        "logged_in",
-                        &extracted_at,
-                    );
+            if verified_email.is_none() {
+                if has_usable_verified_cookies(&conn, account_id, &account_email)? {
+                    result.kept += 1;
+                } else {
+                    result.failed += 1;
                 }
-                Ok(true)
+                push_sync_detail(&mut result.details, format!("[拒绝写入] {}", keep_reason));
+                continue;
             }
+            CookieReplacement {
+                account_id,
+                email: &account_email,
+                clear_epoch: *revisions.get(&account_id).ok_or("缺少本地记录版本")?,
+                cookies: &cookies,
+                source: "firefox_sqlite",
+                source_path: Some(&dir_str),
+            }.save(&conn, status, verified_email.as_deref(), Some(&extracted_at), &extracted_at).map(|_| true)
         };
 
         match save_res {
@@ -2611,57 +2460,20 @@ pub async fn verify_account_cookie_session(
         )
     };
 
-    let (cookies, reloaded_from_firefox, reloaded_source_path) =
-        parse_stored_cookies_or_reload_firefox(stored.as_ref()).await?;
-
-    let jar = Arc::new(GoogleCookieJar::new(cookies));
+    let session = load_stored_session_or_reload_firefox(stored.as_ref(), &email).await?;
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        session.require_current(&conn)?;
+    }
     let verify_res =
-        google_protocol::session::verify_google_session(Arc::clone(&jar), &email, &runtime_cfg)
-            .await;
+        google_protocol::session::verify_google_session(session.jar(), &email, &runtime_cfg).await;
     let checked_at = Utc::now().to_rfc3339();
 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let email_unchanged = assets_db::verify_account_email_unchanged(&conn, account_id, &email)?;
 
     match verify_res {
         Ok(res) => {
-            if email_unchanged {
-                let final_verified_email = res.verified_email.as_deref().or(Some(email.as_str()));
-                if reloaded_from_firefox {
-                    let snapshot = jar.snapshot();
-                    let snapshot_json = serde_json::to_string(&snapshot)
-                        .map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
-                    let _ = assets_db::save_account_cookies(
-                        &conn,
-                        account_id,
-                        &snapshot_json,
-                        snapshot.len() as i64,
-                        "firefox_sqlite",
-                        reloaded_source_path.as_deref(),
-                        final_verified_email,
-                        &res.status,
-                        &res.checked_at,
-                    );
-                }
-                let _ = assets_db::update_account_cookie_status(
-                    &conn,
-                    account_id,
-                    &res.status,
-                    final_verified_email,
-                    &res.checked_at,
-                );
-                if res.status == "valid" {
-                    let _ = assets_db::save_account_browser_login_status(
-                        &conn,
-                        account_id,
-                        "logged_in",
-                        &res.checked_at,
-                    );
-                }
-                if !reloaded_from_firefox {
-                    persist_dirty_cookies_if_changed(&conn, account_id, &jar);
-                }
-            }
+            session.record_verified(&conn, res.verified_email.as_deref().filter(|_| res.ok), &res.checked_at)?;
             let summary = assets_db::get_account_cookie_summary(&conn, account_id)?;
             Ok(ProtocolSessionVerifyCommandResult {
                 ok: res.ok,
@@ -2676,16 +2488,8 @@ pub async fn verify_account_cookie_session(
             let status_str = map_protocol_err_to_cookie_status(&err)
                 .unwrap_or("error")
                 .to_string();
-            if email_unchanged {
-                if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
-                    let _ = assets_db::update_account_cookie_status(
-                        &conn,
-                        account_id,
-                        cookie_status,
-                        None,
-                        &checked_at,
-                    );
-                }
+            if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
+                session.record_failure(&conn, cookie_status, None, &checked_at)?;
             }
             let summary = assets_db::get_account_cookie_summary(&conn, account_id)?;
             Ok(ProtocolSessionVerifyCommandResult {
@@ -2731,21 +2535,9 @@ pub async fn submit_antigravity_appeal(
         )
     };
 
-    let (cookies, reloaded_from_firefox, reloaded_source_path) =
-        parse_stored_cookies_or_reload_firefox(stored.as_ref()).await?;
-    let jar = Arc::new(GoogleCookieJar::new(cookies));
-
-    ensure_session_verified_before_protocol_op(
-        &db,
-        account_id,
-        &email,
-        stored.as_ref(),
-        reloaded_from_firefox,
-        reloaded_source_path.as_deref(),
-        &jar,
-        &runtime_cfg,
-    )
-    .await?;
+    let session = load_stored_session_or_reload_firefox(stored.as_ref(), &email).await?;
+    ensure_session_verified_before_protocol_op(&db, account_id, &email, &session, &runtime_cfg)
+        .await?;
 
     let requested_mode = mode
         .as_deref()
@@ -2754,7 +2546,7 @@ pub async fn submit_antigravity_appeal(
         .unwrap_or("both");
 
     let appeal_res = google_protocol::appeal::submit_antigravity_appeal(
-        Arc::clone(&jar),
+        session.jar(),
         &email,
         requested_mode,
         &runtime_cfg,
@@ -2768,60 +2560,30 @@ pub async fn submit_antigravity_appeal(
             let db_outcome =
                 google_protocol::appeal::resolve_appeal_db_outcome_from_result(&res).to_string();
 
-            let db_message = if res.mode == "both" && !res.ok && res.appeal_page_ok && !res.form_ok
-            {
-                let form_detail = if !res.form_message.trim().is_empty() {
-                    res.form_message.trim()
-                } else {
-                    "表单提交失败"
-                };
-                if res.summary_outcome.trim().is_empty() {
-                    format!("官网已提交但表单失败：{}", form_detail)
-                } else {
-                    format!(
-                        "官网已提交但表单失败：{}（{}）",
-                        form_detail,
-                        res.summary_outcome.trim()
-                    )
-                }
-            } else if res.mode == "form" && !res.ok && res.needs_login {
-                if res.summary_outcome.trim().is_empty() {
-                    "Google 网页登录态已失效，请重新登录或更新 Cookie 后再提交表单".to_string()
-                } else {
-                    format!("登录态已失效：{}", res.summary_outcome.trim())
-                }
-            } else {
-                res.summary_outcome.clone()
-            };
+            let db_message = res.db_message();
 
             let patch = AccountAppealPatch {
                 appeal_outcome: Some(db_outcome),
                 appeal_mode: Some(res.mode.clone()),
-                appeal_message: if db_message.trim().is_empty() {
-                    None
-                } else {
-                    Some(db_message)
-                },
+                appeal_message: Some(db_message.clone()),
                 appeal_checked_at: res.checked_at.clone(),
             };
 
             let probe = {
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
                 if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
-                    return Err("申诉期间该账号邮箱已变更或账号已删除，已放弃写入结果".to_string());
+                    return Err(format!(
+                        "申诉已执行（{}），但回执未保存：申诉期间该账号邮箱已变更或账号已删除",
+                        db_message
+                    ));
                 }
                 if res.needs_login {
-                    let _ = assets_db::update_account_cookie_status(
-                        &conn,
-                        account_id,
-                        "expired",
-                        None,
-                        &res.checked_at,
-                    );
+                    let _ = session.record_failure(&conn, "expired", None, &res.checked_at);
                 } else {
-                    persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+                    let _ = session.record_refreshed(&conn);
                 }
-                assets_db::save_account_appeal_result(&conn, account_id, &patch)?
+                session.save_receipt(&conn, &patch)
+                    .map_err(|e| format!("申诉已执行（{}），但回执未保存：{}", db_message, e))?
             };
 
             Ok(AntigravityAppealCommandResult {
@@ -2862,20 +2624,18 @@ pub async fn submit_antigravity_appeal(
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
                 if assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
                     if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
-                        let _ = assets_db::update_account_cookie_status(
-                            &conn,
-                            account_id,
-                            cookie_status,
-                            None,
-                            &now_rfc3339,
-                        );
+                        let _ =
+                            session.record_failure(&conn, cookie_status, None, &now_rfc3339);
                     }
                     if !err.is_login_error() {
-                        persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+                        let _ = session.record_refreshed(&conn);
                     }
-                    assets_db::save_account_appeal_result(&conn, account_id, &patch)?
+                    session.save_receipt(&conn, &patch)?
                 } else {
-                    return Err("申诉期间该账号邮箱已变更或账号已删除，已放弃写入结果".to_string());
+                    return Err(format!(
+                        "申诉失败（{}），且回执未保存：申诉期间该账号邮箱已变更或账号已删除",
+                        err_msg
+                    ));
                 }
             };
 
@@ -2923,23 +2683,11 @@ pub async fn probe_account_flow(
         )
     };
 
-    let (cookies, reloaded_from_firefox, reloaded_source_path) =
-        parse_stored_cookies_or_reload_firefox(stored.as_ref()).await?;
-    let jar = Arc::new(GoogleCookieJar::new(cookies));
+    let session = load_stored_session_or_reload_firefox(stored.as_ref(), &email).await?;
+    ensure_session_verified_before_protocol_op(&db, account_id, &email, &session, &runtime_cfg)
+        .await?;
 
-    ensure_session_verified_before_protocol_op(
-        &db,
-        account_id,
-        &email,
-        stored.as_ref(),
-        reloaded_from_firefox,
-        reloaded_source_path.as_deref(),
-        &jar,
-        &runtime_cfg,
-    )
-    .await?;
-
-    let flow_res = google_protocol::flow::probe_flow_credits(Arc::clone(&jar), &runtime_cfg).await;
+    let flow_res = google_protocol::flow::probe_flow_credits(session.jar(), &runtime_cfg).await;
     let now_rfc3339 = Utc::now().to_rfc3339();
 
     let mut warnings: Vec<String> = Vec::new();
@@ -2996,19 +2744,22 @@ pub async fn probe_account_flow(
         if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
             return Err("检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果".to_string());
         }
-        if let Some(cookie_status) = err_cookie_status {
-            let _ = assets_db::update_account_cookie_status(
-                &conn,
-                account_id,
-                cookie_status,
-                None,
-                &now_rfc3339,
-            );
-        }
+        if !session.is_current(&conn)? { return Err("本地记录已变更，已放弃写入检测结果".into()); }
+        let superseded = match err_cookie_status {
+            Some(cookie_status) => {
+                !session.record_failure(&conn, cookie_status, None, &now_rfc3339)?
+            }
+            None => false,
+        };
         if allow_persist_dirty {
-            persist_dirty_cookies_if_changed(&conn, account_id, &jar);
+            let _ = session.record_refreshed(&conn);
         }
-        let probe = assets_db::save_account_flow_result(&conn, account_id, &patch)?;
+        let probe = if superseded {
+            warnings.push("检测期间该账号的 Cookie 已被更换或清除，本次登录失败结论未写入".to_string());
+            assets_db::get_account_probe_by_id(&conn, account_id)?
+        } else {
+            assets_db::save_account_flow_result(&conn, account_id, &patch)?
+        };
         let account = database::get_account_by_id(&conn, account_id)?;
         (probe, account)
     };

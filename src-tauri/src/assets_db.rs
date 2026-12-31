@@ -2,6 +2,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use crate::cookie_session;
 
 /// 新增扩展表初始化（幂等，在 PRAGMA foreign_keys = ON 之后调用）
 pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
@@ -295,7 +296,7 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
-    Ok(())
+    cookie_session::install(conn)
 }
 
 /// 所有扩展表定义（按外键依赖拓扑序排列，删除时倒序，恢复时正序）
@@ -3438,6 +3439,8 @@ pub struct AccountAppealPatch {
 #[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct StoredAccountCookies {
+    #[serde(skip)]
+    pub(crate) revision: cookie_session::Revision,
     pub account_id: i64,
     pub cookies_json: String,
     pub source: String,
@@ -4700,7 +4703,13 @@ pub fn save_account_appeal_result(
              appeal_checked_at = ?4,
              last_checked_at = ?4,
              updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?5",
+         WHERE account_id = ?5
+           AND CASE appeal_outcome
+                 WHEN 'approved' THEN 4 WHEN 'not_banned' THEN 4 WHEN 'submitted' THEN 3
+                 WHEN 'family_restricted' THEN 2 WHEN 'unconfirmed' THEN 1 ELSE 0 END
+            <= CASE ?1
+                 WHEN 'approved' THEN 4 WHEN 'not_banned' THEN 4 WHEN 'submitted' THEN 3
+                 WHEN 'family_restricted' THEN 2 WHEN 'unconfirmed' THEN 1 ELSE 0 END",
         params![
             patch.appeal_outcome,
             patch.appeal_mode,
@@ -4735,6 +4744,7 @@ pub fn get_account_cookies(
     conn: &Connection,
     account_id: i64,
 ) -> Result<Option<StoredAccountCookies>, String> {
+    let revision = cookie_session::revision(conn, account_id)?;
     conn.query_row(
         "SELECT c.account_id, c.cookies_json, c.source, c.source_path, c.verified_email,
                 c.status, c.cookie_count, c.extracted_at, c.last_verified_at, c.updated_at
@@ -4744,6 +4754,7 @@ pub fn get_account_cookies(
         [account_id],
         |row| {
             Ok(StoredAccountCookies {
+                revision,
                 account_id: row.get("account_id")?,
                 cookies_json: row.get("cookies_json")?,
                 source: row.get("source")?,
@@ -4865,70 +4876,15 @@ pub fn save_account_cookies(
     get_account_cookie_summary(conn, account_id)
 }
 
-#[allow(dead_code)]
-pub fn update_account_cookie_status(
-    conn: &Connection,
-    account_id: i64,
-    status: &str,
-    verified_email: Option<&str>,
-    verified_at: &str,
-) -> Result<(), String> {
-    let clean_status = {
-        let trimmed = status.trim();
-        if trimmed.is_empty() {
-            "unknown"
-        } else {
-            trimmed
-        }
-    };
-    let clean_verified_email = verified_email.map(str::trim).filter(|s| !s.is_empty());
-    let clean_verified_at = verified_at.trim();
-
-    conn.execute(
-        "UPDATE account_cookies
-         SET status = ?1,
-             verified_email = COALESCE(?2, verified_email),
-             last_verified_at = ?3,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?4",
-        params![
-            clean_status,
-            clean_verified_email,
-            clean_verified_at,
-            account_id,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn update_account_cookies_json_only(
-    conn: &Connection,
-    account_id: i64,
-    cookies_json: &str,
-    cookie_count: i64,
-) -> Result<(), String> {
-    conn.execute(
-        "UPDATE account_cookies
-         SET cookies_json = ?1,
-             cookie_count = ?2,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE account_id = ?3",
-        params![cookies_json, cookie_count.max(0), account_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[allow(dead_code)]
 pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM account_cookies WHERE account_id = ?1",
-        [account_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if tx.execute("DELETE FROM account_cookies WHERE account_id = ?1", [account_id])
+        .map_err(|e| e.to_string())? == 0 {
+        // 无现存记录也要阻止正在进行的导入在清除之后写入。
+        tx.execute("INSERT INTO temp.gm_revision VALUES (?1,1) ON CONFLICT(id) DO UPDATE SET rev=rev+1", [account_id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 pub fn set_account_manual_status_lock(

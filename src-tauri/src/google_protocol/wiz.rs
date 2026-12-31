@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
@@ -57,6 +57,7 @@ pub struct WizSession {
     thykhd_token: String,
     rapt_token: String,
     req_seq: AtomicU64,
+    last_batch_status: AtomicU16,
 }
 
 impl WizSession {
@@ -76,6 +77,7 @@ impl WizSession {
             thykhd_token: String::new(),
             rapt_token: String::new(),
             req_seq: AtomicU64::new(100_000),
+            last_batch_status: AtomicU16::new(0),
         })
     }
 
@@ -85,6 +87,14 @@ impl WizSession {
 
     pub fn jar(&self) -> &Arc<GoogleCookieJar> {
         &self.jar
+    }
+
+    /// 最近一次 `exec_wiz_batch` 收到的 HTTP 状态码；未收到响应时为 `None`
+    pub fn last_batch_status(&self) -> Option<u16> {
+        match self.last_batch_status.load(Ordering::Relaxed) {
+            0 => None,
+            code => Some(code),
+        }
     }
 
     pub fn user_agent(&self) -> &str {
@@ -294,6 +304,7 @@ impl WizSession {
             req_builder = req_builder.header("X-Goog-Ext-525002608-Jspb", ext);
         }
 
+        self.last_batch_status.store(0, Ordering::Relaxed);
         let resp = req_builder.send().await.map_err(|e| {
             ProtocolError::Network(format!("调用 Wiz RPC ({}) 网络失败: {e}", rpc_ids.join(",")))
         })?;
@@ -311,6 +322,8 @@ impl WizSession {
         }
 
         let status = resp.status();
+        self.last_batch_status
+            .store(status.as_u16(), Ordering::Relaxed);
         let body = read_body_limited(resp, MAX_BATCH_RESP_BYTES).await?;
 
         if status.as_u16() == 429 {

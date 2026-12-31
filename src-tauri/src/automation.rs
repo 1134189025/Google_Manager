@@ -30,12 +30,13 @@ use crate::browser;
 use crate::browser_probe::{self, BrowserProbeCoordinator, verify_google_session_on_cdp};
 use crate::cdp::{self, CdpClient};
 use crate::colab_probe;
+use crate::cookie_session::{CookieReplacement, CookieSession};
 use crate::database::{self, Account, Database};
 use crate::google_auto_login::{
     self, GoogleLoginCredentials, HumanTakeoverInfo, LoginControl, LoginGoal,
 };
 use crate::google_protocol::{
-    self, ProtocolError, ProtocolRuntimeConfig, cookies::GoogleCookieJar,
+    self, ProtocolError, ProtocolRuntimeConfig,
 };
 use crate::membership_probe;
 use crate::security_rotate_password::{self, SecurityRotateStepOutcome};
@@ -246,6 +247,7 @@ struct ActiveItemRuntime {
     profile_dir: PathBuf,
     control: LoginControl,
     skip_requested: Arc<AtomicBool>,
+    cookie_clear_epoch: crate::cookie_session::Revision,
 }
 
 struct BreakerState {
@@ -1378,28 +1380,60 @@ fn save_login_status_short_lock(
     }
 }
 
-/// 短锁更新账号 Cookie 状态（核对邮箱未变，不跨 await 持锁）
-fn update_cookie_status_short_lock(
+/// 短锁记录会话核验通过；库中 Cookie 已被换掉时不写入
+fn record_session_verified(
     db: &Database,
-    account_id: i64,
-    expected_email: &str,
-    status: &str,
+    session: &CookieSession,
     verified_email: Option<&str>,
+) -> bool {
+    let now = Utc::now().to_rfc3339();
+    db.0.lock()
+        .is_ok_and(|conn| session.record_verified(&conn, verified_email, &now).is_ok())
+}
+
+fn stop_changed_session(app: &AppHandle, inner: &AutomationInner, job_id: &str, account_id: i64) {
+    update_item_state(
+        app,
+        inner,
+        job_id,
+        account_id,
+        None,
+        None,
+        false,
+        false,
+        |it| {
+            it.status = "skipped".into();
+            it.step = "session_changed".into();
+            it.message = Some("身份依据不足或本地记录已变更，已中止".into());
+            it.finished_at = Some(Utc::now().to_rfc3339());
+            it.window_open = false;
+        },
+    );
+}
+
+/// 短锁记录会话失效 / 串号；库中 Cookie 已被换掉时不写入
+fn record_session_failure(
+    db: &Database,
+    session: &CookieSession,
+    cookie_status: &str,
+    login_status: Option<&str>,
 ) {
     let now = Utc::now().to_rfc3339();
     if let Ok(conn) = db.0.lock() {
-        if assets_db::verify_account_email_unchanged(&conn, account_id, expected_email)
-            .unwrap_or(false)
-        {
-            let _ = assets_db::update_account_cookie_status(
-                &conn,
-                account_id,
-                status,
-                verified_email,
-                &now,
-            );
-        }
+        let _ = session.record_failure(&conn, cookie_status, login_status, &now);
     }
+}
+
+/// 短锁回写被 `Set-Cookie` 刷新的 Cookie；库中 Cookie 已被换掉时不写入
+fn persist_refreshed_session(db: &Database, session: &CookieSession) {
+    if let Ok(conn) = db.0.lock() {
+        let _ = session.record_refreshed(&conn);
+    }
+}
+
+fn session_is_current(db: &Database, session: &CookieSession) -> bool {
+    db.0.lock()
+        .is_ok_and(|conn| session.is_current(&conn).unwrap_or(false))
 }
 
 /// 将 `ProtocolError` 映射为 `account_cookies.status`、人工原因与浏览器登录态同步值
@@ -1436,37 +1470,30 @@ async fn extract_and_save_cookies_from_cdp(
     account_id: i64,
     email: &str,
     verified_email: Option<&str>,
+    clear_epoch: crate::cookie_session::Revision,
 ) -> Result<usize, String> {
     let raw_cdp_cookies = cdp.get_google_cookies().await?;
     let cookies = google_protocol::cookies::from_cdp_cookies(raw_cdp_cookies);
     if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
         return Err("浏览器中未检测到有效的 Google 登录认证 Cookie，已保留原有记录".to_string());
     }
-    let count = cookies.len();
-    let json = serde_json::to_string(&cookies)
-        .map_err(|e| format!("序列化 Google Cookie 失败：{}", e))?;
     let now = Utc::now().to_rfc3339();
-    let verified = verified_email
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(Some(email));
+    let verified = verified_email.map(str::trim).filter(|s| !s.is_empty());
+    if verified.is_none() {
+        return Err("缺少明确身份依据".into());
+    }
 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
-        return Err("沉淀 Cookie 时该账号邮箱已变更或已删除，已跳过写入".to_string());
-    }
-    assets_db::save_account_cookies(
-        &conn,
+    CookieReplacement {
         account_id,
-        &json,
-        count as i64,
-        "cdp_extract",
-        None,
-        verified,
-        "valid",
-        &now,
-    )?;
-    Ok(count)
+        email,
+        clear_epoch,
+        cookies: &cookies,
+        source: "cdp_extract",
+        source_path: None,
+    }
+    .save(&conn, "unknown", verified, None, &now)?;
+    Ok(cookies.len())
 }
 
 /// 在自动化任务成功节点尝试沉淀浏览器 Cookie：仅写条目日志，绝不让主流程失败
@@ -1481,12 +1508,19 @@ async fn try_extract_cookies_with_log(
     verified_email: Option<&str>,
     stage_label: &str,
 ) {
+    let Some(clear_epoch) = ({
+        let active = inner.active_items.lock().unwrap_or_else(|e| e.into_inner());
+        active.get(&account_id).map(|r| r.cookie_clear_epoch)
+    }) else {
+        return;
+    };
     let log_line = match extract_and_save_cookies_from_cdp(
         cdp,
         db,
         account_id,
         email,
         verified_email,
+        clear_epoch,
     )
     .await
     {
@@ -1510,17 +1544,13 @@ async fn try_extract_cookies_with_log(
 
 /// 短锁加载账号协议 Cookie 的判定结果（区分可用、缺失与串号 `mismatch`）。
 enum LoadedProtocolJar {
-    Ready {
-        jar: Arc<GoogleCookieJar>,
-        /// 本地 Cookie 是否已通过归属核验（`status == "valid"` 且 `verified_email` 经 canonicalize 匹配目标邮箱）
-        verified_for_email: bool,
-    },
+    Ready(CookieSession),
     Mismatch,
     Missing,
 }
 
-/// 短锁读取账号已沉淀 Cookie（若 JSON 为空但存在 `source_path` 则尝试读取 Firefox `cookies.sqlite`），
-/// 明确拒绝 `status == "mismatch"` 的串号 Cookie，并同时返回是否已通过目标邮箱归属核验。
+/// 短锁读取账号已沉淀 Cookie（若无有效内容但存在 `source_path` 则尝试读取 Firefox `cookies.sqlite`），
+/// 明确拒绝 `status == "mismatch"` 的串号 Cookie。返回的会话须先通过归属核验才能使用。
 fn load_protocol_jar_status_for_account(
     db: &Database,
     account_id: i64,
@@ -1540,15 +1570,6 @@ fn load_protocol_jar_status_for_account(
         return LoadedProtocolJar::Mismatch;
     }
 
-    let expected_canon = browser_probe::canonicalize_google_email(expected_email);
-    let verified_for_email = stored.status.eq_ignore_ascii_case("valid")
-        && !expected_canon.is_empty()
-        && stored
-            .verified_email
-            .as_deref()
-            .map(browser_probe::canonicalize_google_email)
-            .is_some_and(|v| !v.is_empty() && v == expected_canon);
-
     let mut cookies: Vec<google_protocol::cookies::GoogleCookie> =
         if !stored.cookies_json.trim().is_empty() {
             serde_json::from_str(&stored.cookies_json).unwrap_or_default()
@@ -1556,7 +1577,6 @@ fn load_protocol_jar_status_for_account(
             Vec::new()
         };
 
-    // 来源目录可能已换号，旧记录的核验结论不适用于重新读取的 Cookie
     let mut reloaded_from_firefox = false;
     if !google_protocol::cookies::has_valid_google_auth_cookies(&cookies) {
         if let Some(ref src_path) = stored.source_path {
@@ -1578,46 +1598,23 @@ fn load_protocol_jar_status_for_account(
         return LoadedProtocolJar::Missing;
     }
 
-    LoadedProtocolJar::Ready {
-        jar: Arc::new(GoogleCookieJar::new(cookies)),
-        verified_for_email: verified_for_email && !reloaded_from_firefox,
-    }
+    LoadedProtocolJar::Ready(CookieSession::new(
+        &stored,
+        expected_email,
+        cookies,
+        reloaded_from_firefox,
+    ))
 }
 
 /// 短锁读取账号已沉淀 Cookie（若状态为 `mismatch` 同样拒绝加载返回 `None`）。
-fn load_protocol_jar_for_account(db: &Database, account_id: i64) -> Option<Arc<GoogleCookieJar>> {
-    match load_protocol_jar_status_for_account(db, account_id, "") {
-        LoadedProtocolJar::Ready { jar, .. } => Some(jar),
-        LoadedProtocolJar::Mismatch | LoadedProtocolJar::Missing => None,
-    }
-}
-
-/// 若协议请求期间通过 `Set-Cookie` 更新了 CookieJar，短锁核对邮箱未变后回写 JSON
-fn persist_dirty_protocol_jar(
+fn load_protocol_jar_for_account(
     db: &Database,
     account_id: i64,
     email: &str,
-    jar: &GoogleCookieJar,
-) {
-    if !jar.is_dirty() {
-        return;
-    }
-    let snapshot = jar.snapshot();
-    if !google_protocol::cookies::has_valid_google_auth_cookies(&snapshot) {
-        return;
-    }
-    let Ok(json) = serde_json::to_string(&snapshot) else {
-        return;
-    };
-    if let Ok(conn) = db.0.lock() {
-        if assets_db::verify_account_email_unchanged(&conn, account_id, email).unwrap_or(false) {
-            let _ = assets_db::update_account_cookies_json_only(
-                &conn,
-                account_id,
-                &json,
-                snapshot.len() as i64,
-            );
-        }
+) -> Option<CookieSession> {
+    match load_protocol_jar_status_for_account(db, account_id, email) {
+        LoadedProtocolJar::Ready(session) => Some(session),
+        LoadedProtocolJar::Mismatch | LoadedProtocolJar::Missing => None,
     }
 }
 
@@ -1626,9 +1623,11 @@ fn persist_flow_probe_short_lock(
     db: &Database,
     account_id: i64,
     email: &str,
+    session: &CookieSession,
     patch: &AccountFlowPatch,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    session.require_current(&conn)?;
     if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
         return Err("检测期间该账号邮箱已变更或已删除".to_string());
     }
@@ -1640,9 +1639,11 @@ fn persist_membership_probe_short_lock(
     db: &Database,
     account_id: i64,
     email: &str,
+    session: &CookieSession,
     patch: &AccountMembershipPatch,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    session.require_current(&conn)?;
     if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
         return Err("检测期间该账号邮箱已变更或已删除".to_string());
     }
@@ -1652,15 +1653,11 @@ fn persist_membership_probe_short_lock(
 /// 短锁将纯协议申诉结果写入 `account_probes`（核对邮箱未变）
 fn persist_appeal_result_short_lock(
     db: &Database,
-    account_id: i64,
-    email: &str,
+    session: &CookieSession,
     patch: &AccountAppealPatch,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    if !assets_db::verify_account_email_unchanged(&conn, account_id, email)? {
-        return Err("申诉期间该账号邮箱已变更或已删除".to_string());
-    }
-    assets_db::save_account_appeal_result(&conn, account_id, patch).map(|_| ())
+    session.save_receipt(&conn, patch).map(|_| ())
 }
 
 async fn execute_automation_item(
@@ -1728,6 +1725,7 @@ async fn execute_automation_item(
                     gemini_override,
                     colab_override,
                     browser_settings,
+                    crate::cookie_session::revision(&conn, account_id)?,
                 ))
             })(),
             Err(e) => Err(e),
@@ -1742,6 +1740,7 @@ async fn execute_automation_item(
         gemini_override,
         colab_override,
         browser_settings,
+        cookie_clear_epoch,
     ) = match snapshot_res {
         Ok(v) => v,
         Err(err) => {
@@ -1804,6 +1803,7 @@ async fn execute_automation_item(
                 profile_dir: profile_dir.clone(),
                 control: control.clone(),
                 skip_requested: skip_requested.clone(),
+                cookie_clear_epoch,
             },
         );
     }
@@ -2465,7 +2465,10 @@ async fn execute_login_only(
 
     // ─── 纯协议验活短路：已开启协议加速且勾选跳过已登录时，优先免开浏览器验活 ────
     if config.protocol_enabled && config.skip_already_logged_in {
-        if let Some(jar) = load_protocol_jar_for_account(db, account_id) {
+        if let Some(session) = load_protocol_jar_for_account(db, account_id, email) {
+            if !session_is_current(db, &session) {
+                return stop_changed_session(app, inner, job_id, account_id);
+            }
             update_item_state(
                 app,
                 inner,
@@ -2484,17 +2487,20 @@ async fn execute_login_only(
             );
 
             match google_protocol::session::verify_google_session(
-                Arc::clone(&jar),
+                session.jar(),
                 email,
                 &config.protocol_runtime,
             )
             .await
             {
                 Ok(res) => {
-                    let verified = res.verified_email.as_deref().or(Some(email));
-                    update_cookie_status_short_lock(db, account_id, email, "valid", verified);
-                    save_login_status_short_lock(db, account_id, email, "logged_in");
-                    persist_dirty_protocol_jar(db, account_id, email, &jar);
+                    if !record_session_verified(
+                        db,
+                        &session,
+                        res.verified_email.as_deref().filter(|_| res.ok),
+                    ) {
+                        return stop_changed_session(app, inner, job_id, account_id);
+                    }
                     let (probe, account, status_synced) =
                         read_final_account_and_probe(db, account_id, old_status);
                     let finished_at = Utc::now().to_rfc3339();
@@ -2524,10 +2530,7 @@ async fn execute_login_only(
                 Err(err) => {
                     let (cookie_st, _, login_st) = classify_protocol_session_error(&err);
                     if let Some(st) = cookie_st {
-                        update_cookie_status_short_lock(db, account_id, email, st, None);
-                    }
-                    if let Some(lst) = login_st {
-                        save_login_status_short_lock(db, account_id, email, lst);
+                        record_session_failure(db, &session, st, login_st);
                     }
                     // 仅在非串号/非登录失效时才考虑回写；verify_google_session 未通过意味着会话归属未确认，绝不回写脏 Cookie
                     let log_msg = format!(
@@ -2839,18 +2842,7 @@ async fn execute_login_only(
             Ok(outcome) => match outcome.status.as_str() {
                 "already_logged_in" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
-                    try_extract_cookies_with_log(
-                        app,
-                        inner,
-                        job_id,
-                        &cdp_client,
-                        db,
-                        account_id,
-                        email,
-                        Some(email),
-                        "登录确认",
-                    )
-                    .await;
+                    // 仅有任务目标邮箱，不将它作为新记录的身份依据。
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -2875,18 +2867,7 @@ async fn execute_login_only(
                 }
                 "done" => {
                     save_login_status_short_lock(db, account_id, email, "logged_in");
-                    try_extract_cookies_with_log(
-                        app,
-                        inner,
-                        job_id,
-                        &cdp_client,
-                        db,
-                        account_id,
-                        email,
-                        Some(email),
-                        "登录完成",
-                    )
-                    .await;
+                    // 登录完成本身不能证明新记录归属。
                     if config.close_browser_after_login {
                         managed_proc.close_gracefully(Some(&cdp_client)).await;
                         clear_active_item_pid(inner, account_id);
@@ -3180,7 +3161,10 @@ async fn execute_full_probe(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some(jar) = load_protocol_jar_for_account(db, account_id) {
+        if let Some(session) = load_protocol_jar_for_account(db, account_id, email) {
+            if !session_is_current(db, &session) {
+                return stop_changed_session(app, inner, job_id, account_id);
+            }
             update_item_state(
                 app,
                 inner,
@@ -3199,23 +3183,20 @@ async fn execute_full_probe(
             );
 
             match google_protocol::session::verify_google_session(
-                Arc::clone(&jar),
+                session.jar(),
                 email,
                 &config.protocol_runtime,
             )
             .await
             {
                 Ok(res) => {
-                    let verified_email = res.verified_email.as_deref().unwrap_or(email);
+                    let Some(verified_email) = res.verified_email.as_deref().filter(|_| res.ok) else {
+                        return stop_changed_session(app, inner, job_id, account_id);
+                    };
                     let mut protocol_session_poisoned = false;
-                    update_cookie_status_short_lock(
-                        db,
-                        account_id,
-                        email,
-                        "valid",
-                        Some(verified_email),
-                    );
-                    save_login_status_short_lock(db, account_id, email, "logged_in");
+                    if !record_session_verified(db, &session, Some(verified_email)) {
+                        return stop_changed_session(app, inner, job_id, account_id);
+                    }
 
                     // 1) 未完成 Colab 时走纯协议探测 Colab CCU
                     if !colab_done
@@ -3242,7 +3223,7 @@ async fn execute_full_probe(
 
                         let checked_at = Utc::now().to_rfc3339();
                         match google_protocol::colab::probe_colab_ccu(
-                            Arc::clone(&jar),
+                            session.jar(),
                             Some(verified_email),
                             &config.protocol_runtime,
                         )
@@ -3266,12 +3247,11 @@ async fn execute_full_probe(
                                 let persist_res = {
                                     let conn = db.0.lock().map_err(|e| e.to_string());
                                     match conn {
+                                        Ok(conn) if !session.is_current(&conn).unwrap_or(false) => {
+                                            Err("本地记录已变更".into())
+                                        }
                                         Ok(conn) => persist_colab_probe_if_consistent(
-                                            &conn,
-                                            account_id,
-                                            email,
-                                            None,
-                                            &patch,
+                                            &conn, account_id, email, None, &patch,
                                         ),
                                         Err(e) => Err(e),
                                     }
@@ -3308,13 +3288,17 @@ async fn execute_full_probe(
                                     colab_checked_at: checked_at,
                                     clear_balance_on_error: false,
                                 };
-                                if let Ok(conn) = db.0.lock() {
+                                if err.is_login_error() && !session_is_current(db, &session) {
+                                    // 失败属于已被换掉的旧会话
+                                } else if let Ok(conn) = db.0.lock() {
+                                    if !session.is_current(&conn).unwrap_or(false) {
+                                        drop(conn);
+                                        return stop_changed_session(
+                                            app, inner, job_id, account_id,
+                                        );
+                                    }
                                     let _ = persist_colab_probe_if_consistent(
-                                        &conn,
-                                        account_id,
-                                        email,
-                                        None,
-                                        &patch,
+                                        &conn, account_id, email, None, &patch,
                                     );
                                 }
                             }
@@ -3346,7 +3330,7 @@ async fn execute_full_probe(
 
                         let checked_at = Utc::now().to_rfc3339();
                         match google_protocol::flow::probe_flow_credits(
-                            Arc::clone(&jar),
+                            session.jar(),
                             &config.protocol_runtime,
                         )
                         .await
@@ -3370,9 +3354,9 @@ async fn execute_full_probe(
                                     flow_checked_at: flow.checked_at,
                                     clear_credits_on_error: false,
                                 };
-                                if let Err(err) =
-                                    persist_flow_probe_short_lock(db, account_id, email, &patch)
-                                {
+                                if let Err(err) = persist_flow_probe_short_lock(
+                                    db, account_id, email, &session, &patch,
+                                ) {
                                     errors.push(err);
                                 }
                             }
@@ -3413,8 +3397,11 @@ async fn execute_full_probe(
                                     flow_checked_at: checked_at,
                                     clear_credits_on_error: false,
                                 };
-                                let _ =
-                                    persist_flow_probe_short_lock(db, account_id, email, &patch);
+                                if !err.is_login_error() || session_is_current(db, &session) {
+                                    let _ = persist_flow_probe_short_lock(
+                                        db, account_id, email, &session, &patch,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3443,7 +3430,7 @@ async fn execute_full_probe(
                         );
 
                         match google_protocol::membership::probe_membership(
-                            Arc::clone(&jar),
+                            session.jar(),
                             verified_email,
                             &config.protocol_runtime,
                         )
@@ -3455,7 +3442,7 @@ async fn execute_full_probe(
                                 }
                                 if let Some(patch) = membership_patch(&mem) {
                                     match persist_membership_probe_short_lock(
-                                        db, account_id, email, &patch,
+                                        db, account_id, email, &session, &patch,
                                     ) {
                                         Ok(()) => notes.push(format_membership_note(&mem)),
                                         Err(err) => notes.push(format!("Google One 订阅资料/家庭组保存失败：{err}")),
@@ -3509,16 +3496,13 @@ async fn execute_full_probe(
                     }
 
                     if !protocol_session_poisoned {
-                        persist_dirty_protocol_jar(db, account_id, email, &jar);
+                        persist_refreshed_session(db, &session);
                     }
                 }
                 Err(err) => {
                     let (cookie_st, _, login_st) = classify_protocol_session_error(&err);
                     if let Some(st) = cookie_st {
-                        update_cookie_status_short_lock(db, account_id, email, st, None);
-                    }
-                    if let Some(lst) = login_st {
-                        save_login_status_short_lock(db, account_id, email, lst);
+                        record_session_failure(db, &session, st, login_st);
                     }
                     // 会话核验未通过时绝不回写脏 Cookie，避免串号或失效 Cookie 覆盖本地记录
                     let log_msg = format!(
@@ -5595,7 +5579,10 @@ async fn execute_protocol_probe(
                     );
                 }
             }
-            LoadedProtocolJar::Ready { jar, .. } => {
+            LoadedProtocolJar::Ready(session) => {
+                if !session_is_current(db, &session) {
+                    return stop_changed_session(app, inner, job_id, account_id);
+                }
                 update_item_state(
                     app,
                     inner,
@@ -5614,23 +5601,21 @@ async fn execute_protocol_probe(
                 );
 
                 match google_protocol::session::verify_google_session(
-                    Arc::clone(&jar),
+                    session.jar(),
                     email,
                     &config.protocol_runtime,
                 )
                 .await
                 {
                     Ok(res) => {
-                        let verified_email = res.verified_email.as_deref().unwrap_or(email);
+                        let Some(verified_email) = res.verified_email.as_deref().filter(|_| res.ok)
+                        else {
+                            return stop_changed_session(app, inner, job_id, account_id);
+                        };
                         let mut protocol_session_poisoned = false;
-                        update_cookie_status_short_lock(
-                            db,
-                            account_id,
-                            email,
-                            "valid",
-                            Some(verified_email),
-                        );
-                        save_login_status_short_lock(db, account_id, email, "logged_in");
+                        if !record_session_verified(db, &session, Some(verified_email)) {
+                            return stop_changed_session(app, inner, job_id, account_id);
+                        }
 
                         // 3a) 未完成的 Colab
                         if !colab_done
@@ -5657,7 +5642,7 @@ async fn execute_protocol_probe(
 
                             let checked_at = Utc::now().to_rfc3339();
                             match google_protocol::colab::probe_colab_ccu(
-                                Arc::clone(&jar),
+                                session.jar(),
                                 Some(verified_email),
                                 &config.protocol_runtime,
                             )
@@ -5680,12 +5665,13 @@ async fn execute_protocol_probe(
                                     let persist_res = {
                                         let conn = db.0.lock().map_err(|e| e.to_string());
                                         match conn {
+                                            Ok(conn)
+                                                if !session.is_current(&conn).unwrap_or(false) =>
+                                            {
+                                                Err("本地记录已变更".into())
+                                            }
                                             Ok(conn) => persist_colab_probe_if_consistent(
-                                                &conn,
-                                                account_id,
-                                                email,
-                                                None,
-                                                &patch,
+                                                &conn, account_id, email, None, &patch,
                                             ),
                                             Err(e) => Err(e),
                                         }
@@ -5709,13 +5695,17 @@ async fn execute_protocol_probe(
                                         colab_checked_at: checked_at,
                                         clear_balance_on_error: false,
                                     };
-                                    if let Ok(conn) = db.0.lock() {
+                                    if err.is_login_error() && !session_is_current(db, &session) {
+                                        // 失败属于已被换掉的旧会话
+                                    } else if let Ok(conn) = db.0.lock() {
+                                        if !session.is_current(&conn).unwrap_or(false) {
+                                            drop(conn);
+                                            return stop_changed_session(
+                                                app, inner, job_id, account_id,
+                                            );
+                                        }
                                         let _ = persist_colab_probe_if_consistent(
-                                            &conn,
-                                            account_id,
-                                            email,
-                                            None,
-                                            &patch,
+                                            &conn, account_id, email, None, &patch,
                                         );
                                     }
                                 }
@@ -5747,7 +5737,7 @@ async fn execute_protocol_probe(
 
                             let checked_at = Utc::now().to_rfc3339();
                             match google_protocol::flow::probe_flow_credits(
-                                Arc::clone(&jar),
+                                session.jar(),
                                 &config.protocol_runtime,
                             )
                             .await
@@ -5771,7 +5761,7 @@ async fn execute_protocol_probe(
                                         clear_credits_on_error: false,
                                     };
                                     if let Err(err) = persist_flow_probe_short_lock(
-                                        db, account_id, email, &patch,
+                                        db, account_id, email, &session, &patch,
                                     ) {
                                         errors.push(err);
                                     }
@@ -5800,9 +5790,11 @@ async fn execute_protocol_probe(
                                         flow_checked_at: checked_at,
                                         clear_credits_on_error: false,
                                     };
-                                    let _ = persist_flow_probe_short_lock(
-                                        db, account_id, email, &patch,
-                                    );
+                                    if !err.is_login_error() || session_is_current(db, &session) {
+                                        let _ = persist_flow_probe_short_lock(
+                                            db, account_id, email, &session, &patch,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -5832,7 +5824,7 @@ async fn execute_protocol_probe(
                             );
 
                             match google_protocol::membership::probe_membership(
-                                Arc::clone(&jar),
+                                session.jar(),
                                 verified_email,
                                 &config.protocol_runtime,
                             )
@@ -5844,7 +5836,7 @@ async fn execute_protocol_probe(
                                         notes.push("Google One 订阅资料/家庭组未获取：未登录".to_string());
                                     } else if let Some(patch) = membership_patch(&mem) {
                                         match persist_membership_probe_short_lock(
-                                            db, account_id, email, &patch,
+                                            db, account_id, email, &session, &patch,
                                         ) {
                                             Ok(()) => notes.push(format_membership_note(&mem)),
                                             Err(err) => notes.push(format!("Google One 订阅资料/家庭组保存失败：{err}")),
@@ -5873,17 +5865,14 @@ async fn execute_protocol_probe(
                         }
 
                         if !protocol_session_poisoned {
-                            persist_dirty_protocol_jar(db, account_id, email, &jar);
+                            persist_refreshed_session(db, &session);
                         }
                     }
                     Err(err) => {
                         let (cookie_st, human_reason_opt, login_st) =
                             classify_protocol_session_error(&err);
                         if let Some(st) = cookie_st {
-                            update_cookie_status_short_lock(db, account_id, email, st, None);
-                        }
-                        if let Some(lst) = login_st {
-                            save_login_status_short_lock(db, account_id, email, lst);
+                            record_session_failure(db, &session, st, login_st);
                         }
                         // 核验失败（含串号与登录失效）绝不回写脏 Cookie
 
@@ -6043,13 +6032,9 @@ async fn execute_protocol_appeal(
         return;
     }
 
-    // 2. 加载本地 Cookie（拒绝已标记 mismatch 的串号 Cookie，并检查是否已验活归属）
-    let (jar, verified_for_email) = match load_protocol_jar_status_for_account(db, account_id, email)
-    {
-        LoadedProtocolJar::Ready {
-            jar,
-            verified_for_email,
-        } => (jar, verified_for_email),
+    // 2. 加载本地 Cookie（拒绝已标记 mismatch 的串号 Cookie）
+    let session = match load_protocol_jar_status_for_account(db, account_id, email) {
+        LoadedProtocolJar::Ready(session) => session,
         LoadedProtocolJar::Mismatch => {
             let (probe, account, status_synced) =
                 read_final_account_and_probe(db, account_id, old_status);
@@ -6104,9 +6089,10 @@ async fn execute_protocol_appeal(
         }
     };
 
-    // 2.5 防串号强核验：若本地 Cookie 未曾通过归属核验（status != "valid" 或 verified_email 不匹配目标邮箱），
-    // 发起申诉前必须先调用 verify_google_session 确认归属，绝不拿未验过归属的 Cookie 替别的账号提交解封申诉
-    if !verified_for_email {
+    if !session_is_current(db, &session) {
+        return stop_changed_session(app, inner, job_id, account_id);
+    }
+    if !session.previously_verified {
         update_item_state(
             app,
             inner,
@@ -6125,7 +6111,7 @@ async fn execute_protocol_appeal(
         );
 
         let verify_fut = google_protocol::session::verify_google_session(
-            Arc::clone(&jar),
+            session.jar(),
             email,
             &config.protocol_runtime,
         );
@@ -6170,26 +6156,22 @@ async fn execute_protocol_appeal(
 
         match verify_res {
             Ok(res) => {
-                let verified_email = res.verified_email.as_deref().unwrap_or(email);
-                update_cookie_status_short_lock(
-                    db,
-                    account_id,
-                    email,
-                    "valid",
-                    Some(verified_email),
-                );
-                save_login_status_short_lock(db, account_id, email, "logged_in");
-                persist_dirty_protocol_jar(db, account_id, email, &jar);
+                let Some(verified_email) = res.verified_email.as_deref().filter(|_| res.ok) else {
+                    return stop_changed_session(app, inner, job_id, account_id);
+                };
+                if !record_session_verified(db, &session, Some(verified_email)) {
+                    return stop_changed_session(app, inner, job_id, account_id);
+                }
             }
             Err(err) => {
                 let (cookie_st, human_reason_opt, login_st) = classify_protocol_session_error(&err);
                 if let Some(st) = cookie_st {
-                    update_cookie_status_short_lock(db, account_id, email, st, None);
+                    record_session_failure(db, &session, st, login_st);
                 }
-                if let Some(lst) = login_st {
-                    save_login_status_short_lock(db, account_id, email, lst);
-                }
-                let err_msg = format!("申诉前会话核验未通过（已中止申诉）：{}", err.to_user_message());
+                let err_msg = format!(
+                    "申诉前会话核验未通过（已中止申诉）：{}",
+                    err.to_user_message()
+                );
                 let step = human_reason_opt
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "verify_cookie_failed".to_string());
@@ -6219,7 +6201,9 @@ async fn execute_protocol_appeal(
             }
         }
     }
-
+    if !session_is_current(db, &session) {
+        return stop_changed_session(app, inner, job_id, account_id);
+    }
     if let Some((status, msg)) = check_abort_reason(inner, skip_requested, control) {
         let (probe, account, status_synced) =
             read_final_account_and_probe(db, account_id, old_status);
@@ -6272,7 +6256,7 @@ async fn execute_protocol_appeal(
     // 停止/跳过由申诉流程内部响应；在外层 select! 丢弃 future 会连同已拿到的通路回执一起丢失
     let is_cancelled = || check_abort_reason(inner, skip_requested, control).is_some();
     let appeal_res = google_protocol::appeal::submit_antigravity_appeal(
-        Arc::clone(&jar),
+        session.jar(),
         email,
         &config.appeal_mode,
         &config.protocol_runtime,
@@ -6282,8 +6266,9 @@ async fn execute_protocol_appeal(
 
     let mut extra_logs: Vec<String> = Vec::new();
     let mut final_human_reason: Option<String> = None;
+    let mut receipt_save_error: Option<String> = None;
 
-    let (final_status, final_step, final_msg) = match appeal_res {
+    let (final_status, final_step, mut final_msg) = match appeal_res {
         Ok(result) => {
             if !result.appeal_page_message.trim().is_empty() {
                 extra_logs.push(format!("官网 RPC 回执：{}", result.appeal_page_message.trim()));
@@ -6293,33 +6278,17 @@ async fn execute_protocol_appeal(
             }
 
             if result.needs_login {
-                update_cookie_status_short_lock(db, account_id, email, "expired", None);
+                record_session_failure(db, &session, "expired", None);
                 final_human_reason = Some("cookie_expired".to_string());
             } else {
                 // 仅在非串号且非登录失效时回写刷新后的 dirty cookie
-                persist_dirty_protocol_jar(db, account_id, email, &jar);
+                persist_refreshed_session(db, &session);
             }
 
             // 统一调用共用纯函数解析落库口径，避免与单账号命令分叉
             let outcome_code =
                 google_protocol::appeal::resolve_appeal_db_outcome_from_result(&result).to_string();
-
-            let mut detail_parts: Vec<String> = Vec::new();
-            if !result.appeal_page_message.trim().is_empty() {
-                detail_parts.push(format!("官网：{}", result.appeal_page_message.trim()));
-            }
-            if !result.form_message.trim().is_empty() {
-                detail_parts.push(format!("表单：{}", result.form_message.trim()));
-            }
-            let summary_msg = if !result.summary_outcome.trim().is_empty() {
-                result.summary_outcome.clone()
-            } else if !detail_parts.is_empty() {
-                detail_parts.join("；")
-            } else if result.ok {
-                "解封申诉已提交".to_string()
-            } else {
-                "解封申诉未完全成功".to_string()
-            };
+            let summary_msg = result.db_message();
 
             // 无论随后是否收到停止/跳过信号，只要已拿到 Google 受理回执必先落库，绝不丢单；
             // 提交前就已停止的没有新结论，保留库里上一次的申诉结果
@@ -6330,13 +6299,14 @@ async fn execute_protocol_appeal(
                     appeal_message: Some(summary_msg.clone()),
                     appeal_checked_at: result.checked_at.clone(),
                 };
-                if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch)
-                {
-                    extra_logs.push(format!("写入申诉结果失败：{}", db_err));
-                }
+                receipt_save_error = persist_appeal_result_short_lock(db, &session, &patch).err();
             }
 
-            if result.cancelled {
+            if result.appeal_page_ok || result.form_ok {
+                ("succeeded".to_string(), outcome_code, summary_msg)
+            } else if result.unconfirmed {
+                ("skipped".to_string(), outcome_code, summary_msg)
+            } else if result.cancelled {
                 let (status, msg) = check_abort_reason(inner, skip_requested, control)
                     .unwrap_or(("cancelled", "任务已停止"));
                 (
@@ -6347,20 +6317,21 @@ async fn execute_protocol_appeal(
             } else if result.ok {
                 ("succeeded".to_string(), outcome_code, summary_msg)
             } else {
-                ("failed".to_string(), outcome_code, summary_msg)
+                (
+                    "failed".to_string(),
+                    outcome_code,
+                    format!("申诉未完全成功：{}", summary_msg),
+                )
             }
         }
         Err(err) => {
             let err_msg = err.to_user_message();
             let (cookie_st, human_reason_opt, login_st) = classify_protocol_session_error(&err);
             if let Some(st) = cookie_st {
-                update_cookie_status_short_lock(db, account_id, email, st, None);
-            }
-            if let Some(lst) = login_st {
-                save_login_status_short_lock(db, account_id, email, lst);
+                record_session_failure(db, &session, st, login_st);
             }
             if !err.is_login_error() {
-                persist_dirty_protocol_jar(db, account_id, email, &jar);
+                persist_refreshed_session(db, &session);
             }
             if let Some(hr) = human_reason_opt {
                 final_human_reason = Some(hr.to_string());
@@ -6374,9 +6345,8 @@ async fn execute_protocol_appeal(
                 appeal_message: Some(err_msg.clone()),
                 appeal_checked_at: Utc::now().to_rfc3339(),
             };
-            if let Err(db_err) = persist_appeal_result_short_lock(db, account_id, email, &patch) {
-                extra_logs.push(format!("写入申诉结果失败：{}", db_err));
-            }
+            receipt_save_error =
+                persist_appeal_result_short_lock(db, &session, &patch).err();
 
             let step = human_reason_opt
                 .map(ToString::to_string)
@@ -6384,6 +6354,10 @@ async fn execute_protocol_appeal(
             ("failed".to_string(), step, err_msg)
         }
     };
+
+    if let Some(err) = receipt_save_error {
+        final_msg = format!("{}（回执未保存：{}）", final_msg, err);
+    }
 
     let (probe, account, status_synced) = read_final_account_and_probe(db, account_id, old_status);
     let finished_at = Utc::now().to_rfc3339();
