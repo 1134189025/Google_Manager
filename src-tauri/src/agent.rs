@@ -4056,6 +4056,7 @@ pub fn select_compaction_cut_index(
         .then_some(cut_idx)
 }
 
+#[cfg(test)]
 pub fn build_compaction_prompt(
     previous_summary: Option<&str>,
     to_compact: &[AgentMessageItem],
@@ -4147,6 +4148,26 @@ fn compaction_max_tokens_override(cfg: &LoadedAgentConfig) -> Option<u32> {
     }
 }
 
+// 每次网络唤醒前后核对原代际；无回包时也能及时丢弃旧请求。读许可不跨网络等待。
+async fn await_agent_generation<T>(
+    generation: u64,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut fut = std::pin::pin!(fut);
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    std::future::poll_fn(|cx| {
+        drop(crate::commands::account_operation(generation)?);
+        let result = fut.as_mut().poll(cx);
+        drop(crate::commands::account_operation(generation)?);
+        if result.is_pending() {
+            while ticker.poll_tick(cx).is_ready() {}
+        }
+        result
+    })
+    .await
+}
+
 async fn await_with_cancel<T>(
     fut: impl std::future::Future<Output = Result<T, String>>,
     cancel_flag: Option<&AtomicBool>,
@@ -4177,6 +4198,7 @@ async fn await_with_cancel<T>(
     .await
 }
 
+#[cfg(test)]
 fn persist_compaction_checked(
     conn: &Connection,
     prev_compaction_id: Option<i64>,
@@ -4268,8 +4290,32 @@ fn persist_compaction_with_cancel(
     })
 }
 
+// 压缩必须整份有效，不能把拒答或错误分段里的 text 当成交接摘要。
+fn validate_compaction_response(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(fields) => {
+            check_agent_payload(value)?;
+            let refused = match fields.get("refusal") {
+                None | Some(Value::Null | Value::Bool(false)) => false,
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                _ => true,
+            };
+            let invalid_type = fields.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                matches!(kind.trim().to_ascii_lowercase().as_str(), "refusal" | "error")
+            });
+            if refused || invalid_type || fields.get("finish_reason").is_some_and(|v| v != "stop") {
+                return Err("模型压缩失败、被拒绝或输出不完整，未归档任何消息".to_string());
+            }
+            fields.values().try_for_each(validate_compaction_response)
+        }
+        Value::Array(items) => items.iter().try_for_each(validate_compaction_response),
+        _ => Ok(()),
+    }
+}
+
 pub async fn compact_agent_context(
     db: &crate::database::Database,
+    generation: u64,
     cfg: &LoadedAgentConfig,
     custom_instructions: Option<&str>,
     force_manual: bool,
@@ -4285,7 +4331,7 @@ pub async fn compact_agent_context(
         .map(|s| s.chars().take(500).collect::<String>());
 
     let (prev_compaction_id, compact_messages, first_kept_message_id, tokens_before) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = crate::commands::account_connection(db, generation)?;
         let settings = get_agent_settings(&conn)?;
         let status = compute_agent_context_status(&conn, &settings)?;
         let all_msgs = query_agent_messages(&conn)?;
@@ -4330,32 +4376,22 @@ pub async fn compact_agent_context(
         .build()
         .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
-    let resp = await_with_cancel(
-        call_chat_completions(&client, &compact_cfg, &compact_messages, false, max_override),
-        cancel_flag,
-    )
+    let request = call_chat_completions(&client, &compact_cfg, &compact_messages, false, max_override);
+    let resp = await_agent_generation(generation, await_with_cancel(request, cancel_flag))
     .await?;
 
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err("已手动停止生成".to_string());
     }
 
-    let choice = resp.pointer("/choices/0").ok_or("模型未返回压缩结果")?;
-    let message = choice.get("message").ok_or("模型未返回压缩摘要")?;
-    // 兼容不提供结束原因的接口；显式的非正常结束不能用部分输出推进归档。
-    check_agent_payload(choice)?;
-    check_agent_payload(message)?;
-    if choice.get("finish_reason").is_some_and(|reason| reason != "stop")
-        || message.get("refusal").is_some_and(|v| !v.is_null() && v != "")
-    {
-        return Err("模型压缩失败、被拒绝或输出不完整，未归档任何消息".to_string());
-    }
+    validate_compaction_response(&resp)?;
+    let message = resp.pointer("/choices/0/message").ok_or("模型未返回压缩摘要")?;
     let summary_text = extract_delta_content(message)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "模型未返回有效的压缩摘要内容".to_string())?;
 
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(db, generation)?;
     persist_compaction_with_cancel(
         &conn,
         prev_compaction_id,
@@ -5985,6 +6021,7 @@ pub async fn test_agent_connection(
 pub async fn run_agent_chat_turn(
     app: Option<&AppHandle>,
     db: &crate::database::Database,
+    generation: u64,
     cfg: LoadedAgentConfig,
     compaction_summary: Option<String>,
     history_before_user: Vec<Value>,
@@ -5999,7 +6036,7 @@ pub async fn run_agent_chat_turn(
         .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let (today_str, fx_rate, frozen_memory_block) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = crate::commands::account_connection(db, generation)?;
         let mem = if cfg.memory_enabled {
             build_frozen_memory_prompt_block(&conn)?
         } else {
@@ -6040,13 +6077,14 @@ pub async fn run_agent_chat_turn(
             break;
         }
         let allow_tools = step < MAX_TOOL_STEPS;
-        let outcome = call_chat_completions_streaming(
+        let request = call_chat_completions_streaming(
             &client,
             &cfg,
             &messages,
             allow_tools,
             cancel_flag,
             |kind, chunk_text| {
+                let Ok(_permit) = crate::commands::account_operation(generation) else { return };
                 if let Some(handle) = app {
                     let _ = handle.emit(
                         "agent-stream",
@@ -6058,8 +6096,8 @@ pub async fn run_agent_chat_turn(
                     );
                 }
             },
-        )
-        .await?;
+        );
+        let outcome = await_agent_generation(generation, request).await?;
 
         if outcome.cancelled {
             was_cancelled = true;
@@ -6101,6 +6139,7 @@ pub async fn run_agent_chat_turn(
 
         // 通知前端工具执行开始
         if let Some(handle) = app {
+            let _permit = crate::commands::account_operation(generation)?;
             for tc in &tool_calls {
                 let fn_name = tc
                     .pointer("/function/name")
@@ -6121,7 +6160,7 @@ pub async fn run_agent_chat_turn(
         // 短暂加锁执行本地只读工具、提案与记忆写入，绝不在 .await 期间持有锁
         let mut memory_dirty = false;
         let tool_outputs: Vec<(String, String, String, bool)> = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let conn = crate::commands::account_connection(db, generation)?;
             tool_calls
                 .iter()
                 .map(|tc| {
@@ -6163,8 +6202,9 @@ pub async fn run_agent_chat_turn(
 
         if memory_dirty {
             let dir = agent_memory_dir();
+            // 与恢复后的记忆文件同步共用 DB 锁，避免旧快照覆盖新文件。
+            let conn = crate::commands::account_connection(db, generation)?;
             let sync_res = {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
                 let user_md = render_memory_markdown(
                     MEMORY_TARGET_USER,
                     &query_memory_entries(&conn, Some(MEMORY_TARGET_USER))?,
@@ -6182,6 +6222,7 @@ pub async fn run_agent_chat_turn(
                 }
             }
             if let Some(handle) = app {
+                let _permit = crate::commands::account_operation(generation)?;
                 let _ = handle.emit(
                     "agent-stream",
                     json!({
@@ -6194,6 +6235,7 @@ pub async fn run_agent_chat_turn(
 
         for (call_id, fn_name, out_json, ok) in tool_outputs {
             if let Some(handle) = app {
+                let _permit = crate::commands::account_operation(generation)?;
                 let _ = handle.emit(
                     "agent-stream",
                     json!({
@@ -6214,6 +6256,7 @@ pub async fn run_agent_chat_turn(
     }
 
     if let Some(handle) = app {
+        let _permit = crate::commands::account_operation(generation)?;
         let _ = handle.emit(
             "agent-stream",
             json!({
@@ -6224,7 +6267,7 @@ pub async fn run_agent_chat_turn(
         );
     }
 
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(db, generation)?;
     insert_agent_message(&conn, "assistant", &final_text, &proposals)
 }
 
