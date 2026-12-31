@@ -1575,7 +1575,7 @@ async fn remote_content(
     bytes: u64,
     original: Option<&FileAttributes>,
     destination: Option<&mut SftpFile>,
-) -> Result<FileContent, String> {
+) -> Result<(FileContent, FileAttributes), String> {
     tokio::time::timeout(SFTP_TIMEOUT, async {
         let failure = |e| format!("核对远端文件失败: {}", e);
         let meta = remote_lstat(sftp, path).await.map_err(failure)?
@@ -1595,7 +1595,7 @@ async fn remote_content(
             return Err("读取文件时属性已变化".to_string());
         }
         file.shutdown().await.map_err(|e| format!("关闭核对文件失败: {}", e))?;
-        Ok(content)
+        Ok((content, meta))
     }).await.map_err(|_| "核对远端文件内容超时".to_string())?
 }
 
@@ -1604,9 +1604,39 @@ async fn check_uploaded(
     path: &str,
     expected: FileContent,
     original: Option<&FileAttributes>,
+) -> Result<FileAttributes, String> {
+    let (content, meta) = remote_content(sftp, path, expected.bytes, original, None).await?;
+    if content != expected {
+        return Err("文件内容与预期不符".to_string());
+    }
+    Ok(meta)
+}
+
+// 首次读验仅证明该句柄读到的内容。关闭它、完成备份核对后，再从目标路径独立打开。
+// 最后一次打开是内容的路径观察点；关闭后只补查可见属性变化，v3 不提供条件删除。
+async fn confirm_placement(
+    sftp: &SftpSession,
+    target: &str,
+    expected: FileContent,
+    original: Option<&FileAttributes>,
+    backup: Option<(&str, FileContent)>,
 ) -> Result<(), String> {
-    if remote_content(sftp, path, expected.bytes, original, None).await? != expected {
-        return Err("文件内容与本次上传不符".to_string());
+    let first = check_uploaded(sftp, target, expected, original).await?;
+    if let Some((path, old_content)) = backup {
+        let meta = check_uploaded(sftp, path, old_content, original).await
+            .map_err(|e| format!("核对原件备份失败: {}", e))?;
+        if !original.is_some_and(|old| unchanged_attributes(&meta, old)) {
+            return Err("原件备份属性已变化".to_string());
+        }
+    }
+    let reopened = check_uploaded(sftp, target, expected, original).await
+        .map_err(|e| format!("独立复核目标路径失败: {}", e))?;
+    let current = remote_lstat(sftp, target).await
+        .map_err(|e| format!("关闭后检查目标路径失败: {}", e))?;
+    if !unchanged_attributes(&reopened, &first)
+        || !current.is_some_and(|meta| unchanged_attributes(&meta, &reopened))
+    {
+        return Err("核对期间目标路径已消失或属性发生变化".to_string());
     }
     Ok(())
 }
@@ -1678,7 +1708,7 @@ async fn write_new_file_exclusively(
         if let Some(original) = original {
             copy_remote_attributes(&remote_file, original, false).await?;
         }
-        let copied = remote_content(sftp, temp, content.bytes, original, Some(&mut remote_file)).await?;
+        let (copied, _) = remote_content(sftp, temp, content.bytes, original, Some(&mut remote_file)).await?;
         if copied != content {
             return Err("复制期间临时文件内容与本次上传不符".to_string());
         }
@@ -1715,7 +1745,7 @@ async fn replace_existing_file(
     match sftp.posix_rename(temp, target).await {
         Ok(true) => {
             *state = TempState::Moved;
-            return check_uploaded(sftp, target, content, Some(original)).await
+            return confirm_placement(sftp, target, content, Some(original), None).await
                 .map_err(|e| unconfirmed(target, e));
         }
         Ok(false) => {}
@@ -1746,7 +1776,7 @@ async fn replace_with_backup(
     *state = TempState::Preserve;
     let original_size = original.size
         .ok_or_else(|| unconfirmed(target, "无法核对原件大小，已停止替换"))?;
-    let old_content = remote_content(sftp, target, original_size, Some(original), None).await
+    let (old_content, _) = remote_content(sftp, target, original_size, Some(original), None).await
         .map_err(|e| unconfirmed(target, format!("核对原件失败，已停止替换: {}", e)))?;
     let backup = remote_sibling(target, &format!(".gm-backup-{}", uuid::Uuid::new_v4()));
     let uncertain = |reason: String| {
@@ -1791,10 +1821,10 @@ async fn replace_with_backup(
     }
     check_uploaded(sftp, temp, content, Some(original)).await
         .map_err(|e| uncertain(format!("清理前核对临时文件失败: {}", e)))?;
-    check_uploaded(sftp, target, content, Some(original)).await.map_err(uncertain)?;
+    confirm_placement(sftp, target, content, Some(original), Some((&backup, old_content)))
+        .await.map_err(uncertain)?;
+    // 目标复核也可能较久，删除前再拒绝可观察到的备份路径变化。
     verify_backup().await?;
-    check_uploaded(sftp, &backup, old_content, Some(original)).await
-        .map_err(|e| uncertain(format!("核对原件备份内容失败: {}", e)))?;
     if !remove_remote_file(sftp, &backup).await {
         return Err(format!(
             "目标文件已上传：{}\n原件备份清理结果未确认，请先核对内容：{}",
@@ -1821,7 +1851,8 @@ async fn commit_upload(
         *state = TempState::Preserve;
         check_uploaded(sftp, temp, content, None).await
             .map_err(|e| unconfirmed(path, format!("清理前核对临时文件失败: {}", e)))?;
-        check_uploaded(sftp, path, content, None).await.map_err(|e| unconfirmed(path, e))?;
+        confirm_placement(sftp, path, content, None, None).await
+            .map_err(|e| unconfirmed(path, e))?;
         *state = TempState::Verified;
         return Ok(content.bytes);
     };
