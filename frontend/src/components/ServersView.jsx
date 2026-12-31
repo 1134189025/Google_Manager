@@ -126,6 +126,8 @@ export function parseHostKeyMismatch(message) {
     };
 }
 
+const REMOTE_FILE_EXISTS_PREFIX = 'REMOTE_FILE_EXISTS:';
+
 function joinRemotePath(base, name) {
     const cleanBase = !base || base === '/' ? '' : base.replace(/\/+$/, '');
     return `${cleanBase}/${name}`;
@@ -571,12 +573,23 @@ const ServersView = ({
             const fileName = localPath.split(/[\\/]/).pop() || 'upload.bin';
             const remote = joinRemotePath(sftpPath, fileName);
             setSftpBusy(true);
-            const res = await api.sftpUploadFile(sftpServer.id, localPath, remote);
+            let res = await api.sftpUploadFile(sftpServer.id, localPath, remote, false);
+            if (!res.success && res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)) {
+                const ok = await confirmDialog(
+                    `远端已存在同名文件 "${remote}"，确定要覆盖吗？原内容将被替换，此操作不可撤销。`,
+                    { title: '覆盖远端文件', okLabel: '覆盖', cancelLabel: '取消', kind: 'warning' },
+                );
+                if (!ok) return;
+                res = await api.sftpUploadFile(sftpServer.id, localPath, remote, true);
+            }
             if (res.success) {
                 onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
                 await loadSftpDir(sftpServer, sftpPath);
             } else {
-                onNotify?.(res.message || '上传失败', 'error');
+                const message = res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)
+                    ? res.message.slice(REMOTE_FILE_EXISTS_PREFIX.length)
+                    : res.message;
+                onNotify?.(message || '上传失败', 'error');
             }
         } finally {
             setSftpBusy(false);

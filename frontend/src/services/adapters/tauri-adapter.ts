@@ -795,11 +795,17 @@ export class TauriAdapter implements ApiAdapter {
     });
   }
 
-  async sftpUploadFile(serverId: number, localPath: string, remotePath: string): Promise<number> {
+  async sftpUploadFile(
+    serverId: number,
+    localPath: string,
+    remotePath: string,
+    overwrite = false,
+  ): Promise<number> {
     return await this.invokeCommand<number>('sftp_upload_file', {
       serverId,
       localPath,
       remotePath,
+      overwrite,
     });
   }
 

@@ -1243,7 +1243,7 @@ export interface ApiAdapter {
   sshListSessions(): Promise<SshSessionInfo[]>;
   sftpListDir(serverId: number, path?: string): Promise<SftpDirListing>;
   sftpDownloadFile(serverId: number, remotePath: string, localPath: string): Promise<number>;
-  sftpUploadFile(serverId: number, localPath: string, remotePath: string): Promise<number>;
+  sftpUploadFile(serverId: number, localPath: string, remotePath: string, overwrite?: boolean): Promise<number>;
   sftpMkdir(serverId: number, remotePath: string): Promise<void>;
   sftpRemove(serverId: number, remotePath: string, isDir: boolean): Promise<void>;
   getAgentSettings(): Promise<AgentSettingsView>;

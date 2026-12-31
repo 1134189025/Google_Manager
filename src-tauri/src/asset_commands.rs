@@ -788,10 +788,16 @@ pub async fn sftp_upload_file(
     server_id: i64,
     local_path: String,
     remote_path: String,
+    overwrite: Option<bool>,
 ) -> Result<u64, String> {
     let server = load_server_snapshot(&db, server_id)?;
-    let (bytes, pinned) =
-        ssh_client::sftp_upload_file(&server, &local_path, &remote_path).await?;
+    let (bytes, pinned) = ssh_client::sftp_upload_file(
+        &server,
+        &local_path,
+        &remote_path,
+        overwrite.unwrap_or(false),
+    )
+    .await?;
     persist_pinned_fingerprint(&db, server_id, pinned)?;
     Ok(bytes)
 }

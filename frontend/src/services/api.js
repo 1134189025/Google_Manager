@@ -953,9 +953,9 @@ const api = {
         }
     },
 
-    async sftpUploadFile(serverId, localPath, remotePath) {
+    async sftpUploadFile(serverId, localPath, remotePath, overwrite = false) {
         try {
-            const bytes = await adapter.sftpUploadFile(serverId, localPath, remotePath);
+            const bytes = await adapter.sftpUploadFile(serverId, localPath, remotePath, overwrite);
             return { success: true, data: bytes };
         } catch (error) {
             console.error('Failed to upload via SFTP:', error);
