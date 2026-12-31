@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isWindowVisible, subscribeVisibility } from '../hooks/windowVisibility';
 import {
     Server,
     Terminal,
@@ -180,7 +181,11 @@ const looksLikePublicSshKey = (text) => {
     return /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-|sk-ssh-)/i.test(trimmed);
 };
 
+export const createProbeLocks = () => ({ running: new Set(), editing: new Set(), batch: false });
+
 const ServersView = ({
+    schedule,
+    probeLocks: sharedLocks,
     fxRate = DEFAULT_USD_CNY_RATE,
     onNotify,
     onOverviewChanged,
@@ -191,9 +196,11 @@ const ServersView = ({
     const [loading, setLoading] = useState(true);
     const [search, setSearch] = useState('');
     const [statusFilter, setStatusFilter] = useState('all');
-    const [probingIds, setProbingIds] = useState({});
-    const [probingAll, setProbingAll] = useState(false);
-    const [monitorMinutes, setMonitorMinutes] = useState(5);
+    const monitorMinutes = schedule?.minutes;
+    const probeLocks = useMemo(() => sharedLocks ?? createProbeLocks(), [sharedLocks]);
+    const [busy, setBusy] = useState(() => ({ ...probeLocks }));
+    const probingAll = busy.batch;
+    const probingIds = busy.running;
 
     // 新增 / 编辑弹窗
     const [formOpen, setFormOpen] = useState(false);
@@ -222,29 +229,60 @@ const ServersView = ({
     const [showMkdirInput, setShowMkdirInput] = useState(false);
 
     const serversRef = useRef([]);
-    useEffect(() => {
+    const mounted = useRef(false);
+    const listRead = useRef(null);
+    const autoQueue = useRef(null);
+    useLayoutEffect(() => {
         serversRef.current = servers;
+        if (!autoQueue.current) return;
+        const enabled = new Set(servers.filter(row => row.collectEnabled).map(row => row.id));
+        for (const id of autoQueue.current) {
+            if (!enabled.has(id)) autoQueue.current.delete(id);
+        }
     }, [servers]);
 
+    useLayoutEffect(() => {
+        mounted.current = true;
+        probeLocks.publish = () => setBusy({
+            batch: probeLocks.batch,
+            running: new Set(probeLocks.running),
+            editing: new Set(probeLocks.editing),
+        });
+        probeLocks.publish();
+        // 写入可能跨越切页；同步更新队列依据，并保护尚未返回的列表读取。
+        probeLocks.applyCollect = (id, collectEnabled) => {
+            if (!collectEnabled) autoQueue.current?.delete(id);
+            listRead.current?.set(id, collectEnabled);
+            const update = rows => rows.map(row => row.id === id ? { ...row, collectEnabled } : row);
+            serversRef.current = update(serversRef.current);
+            setServers(update);
+        };
+        return () => {
+            mounted.current = false;
+            listRead.current = null;
+            probeLocks.publish = probeLocks.applyCollect = null;
+        };
+    }, [probeLocks]);
+
     const loadServers = useCallback(async () => {
+        if (!mounted.current) return;
+        const changed = new Map();
+        listRead.current = changed;
         setLoading(true);
         try {
-            const [res, settingsRes] = await Promise.all([
-                api.getServers(),
-                typeof api.getAppMonitorSettings === 'function'
-                    ? api.getAppMonitorSettings()
-                    : Promise.resolve({ success: false }),
-            ]);
+            const res = await api.getServers();
+            if (listRead.current !== changed) return;
             if (res.success && Array.isArray(res.data)) {
-                setServers(res.data);
-            }
-            if (settingsRes?.success && settingsRes.data) {
-                setMonitorMinutes(settingsRes.data.serverMonitorMinutes ?? 5);
+                setServers(res.data.map(row => changed.has(row.id)
+                    ? { ...row, collectEnabled: changed.get(row.id) } : row));
             }
         } catch (err) {
-            onNotify?.(`加载服务器列表失败: ${err?.message || err}`, 'error');
+            if (listRead.current === changed) onNotify?.(`加载服务器列表失败: ${err?.message || err}`, 'error');
         } finally {
-            setLoading(false);
+            if (listRead.current === changed) {
+                listRead.current = null;
+                setLoading(false);
+            }
         }
     }, [onNotify]);
 
@@ -254,11 +292,17 @@ const ServersView = ({
 
     const handleProbeOne = useCallback(
         async (server, { silent = false } = {}) => {
-            setProbingIds(prev => ({ ...prev, [server.id]: true }));
+            if (!mounted.current || probeLocks.running.has(server.id)) return;
+            autoQueue.current?.delete(server.id);
+            probeLocks.running.add(server.id);
+            probeLocks.publish?.();
             try {
                 const res = await api.probeServer(server.id);
+                if (!mounted.current) return;
                 if (res.success && res.data) {
-                    setServers(prev => prev.map(item => (item.id === server.id ? res.data : item)));
+                    // 探测返回的节点快照可能早于用户刚保存的暂停操作。
+                    setServers(prev => prev.map(item => item.id === server.id
+                        ? { ...res.data, collectEnabled: item.collectEnabled } : item));
                     setServicesDrawerServer(prev =>
                         prev && prev.id === server.id ? res.data : prev,
                     );
@@ -288,53 +332,69 @@ const ServersView = ({
                     onNotify?.(res.message || `探测 ${server.name} 失败`, 'error');
                 }
             } finally {
-                setProbingIds(prev => {
-                    const next = { ...prev };
-                    delete next[server.id];
-                    return next;
-                });
+                probeLocks.running.delete(server.id);
+                probeLocks.publish?.();
             }
         },
-        [loadServers, onNotify],
+        [loadServers, onNotify, probeLocks],
     );
 
     const handleProbeAll = useCallback(
-        async ({ silent = false, onlyCollectEnabled = false } = {}) => {
-            const targets = (onlyCollectEnabled
-                ? serversRef.current.filter(s => s.collectEnabled)
-                : serversRef.current);
-            if (targets.length === 0) return;
-            setProbingAll(true);
+        async (canContinue = null) => {
+            if (probeLocks.batch || probeLocks.running.size || !mounted.current) return;
+            const targets = serversRef.current.filter(row => !canContinue || row.collectEnabled);
+            if (!targets.length) return;
+            // 本批次的候选只减不增；暂停后即使马上恢复，也等下个周期。
+            if (canContinue) autoQueue.current = new Set(targets.map(row => row.id));
+            probeLocks.batch = true;
+            probeLocks.publish?.();
             try {
-                // 限制并发度为 2，避免同时握手过多占用连接
+                // 两个工作协程共享游标。仅自动批次受周期、可见性与单项开关约束。
                 let cursor = 0;
                 const worker = async () => {
-                    while (cursor < targets.length) {
+                    while (cursor < targets.length && mounted.current) {
+                        if (canContinue && !canContinue()) return;
                         const target = targets[cursor++];
+                        if (canContinue && (probeLocks.editing.has(target.id) || !autoQueue.current.has(target.id))) continue;
                         await handleProbeOne(target, { silent: true });
                     }
                 };
-                await Promise.all([worker(), worker()]);
-                if (!silent) {
-                    onNotify?.(`已完成 ${targets.length} 台服务器探测`);
+                const results = await Promise.allSettled([worker(), worker()]);
+                if (!canContinue && mounted.current) {
+                    if (results.some(result => result.status === 'rejected')) {
+                        onNotify?.('部分服务器未完成探测，请重试', 'error');
+                    } else {
+                        onNotify?.(`已完成 ${targets.length} 台服务器探测`);
+                    }
                 }
             } finally {
-                setProbingAll(false);
+                autoQueue.current = null;
+                probeLocks.batch = false;
+                probeLocks.publish?.();
             }
         },
-        [handleProbeOne, onNotify],
+        [handleProbeOne, onNotify, probeLocks],
     );
 
-    // 周期采集定时器：页面隐藏时自动跳过
-    useEffect(() => {
-        if (!monitorMinutes || monitorMinutes <= 0) return undefined;
-        const intervalMs = monitorMinutes * 60 * 1000;
+    useLayoutEffect(() => {
+        if (!monitorMinutes) return;
+        let active = true;
+        let visibility = 0;
+        const invalidate = () => { visibility++; };
+        // WebView2 在最小化、隐藏到托盘后仍可能报告文档可见。
+        const unsubscribe = subscribeVisibility(invalidate);
         const timer = setInterval(() => {
-            if (typeof document !== 'undefined' && document.hidden) return;
-            handleProbeAll({ silent: true, onlyCollectEnabled: true });
-        }, intervalMs);
-        return () => clearInterval(timer);
-    }, [monitorMinutes, handleProbeAll]);
+            const startedAt = visibility;
+            const canContinue = () => active && schedule.isActive() && startedAt === visibility
+                && !document.hidden && isWindowVisible();
+            if (canContinue()) void handleProbeAll(canContinue);
+        }, monitorMinutes * 60 * 1000);
+        return () => {
+            active = false;
+            clearInterval(timer);
+            unsubscribe();
+        };
+    }, [schedule, monitorMinutes, handleProbeAll]);
 
     const openCreateModal = () => {
         setEditingId(null);
@@ -385,6 +445,20 @@ const ServersView = ({
         }
     };
 
+    const updateServer = async (id, payload) => {
+        if (probeLocks.editing.has(id)) return { success: false, message: '正在保存服务器设置，请稍后重试' };
+        probeLocks.editing.add(id);
+        probeLocks.publish?.();
+        try {
+            const res = await api.updateServer(id, payload);
+            if (res.success) probeLocks.applyCollect?.(id, res.data?.collectEnabled ?? payload.collectEnabled);
+            return res;
+        } finally {
+            probeLocks.editing.delete(id);
+            probeLocks.publish?.();
+        }
+    };
+
     const handleSaveServer = async (e) => {
         e.preventDefault();
         if (!form.name.trim() || !form.host.trim()) {
@@ -416,7 +490,7 @@ const ServersView = ({
         setSaving(true);
         try {
             const res = editingId
-                ? await api.updateServer(editingId, payload)
+                ? await updateServer(editingId, payload)
                 : await api.createServer(payload);
             if (!res.success) {
                 onNotify?.(res.message || '保存服务器失败', 'error');
@@ -432,7 +506,7 @@ const ServersView = ({
     };
 
     const handleToggleCollect = async (server) => {
-        const res = await api.updateServer(server.id, {
+        const res = await updateServer(server.id, {
             name: server.name,
             host: server.host,
             port: server.port,
@@ -452,7 +526,6 @@ const ServersView = ({
             notes: server.notes,
         });
         if (res.success && res.data) {
-            setServers(prev => prev.map(item => (item.id === server.id ? res.data : item)));
             onNotify?.(res.data.collectEnabled ? '已启用定期采集' : '已暂停定期采集');
         } else {
             onNotify?.(res.message || '切换采集状态失败', 'error');
@@ -689,11 +762,13 @@ const ServersView = ({
                                 title="调整服务器采集周期"
                             >
                                 <Activity size={14} />
-                                <span>{monitorMinutes > 0 ? `自动采集：每 ${monitorMinutes} 分钟` : '自动采集：已关闭'}</span>
+                                <span>{monitorMinutes == null
+                                    ? (schedule ? '自动采集：读取失败' : '自动采集：读取中…')
+                                    : monitorMinutes > 0 ? `自动采集：每 ${monitorMinutes} 分钟` : '自动采集：已关闭'}</span>
                             </GlassButton>
                             <GlassButton
                                 onClick={() => handleProbeAll()}
-                                disabled={probingAll || servers.length === 0}
+                                disabled={probingAll || probingIds.size > 0 || servers.length === 0}
                             >
                                 <FluentIcon name="sync" size={16} className={probingAll ? 'animate-spin' : ''} />
                                 <span>全部探测</span>
@@ -766,7 +841,7 @@ const ServersView = ({
                 ) : (
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                         {filteredServers.map(server => {
-                            const isProbing = Boolean(probingIds[server.id]);
+                            const isProbing = probingIds.has(server.id);
                             const mismatch = parseHostKeyMismatch(server.probeError);
                             const days = server.expiresAt ? daysUntilDay(server.expiresAt) : null;
                             const dueBadge = days !== null ? formatDaysBadge(days) : null;
@@ -832,6 +907,7 @@ const ServersView = ({
                                         <button
                                             type="button"
                                             onClick={() => handleToggleCollect(server)}
+                                            disabled={busy.editing.has(server.id)}
                                             className={`gm-btn text-[11px] px-2 py-1 ${
                                                 server.collectEnabled ? 'gm-btn-ghost' : 'gm-btn-ghost opacity-60'
                                             }`}
@@ -942,7 +1018,7 @@ const ServersView = ({
                                             type="button"
                                             className="gm-btn gm-btn-ghost text-xs px-2 py-1"
                                             onClick={() => handleProbeOne(server)}
-                                            disabled={isProbing}
+                                            disabled={probingAll || isProbing}
                                         >
                                             <RefreshCw size={13} className={isProbing ? 'animate-spin' : ''} />
                                             探测
@@ -1301,11 +1377,11 @@ const ServersView = ({
                                         type="button"
                                         className="gm-btn gm-btn-ghost text-xs"
                                         onClick={() => handleProbeOne(servicesDrawerServer)}
-                                        disabled={Boolean(probingIds[servicesDrawerServer.id])}
+                                        disabled={probingAll || probingIds.has(servicesDrawerServer.id)}
                                     >
                                         <RefreshCw
                                             size={13}
-                                            className={probingIds[servicesDrawerServer.id] ? 'animate-spin' : ''}
+                                            className={probingIds.has(servicesDrawerServer.id) ? 'animate-spin' : ''}
                                         />
                                         立即刷新
                                     </button>
