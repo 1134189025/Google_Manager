@@ -94,7 +94,7 @@ pub fn get_renewals_summary(
 ) -> Result<RenewalsSummary, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let days = within_days.unwrap_or(90).clamp(1, 3650);
-    assets_db::get_renewals_summary(&conn, days, assets_db::today_local())
+    assets_db::get_renewals_page_summary(&conn, days, assets_db::today_local())
 }
 
 #[tauri::command]
