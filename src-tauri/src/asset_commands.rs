@@ -2628,7 +2628,9 @@ pub async fn submit_antigravity_appeal(
 
             let probe = {
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+                if !assets_db::verify_account_email_unchanged(&conn, account_id, &email)
+                    .map_err(|e| format!("申诉已执行（{}），但回执未保存：{}", db_message, e))?
+                {
                     return Err(format!(
                         "申诉已执行（{}），但回执未保存：申诉期间该账号邮箱已变更或账号已删除",
                         db_message
@@ -2679,7 +2681,9 @@ pub async fn submit_antigravity_appeal(
 
             let probe = {
                 let conn = db.0.lock().map_err(|e| e.to_string())?;
-                if assets_db::verify_account_email_unchanged(&conn, account_id, &email)? {
+                if assets_db::verify_account_email_unchanged(&conn, account_id, &email)
+                    .map_err(|e| format!("申诉失败（{}），且回执未保存：{}", err_msg, e))?
+                {
                     if let Some(cookie_status) = map_protocol_err_to_cookie_status(&err) {
                         let _ =
                             session.record_failure(&conn, cookie_status, None, &now_rfc3339);
@@ -2687,7 +2691,8 @@ pub async fn submit_antigravity_appeal(
                     if !err.is_login_error() {
                         let _ = session.record_refreshed(&conn);
                     }
-                    session.save_receipt(&conn, &patch)?
+                    session.save_receipt(&conn, &patch)
+                        .map_err(|e| format!("申诉失败（{}），且回执未保存：{}", err_msg, e))?
                 } else {
                     return Err(format!(
                         "申诉失败（{}），且回执未保存：申诉期间该账号邮箱已变更或账号已删除",

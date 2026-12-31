@@ -1280,7 +1280,7 @@ const AutomationCenterModal = ({
         if (job.mode === 'rotate_security') {
             const meta = lastRotateMetaByJobIdRef.current[guard.jobId] || readStoredRotateMeta(guard.jobId);
             if (meta?.rotateTotp !== false || job.items.some(item =>
-                ['partial_rotated_totp_failed', 'partial_rotated_totp_cancelled'].includes(item?.step)
+                ['partial_rotated_totp_failed', 'partial_rotated_totp_cancelled'].includes(String(item?.step || '').trim().toLowerCase())
             )) return TOTP_RERUN_BLOCK_REASON;
         }
         if (job.mode === 'protocol_appeal') {
@@ -2583,7 +2583,7 @@ const AutomationCenterModal = ({
                                                 || { id: item.accountId, email: item.email };
                                             const showOauthConfigGuide = !receipt && hasGeminiOauthConfigError(item);
                                             const normalizedStep = String(item.step || '').trim().toLowerCase();
-                                            const partialRotateBadgeLabel = (
+                                            const partialRotateBadgeLabel = job?.mode === 'rotate_security' && (
                                                 item.status === 'failed'
                                                 || item.status === 'skipped'
                                                 || item.status === 'cancelled'
