@@ -231,12 +231,12 @@ function receiptUnsaved(item) {
     return [item?.message, item?.lastMessage].some(text => typeof text === 'string' && text.includes('回执未保存'));
 }
 
-function appealReportMessage({ unsaved, task, local, primary }) {
+function appealReportMessage({ unsaved, task, local, needsReview }) {
     const parts = [];
     if (unsaved) parts.push('本次回执未保存，请人工核对。');
     if (task) parts.push(`本次任务：${APPEAL_REPORT_META[task].label}。`);
     if (local) parts.push(`本地回执：${APPEAL_REPORT_META[local].label}。`);
-    if (!unsaved && primary?.tone === 'human') parts.push('请人工核对。');
+    if (!unsaved && needsReview) parts.push('请人工核对。');
     parts.push('此项不参与异常重跑。');
     return parts.join('');
 }
@@ -245,7 +245,6 @@ function appealReceipt(item, probesById) {
     const completed = item?.status === 'succeeded';
     if (!completed && !['failed', 'skipped', 'cancelled'].includes(item?.status)) return null;
     const unsaved = receiptUnsaved(item);
-    if (completed && !unsaved) return null;
     const probe = probesById?.[item?.accountId];
     const outcome = probe?.accountId == null || probe.accountId === item?.accountId
         ? probe?.appealOutcome : null;
@@ -253,16 +252,20 @@ function appealReceipt(item, probesById) {
         const code = String(value || '').trim().toLowerCase();
         return Object.prototype.hasOwnProperty.call(APPEAL_REPORT_META, code) ? code : null;
     });
-    // 完成项只提示保存异常，仍计入原任务的已完成，不参与异常分类。
-    if (completed) return { unsaved, task, local, primary: null };
     const priority = ['unconfirmed', 'family_restricted'].find(code => code === task || code === local);
+    const needsReview = Boolean(priority);
+    // 完成项只补充来源差异和核对提示，不改变原任务计数。
+    if (completed) {
+        if (!unsaved && !needsReview && (!local || local === task)) return null;
+        return { unsaved, task, local, needsReview, primary: null };
+    }
     const code = priority || task || local || (unsaved ? 'unconfirmed' : null);
     if (!code) return null;
     const meta = APPEAL_REPORT_META[code];
     const source = code === task ? '本次任务' : '本地回执';
     const primary = code === 'unconfirmed' || code === 'family_restricted'
         ? meta : { ...meta, label: `${source}：${meta.label}` };
-    return { unsaved, task, local, primary };
+    return { unsaved, task, local, needsReview, primary };
 }
 
 function appealReportKey(job, probesById) {
