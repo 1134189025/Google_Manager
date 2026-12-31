@@ -2257,7 +2257,7 @@ pub async fn sync_firefox_profile_cookies(
             .unwrap_or_default();
 
         let dir_for_read = dir.clone();
-        let mut cookies = match tokio::task::spawn_blocking(move || {
+        let cookies = match tokio::task::spawn_blocking(move || {
             google_protocol::cookies::read_firefox_profile_cookies(&dir_for_read)
         })
         .await
@@ -2353,37 +2353,6 @@ pub async fn sync_firefox_profile_cookies(
 
         result.matched += 1;
 
-        let mut keep_reason = "新 Cookie 未经归属核验".to_string();
-        if status != "valid" {
-            let has_verified = {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                has_usable_verified_cookies(&conn, account_id, &account_email)?
-            };
-            if has_verified {
-                let jar = Arc::new(GoogleCookieJar::new(cookies.clone()));
-                match google_protocol::session::verify_google_session(
-                    Arc::clone(&jar),
-                    &account_email,
-                    &runtime_cfg,
-                )
-                .await
-                {
-                    Ok(res) => {
-                        status = "valid";
-                        verified_email = res.verified_email.filter(|_| res.ok);
-                        let snapshot = jar.snapshot();
-                        if !snapshot.is_empty() {
-                            cookies = snapshot;
-                        }
-                    }
-                    Err(err) => {
-                        keep_reason =
-                            format!("新 Cookie 未通过归属核验：{}", err.to_user_message());
-                    }
-                }
-            }
-        }
-
         let extracted_at = Utc::now().to_rfc3339();
         let save_res = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -2393,7 +2362,7 @@ pub async fn sync_firefox_profile_cookies(
                 } else {
                     result.failed += 1;
                 }
-                push_sync_detail(&mut result.details, format!("[拒绝写入] {}", keep_reason));
+                push_sync_detail(&mut result.details, "[拒绝写入] 新 Cookie 未经归属核验".to_string());
                 continue;
             }
             CookieReplacement {
