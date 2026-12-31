@@ -36,7 +36,7 @@ import {
     PageToolbar,
     SegmentedControl,
 } from './glass';
-import { confirmDialog } from '../utils/dialogs';
+import { confirmDialog, messageDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import { formatDbTimestamp } from '../utils/timeUtils';
 import {
@@ -127,6 +127,8 @@ export function parseHostKeyMismatch(message) {
 }
 
 const REMOTE_FILE_EXISTS_PREFIX = 'REMOTE_FILE_EXISTS:';
+// 与 ssh_client.rs 的上传错误文案对应：需要用户核实或手动处理远端文件
+const UPLOAD_ATTENTION_PATTERN = /结果未确认|残留|\.gm-(backup|upload)-/;
 
 function joinRemotePath(base, name) {
     const cleanBase = !base || base === '/' ? '' : base.replace(/\/+$/, '');
@@ -222,6 +224,11 @@ const ServersView = ({
     const [sftpBusy, setSftpBusy] = useState(false);
     const [mkdirName, setMkdirName] = useState('');
     const [showMkdirInput, setShowMkdirInput] = useState(false);
+
+    const sftpViewRef = useRef({ server: null, path: '.' });
+    useEffect(() => {
+        sftpViewRef.current = { server: sftpServer, path: sftpPath };
+    }, [sftpServer, sftpPath]);
 
     const serversRef = useRef([]);
     useEffect(() => {
@@ -504,11 +511,12 @@ const ServersView = ({
 
     // ─── SFTP 操作 ────────────────────────────────────────────────
     const loadSftpDir = useCallback(
-        async (server, path = '.') => {
+        async (server, path = '.', { silent = false } = {}) => {
             setSftpLoading(true);
             try {
                 const res = await api.sftpListDir(server.id, path);
                 if (!res.success || !res.data) {
+                    if (silent) return false;
                     const mismatch = parseHostKeyMismatch(res.message);
                     if (mismatch) {
                         setFpResetTarget({
@@ -589,7 +597,16 @@ const ServersView = ({
                 const message = res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)
                     ? res.message.slice(REMOTE_FILE_EXISTS_PREFIX.length)
                     : res.message;
-                onNotify?.(message || '上传失败', 'error');
+                if (UPLOAD_ATTENTION_PATTERN.test(message || '')) {
+                    await messageDialog(message, { title: '上传未正常完成', kind: 'error' });
+                } else {
+                    onNotify?.(message || '上传失败', 'error');
+                }
+                // 等待期间用户可能已关闭窗口或切到别的服务器、目录
+                const view = sftpViewRef.current;
+                if (view.server?.id === sftpServer.id) {
+                    await loadSftpDir(view.server, view.path, { silent: true });
+                }
             }
         } finally {
             setSftpBusy(false);
