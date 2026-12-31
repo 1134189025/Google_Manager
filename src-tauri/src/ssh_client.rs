@@ -930,6 +930,8 @@ struct ActiveSshSession {
 
 pub struct SshSessionManager {
     sessions: Arc<AsyncMutex<HashMap<String, ActiveSshSession>>>,
+    // 管理器持一份，每次打开直至后台断开完成另持一份（包括已移出 sessions 的关闭任务）。
+    terminal_lifetime: Arc<()>,
 }
 
 impl Default for SshSessionManager {
@@ -942,7 +944,17 @@ impl SshSessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            terminal_lifetime: Arc::new(()),
         }
+    }
+
+    pub(crate) fn ensure_restore_idle(&self) -> Result<(), String> {
+        let message = "请先到 SSH 终端关闭连接，等待连接和清理完成后再恢复备份";
+        let sessions = self.sessions.try_lock().map_err(|_| message.to_string())?;
+        if !sessions.is_empty() || Arc::strong_count(&self.terminal_lifetime) != 1 {
+            return Err(message.to_string());
+        }
+        Ok(())
     }
 
     pub async fn open_session(
@@ -952,6 +964,7 @@ impl SshSessionManager {
         cols: u32,
         rows: u32,
     ) -> Result<(SshSessionInfo, Option<String>), String> {
+        let lifetime = Arc::clone(&self.terminal_lifetime);
         let (handle, newly_pinned) = connect_and_authenticate(server).await?;
         let mut channel = handle
             .channel_open_session()
@@ -1047,6 +1060,7 @@ impl SshSessionManager {
             let _ = handle
                 .disconnect(Disconnect::ByApplication, "", "en")
                 .await;
+            drop(lifetime);
             let _ = app.emit(
                 "ssh-closed",
                 SshClosedEvent {

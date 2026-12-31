@@ -10,7 +10,7 @@ use tauri::State;
 // 普通命令在 DB 锁内取代际；跨 await 写回的操作保留读许可，但不保留 SQLite 锁。
 static GENERATION: tokio::sync::RwLock<u64> = tokio::sync::RwLock::const_new(1);
 
-fn generation() -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
+pub(crate) fn generation() -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
     GENERATION.try_read().map_err(|_| "正在恢复备份，请稍后刷新".to_string())
 }
 
@@ -172,10 +172,18 @@ pub fn list_backups(_db: State<Database>) -> Result<AccountSnapshot<Vec<BackupIn
 pub fn restore_backup(
     db: State<Database>,
     mgr: State<crate::automation::BrowserAutomationManager>,
+    ssh: State<crate::ssh_client::SshSessionManager>,
     generation: u64,
     backup_name: String,
 ) -> Result<(), String> {
-    let mut current = GENERATION.try_write().map_err(|_| "账号操作进行中，请稍后再恢复备份".to_string())?;
+    let mut current = match GENERATION.try_write() {
+        Ok(guard) => guard,
+        Err(_) => {
+            ssh.ensure_restore_idle()?;
+            return Err("账号操作进行中，请稍后再恢复备份".to_string());
+        }
+    };
+    ssh.ensure_restore_idle()?;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     if *current != generation {
         return Err("备份已恢复过，请先刷新账号数据".to_string());

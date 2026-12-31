@@ -126,6 +126,24 @@ export class TauriAdapter implements ApiAdapter {
   private backupGeneration: number | null = null;
   private restoreEpoch = 0;
   private restoring = false;
+  // 不依赖账号快照。标签从准备监听起登记，IPC 另行登记，覆盖卸载与命令尚未进入 Rust 的窗口。
+  private readonly terminalActivity = new Set<symbol>();
+
+  beginTerminalActivity(): () => void {
+    if (this.restoring) throw new Error('正在恢复备份，请刷新服务器后重试');
+    const token = Symbol();
+    this.terminalActivity.add(token);
+    return () => { this.terminalActivity.delete(token); };
+  }
+
+  private async terminalCommand<T>(command: string, args: Record<string, unknown>): Promise<T> {
+    const release = this.beginTerminalActivity();
+    try {
+      return await this.invokeCommand<T>(command, args);
+    } finally {
+      release();
+    }
+  }
 
   private currentGeneration(): number {
     if (this.restoring || this.generation === null) {
@@ -348,6 +366,9 @@ export class TauriAdapter implements ApiAdapter {
 
   async restoreBackup(backupName: string): Promise<void> {
     if (this.restoring) throw new Error('正在恢复备份，请勿重复操作');
+    if (this.terminalActivity.size) {
+      throw new Error('请先到 SSH 终端关闭连接，等待连接和清理完成后再恢复备份');
+    }
     const generation = this.backupGeneration ?? this.currentGeneration();
     this.restoring = true;
     try {
@@ -737,7 +758,7 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async resetServerHostFingerprint(id: number): Promise<ServerItem> {
-    const result = await this.invokeCommand<any>('reset_server_host_fingerprint', { id });
+    const result = await this.terminalCommand<any>('reset_server_host_fingerprint', { id });
     return snakeToCamel<ServerItem>(result);
   }
 
@@ -754,7 +775,7 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async sshOpenSession(serverId: number, cols?: number, rows?: number): Promise<SshSessionInfo> {
-    const result = await this.invokeCommand<any>('ssh_open_session', {
+    const result = await this.terminalCommand<any>('ssh_open_session', {
       serverId,
       cols: cols ?? 100,
       rows: rows ?? 30,
@@ -771,7 +792,7 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async sshCloseSession(sessionId: string): Promise<void> {
-    await this.invokeCommand('ssh_close_session', { sessionId });
+    await this.terminalCommand('ssh_close_session', { sessionId });
   }
 
   async sshListSessions(): Promise<SshSessionInfo[]> {

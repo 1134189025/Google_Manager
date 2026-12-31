@@ -744,12 +744,12 @@ const AppShell = () => {
     }, []);
 
     const handleOpenTerminalForServer = useCallback((server) => {
-        if (!server) return;
+        if (!server || !isCurrent()) return;
         terminalTargetSeqRef.current += 1;
         setPendingTerminalTarget({ server, serverId: server.id, seq: terminalTargetSeqRef.current });
         setTerminalMounted(true);
         setView('terminal');
-    }, []);
+    }, [isCurrent]);
 
     const consumePendingTerminalTarget = useCallback((seq) => {
         setPendingTerminalTarget(prev => (prev && prev.seq === seq ? null : prev));
@@ -1629,6 +1629,9 @@ const AppShell = () => {
                                     }
                                 >
                                     <TerminalView
+                                        key={generation}
+                                        isCurrent={isCurrent}
+                                        settingsOpen={systemSettingsDialog.isOpen}
                                         servers={serversCache}
                                         darkMode={darkMode}
                                         isActiveView={view === 'terminal'}
