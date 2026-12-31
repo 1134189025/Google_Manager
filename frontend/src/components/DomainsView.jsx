@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     Globe,
     Cloud,
@@ -359,7 +359,11 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
     };
 
     // DNS 记录管理
+    const dnsSession = useRef(null);
     const openDnsManager = async (dom) => {
+        if (dnsApplying) return;
+        const session = Symbol();
+        dnsSession.current = session;
         setDnsDomain(dom);
         setDnsRecords([]);
         setDnsEditingId(null);
@@ -368,31 +372,46 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
         setDnsLoading(true);
         try {
             const res = await api.listDomainDnsRecords(dom.id);
+            if (dnsSession.current !== session) return;
             if (res.success && Array.isArray(res.data)) {
                 setDnsRecords(res.data);
             } else {
                 onNotify?.(res.message || '加载 DNS 记录失败', 'error');
             }
         } finally {
-            setDnsLoading(false);
+            if (dnsSession.current === session) setDnsLoading(false);
         }
     };
 
+    const priority = Number(dnsForm.priority);
+    const priorityError = dnsForm.type === 'MX' && (
+        !/^\d+$/.test(String(dnsForm.priority)) || !Number.isInteger(priority) || priority > 65535
+    );
+    const commentError = /\p{Cc}/u.test(dnsForm.comment)
+        ? '备注不能包含换行或其他控制字符'
+        : Array.from(dnsForm.comment).length > 500 ? '备注不能超过 500 个字符' : '';
+
     const handlePreviewDnsSave = (e) => {
         e.preventDefault();
+        if (dnsApplying || priorityError || commentError) return;
         const before = dnsEditingId
             ? dnsRecords.find(r => r.id === dnsEditingId) || null
             : null;
+        if (dnsEditingId && !before) return onNotify?.('原记录已失效，请重新加载 DNS 记录', 'error');
+        const comment = dnsForm.comment.trim();
+        const commentChanged = before ? dnsForm.comment !== (before.comment ?? '') : Boolean(comment);
         const after = {
             type: dnsForm.type,
             name: dnsForm.name.trim(),
             content: dnsForm.content,
             ttl: Number(dnsForm.ttl) || 1,
             ...(['A', 'AAAA', 'CNAME'].includes(dnsForm.type) ? { proxied: Boolean(dnsForm.proxied) } : {}),
-            ...(dnsForm.type === 'MX' ? { priority: Number(dnsForm.priority) || 10 } : {}),
-            ...(dnsForm.comment.trim() ? { comment: dnsForm.comment.trim() } : {}),
+            ...(dnsForm.type === 'MX' ? { priority } : {}),
+            ...(commentChanged ? { comment } : {}),
         };
         setDnsPreview({
+            domainId: dnsDomain.id,
+            form: dnsForm,
             action: dnsEditingId ? 'update' : 'create',
             recordId: dnsEditingId,
             before,
@@ -402,6 +421,8 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
 
     const handlePreviewDnsDelete = (record) => {
         setDnsPreview({
+            domainId: dnsDomain.id,
+            form: dnsForm,
             action: 'delete',
             recordId: record.id,
             before: record,
@@ -409,8 +430,9 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
         });
     };
 
+    const previewCurrent = dnsPreview && dnsPreview.domainId === dnsDomain?.id && dnsPreview.form === dnsForm;
     const handleApplyDnsPreview = async () => {
-        if (!dnsDomain || !dnsPreview) return;
+        if (!previewCurrent || dnsApplying) return;
         setDnsApplying(true);
         try {
             const res = await api.applyDomainDnsRecord(
@@ -984,13 +1006,14 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                             <h3 className="text-[15px] font-semibold gm-text-1 font-mono">
                                 DNS 管理 · {dnsDomain.name}
                             </h3>
-                            <button type="button" onClick={() => setDnsDomain(null)} className="gm-btn gm-btn-ghost p-1" aria-label="关闭">
+                            <button type="button" disabled={dnsApplying} onClick={() => { dnsSession.current = null; setDnsDomain(null); }} className="gm-btn gm-btn-ghost p-1" aria-label="关闭">
                                 <X size={16} />
                             </button>
                         </div>
 
                         {/* 新增/编辑 DNS 表单 */}
-                        <form onSubmit={handlePreviewDnsSave} className="p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
+                        <form onSubmit={handlePreviewDnsSave}>
+                          <fieldset disabled={dnsApplying} className="min-w-0 p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2.5">
                             <div className="text-[12px] font-semibold gm-text-2">
                                 {dnsEditingId ? '编辑 DNS 记录' : '新增 DNS 记录'}
                             </div>
@@ -1028,8 +1051,21 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                     placeholder="TTL(1=自动)"
                                 />
                             </div>
+                            <label className="flex items-center gap-2 text-[12px] gm-text-2">
+                                <span className="shrink-0">备注</span>
+                                <textarea
+                                    rows={1}
+                                    className="gm-input min-w-0 flex-1 resize-y"
+                                    value={dnsForm.comment}
+                                    onChange={(e) => setDnsForm(prev => ({ ...prev, comment: e.target.value }))}
+                                    placeholder={dnsEditingId ? '留空可清除原备注' : '选填'}
+                                    aria-invalid={Boolean(commentError)}
+                                    aria-describedby={commentError ? 'dns-comment-error' : undefined}
+                                />
+                            </label>
+                            {commentError && <p role="alert" id="dns-comment-error" className="text-[12px] text-[var(--danger)]">{commentError}</p>}
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-3 text-[12px] gm-text-2">
+                                <div className="flex flex-wrap items-center gap-3 text-[12px] gm-text-2">
                                     {['A', 'AAAA', 'CNAME'].includes(dnsForm.type) && (
                                         <label className="flex items-center gap-1.5 cursor-pointer">
                                             <input
@@ -1052,12 +1088,16 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                             <span>优先级</span>
                                             <input
                                                 type="number"
-                                                className="gm-input w-20 text-[12px]"
+                                                min={0} max={65535} step={1} required
+                                                className="gm-input w-24 text-[12px]"
                                                 value={dnsForm.priority}
-                                                onChange={(e) => setDnsForm(prev => ({ ...prev, priority: Number(e.target.value) }))}
+                                                aria-invalid={priorityError}
+                                                aria-describedby={priorityError ? 'dns-priority-error' : undefined}
+                                                onChange={(e) => setDnsForm(prev => ({ ...prev, priority: e.target.value }))}
                                             />
                                         </label>
                                     )}
+                                    {priorityError && <span role="alert" id="dns-priority-error" className="text-[var(--danger)]">请输入 0–65535 的整数</span>}
                                 </div>
                                 <div className="flex items-center gap-2">
                                     {dnsEditingId && (
@@ -1072,15 +1112,16 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                             取消编辑
                                         </button>
                                     )}
-                                    <button type="submit" className="gm-btn gm-btn-primary gm-btn-sm">
+                                    <button type="submit" disabled={priorityError || Boolean(commentError)} className="gm-btn gm-btn-primary gm-btn-sm">
                                         预览变更
                                     </button>
                                 </div>
                             </div>
+                          </fieldset>
                         </form>
 
                         {/* 变更预览确认框 */}
-                        {dnsPreview && (
+                        {previewCurrent && (
                             <div className="p-3.5 rounded-lg border space-y-2.5" style={{ borderColor: 'var(--warning)', background: 'var(--warning-soft)' }}>
                                 <div className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: 'var(--warning)' }}>
                                     <AlertTriangle size={15} />
@@ -1088,18 +1129,22 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                         确认{dnsPreview.action === 'create' ? '新增' : dnsPreview.action === 'update' ? '修改' : '删除'} DNS 记录？
                                     </span>
                                 </div>
-                                {dnsPreview.before && (
-                                    <div className="text-[12px] font-mono gm-text-2">
-                                        变更前：{dnsPreview.before.type} {dnsPreview.before.name} → {dnsPreview.before.content} (TTL {dnsPreview.before.ttl})
-                                    </div>
-                                )}
-                                {dnsPreview.after && (
-                                    <div className="text-[12px] font-mono gm-text-1">
-                                        变更后：{dnsPreview.after.type} {dnsPreview.after.name} → {dnsPreview.after.content} (TTL {dnsPreview.after.ttl})
-                                    </div>
-                                )}
+                                {[dnsPreview.before, dnsPreview.after].map((record, index) => {
+                                    if (!record) return null;
+                                    const comment = record.comment ?? dnsPreview.before?.comment;
+                                    return (
+                                        <div key={index} className={`text-[12px] [overflow-wrap:anywhere] ${index ? 'gm-text-1' : 'gm-text-2'}`}>
+                                            {index ? '变更后' : '变更前'}：
+                                            <span className="font-mono whitespace-pre-wrap">{record.type} {record.name} → {record.content}</span>
+                                            {' · TTL '}{record.ttl}
+                                            {record.type === 'MX' && ` · 优先级 ${record.priority ?? '未设置'}`}
+                                            {['A', 'AAAA', 'CNAME'].includes(record.type) && (record.proxied ? ' · 已代理' : ' · 仅 DNS')}
+                                            <div className="whitespace-pre-wrap">备注：{comment ? <bdi>「{comment}」</bdi> : index && dnsPreview.before?.comment ? '清空' : '无'}</div>
+                                        </div>
+                                    );
+                                })}
                                 <div className="flex justify-end gap-2">
-                                    <button type="button" onClick={() => setDnsPreview(null)} className="gm-btn gm-btn-ghost gm-btn-sm">
+                                    <button type="button" disabled={dnsApplying} onClick={() => setDnsPreview(null)} className="gm-btn gm-btn-ghost gm-btn-sm">
                                         取消
                                     </button>
                                     <button
@@ -1136,6 +1181,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                             {['A', 'AAAA', 'CNAME', 'TXT', 'MX', 'NS'].includes(rec.type) && (
                                                 <button
                                                     type="button"
+                                                    disabled={dnsApplying}
                                                     onClick={() => {
                                                         setDnsEditingId(rec.id);
                                                         setDnsForm({
@@ -1156,6 +1202,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                                             )}
                                             <button
                                                 type="button"
+                                                disabled={dnsApplying}
                                                 onClick={() => handlePreviewDnsDelete(rec)}
                                                 className="gm-btn gm-btn-ghost p-1 hover:text-[var(--danger)]"
                                                 aria-label={`删除 DNS ${rec.name}`}

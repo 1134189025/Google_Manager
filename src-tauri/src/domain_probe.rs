@@ -211,14 +211,9 @@ pub fn parse_whois_date(raw: &str) -> Option<String> {
     if let Ok(d) = NaiveDate::parse_from_str(token, "%Y-%m-%d") {
         return Some(d.format("%Y-%m-%d").to_string());
     }
-    if token.len() >= 10 {
-        if let Ok(d) = NaiveDate::parse_from_str(&token[..10], "%Y-%m-%d") {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-        if let Ok(d) = NaiveDate::parse_from_str(&token[..10], "%Y.%m.%d") {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-        if let Ok(d) = NaiveDate::parse_from_str(&token[..10], "%Y/%m/%d") {
+    let prefix = token.get(..10)?;
+    for format in ["%Y-%m-%d", "%Y.%m.%d", "%Y/%m/%d"] {
+        if let Ok(d) = NaiveDate::parse_from_str(prefix, format) {
             return Some(d.format("%Y-%m-%d").to_string());
         }
     }
@@ -228,10 +223,10 @@ pub fn parse_whois_date(raw: &str) -> Option<String> {
 fn find_whois_referral(text: &str, key_prefix: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.len() > key_prefix.len()
-            && trimmed[..key_prefix.len()].eq_ignore_ascii_case(key_prefix)
-        {
-            let rest = trimmed[key_prefix.len()..].trim();
+        let Some((prefix, rest)) = trimmed.split_at_checked(key_prefix.len()) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(key_prefix) {
             if let Some(host) = rest.split_whitespace().next() {
                 if host.contains('.') && !host.contains('/') {
                     return Some(host.to_ascii_lowercase());

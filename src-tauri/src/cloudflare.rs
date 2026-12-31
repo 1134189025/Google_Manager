@@ -451,7 +451,12 @@ pub async fn apply_dns_record(
         "update" => {
             let rid = validate_cf_id(record_id.unwrap_or(""), "DNS 记录")?;
             let input = record.ok_or_else(|| "缺少 DNS 记录内容".to_string())?;
-            let body = validate_dns_record_input(input)?;
+            let mut body = validate_dns_record_input(input)?;
+            // PATCH 的 comment 是可选字符串：省略保持原值，显式空串需送达上游。
+            let clear_comment = input.comment.as_deref().is_some_and(|s| s.trim().is_empty());
+            if clear_comment {
+                body["comment"] = serde_json::Value::String(String::new());
+            }
             let data = cf_request(
                 &client,
                 &token,
@@ -460,7 +465,13 @@ pub async fn apply_dns_record(
                 Some(body),
             )
             .await?;
-            Ok(data.get("result").and_then(parse_dns_record))
+            let result = data.get("result").and_then(parse_dns_record);
+            if clear_comment && !result.as_ref().is_some_and(|row| {
+                row.id == rid && row.comment.as_deref().unwrap_or_default().is_empty()
+            }) {
+                return Err("Cloudflare 未确认备注已清空，其他变更可能已生效，请重新加载记录核对".to_string());
+            }
+            Ok(result)
         }
         "delete" => {
             let rid = validate_cf_id(record_id.unwrap_or(""), "DNS 记录")?;
