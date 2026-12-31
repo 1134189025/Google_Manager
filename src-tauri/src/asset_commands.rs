@@ -87,23 +87,34 @@ pub fn get_workspace_overview(db: State<Database>) -> Result<WorkspaceOverview, 
     assets_db::get_workspace_overview(&conn, assets_db::today_local())
 }
 
+#[derive(Serialize)]
+pub struct RenewalsSnapshot {
+    generation: u64,
+    #[serde(flatten)]
+    summary: RenewalsSummary,
+}
+
 #[tauri::command]
 pub fn get_renewals_summary(
     db: State<Database>,
     within_days: Option<i64>,
-) -> Result<RenewalsSummary, String> {
+) -> Result<RenewalsSnapshot, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let days = within_days.unwrap_or(90).clamp(1, 3650);
-    assets_db::get_renewals_page_summary(&conn, days, assets_db::today_local())
+    Ok(RenewalsSnapshot {
+        generation: *crate::commands::generation()?,
+        summary: assets_db::get_renewals_page_summary(&conn, days, assets_db::today_local())?,
+    })
 }
 
 #[tauri::command]
 pub fn advance_renewal(
     db: State<Database>,
+    generation: u64,
     kind: String,
     id: i64,
 ) -> Result<String, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     assets_db::advance_renewal(&conn, &kind, id)
 }
 

@@ -207,7 +207,7 @@ const RenewalsView = ({ renewalWrites, fxInfo: externalFxInfo, onRefreshFxRate, 
         writes.pending.add(key);
         writes.page?.syncPending();
         try {
-            const res = await api.advanceRenewal(item.kind, item.id);
+            const res = await api.advanceRenewal(item.kind, item.id, summary.generation);
             if (!writes.isCurrent()) return;
             if (res.success) {
                 onOverviewChanged?.();
@@ -540,7 +540,11 @@ const RenewalsView = ({ renewalWrites, fxInfo: externalFxInfo, onRefreshFxRate, 
                                                     {canAdvance ? (
                                                         <button
                                                             type="button"
-                                                            onClick={() => handleAdvanceRenewal(item)}
+                                                            onClick={event => {
+                                                                // 首笔刷新可能已重排行，忽略同一次多击的后续点击。
+                                                                if (event.detail > 1) return;
+                                                                handleAdvanceRenewal(item);
+                                                            }}
                                                             disabled={advancingKeys.has(key)}
                                                             className="btn"
                                                             style={{ height: 30, padding: '0 12px' }}

@@ -268,6 +268,7 @@ export interface SpendSummary {
 }
 
 export interface RenewalsSummary {
+  generation: number;
   timeline: RenewalItem[];
   spend: SpendSummary;
 }
@@ -1185,7 +1186,7 @@ export interface ApiAdapter {
   getWorkspaceOverview(): Promise<WorkspaceOverview>;
   getUsdCnyRate(forceRefresh?: boolean): Promise<ExchangeRateInfo>;
   getRenewalsSummary(withinDays?: number): Promise<RenewalsSummary>;
-  advanceRenewal(kind: string, id: number): Promise<string>;
+  advanceRenewal(kind: string, id: number, generation: number): Promise<string>;
   getReminders(): Promise<Reminder[]>;
   createReminder(reminder: ReminderInput): Promise<Reminder>;
   updateReminder(id: number, reminder: ReminderInput): Promise<Reminder>;
