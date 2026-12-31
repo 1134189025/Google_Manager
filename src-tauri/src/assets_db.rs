@@ -254,6 +254,35 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
 
+    // 新旧库共用迁移。旧备份恢复时没有该列，NULL 表示以现存日期为准。
+    for (table, date_col) in [
+        ("servers", "expires_at"),
+        ("domains", "expires_at"),
+        ("ai_subscriptions", "renews_at"),
+    ] {
+        let has_anchor: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'renewal_anchor_day' COLLATE NOCASE)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !has_anchor {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN renewal_anchor_day INTEGER"),
+                [],
+            )?;
+        }
+        // 统一覆盖编辑、助手提案、域名探测及导入。顺延在同一事务内最后补写锚点。
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS reset_{table}_renewal_anchor
+             AFTER UPDATE OF {date_col}, billing_cycle ON {table}
+             WHEN OLD.renewal_anchor_day IS NOT NULL AND
+                  (NEW.{date_col} IS NOT OLD.{date_col} OR NEW.billing_cycle IS NOT OLD.billing_cycle)
+             BEGIN
+                 UPDATE {table} SET renewal_anchor_day = NULL WHERE id = NEW.id;
+             END;"
+        ))?;
+    }
+
     // 幂等列迁移：旧库升级时补齐 account_probes 新增列
     let existing_probe_cols: HashSet<String> = table_columns(conn, "main", "account_probes")
         .unwrap_or_default()
@@ -478,20 +507,20 @@ pub fn shift_day(day: &str, repeat: &str) -> Result<String, String> {
         .map_err(|_| format!("无效日期：{}", day))?;
     let shifted = match repeat {
         "week" => date + chrono::Duration::days(7),
-        "month" => add_months_clamped(date, 1),
-        "year" => add_months_clamped(date, 12),
+        "month" => add_months_clamped(date, 1, date.day()),
+        "year" => add_months_clamped(date, 12, date.day()),
         _ => date,
     };
     Ok(shifted.format("%Y-%m-%d").to_string())
 }
 
-fn add_months_clamped(date: NaiveDate, months: i32) -> NaiveDate {
+fn add_months_clamped(date: NaiveDate, months: i32, anchor_day: u32) -> NaiveDate {
     let total_months = date.year() * 12 + (date.month0() as i32) + months;
     let ny = total_months.div_euclid(12);
     let nm0 = total_months.rem_euclid(12) as u32;
     let nm = nm0 + 1;
     let max_day = days_in_month(ny, nm);
-    let nd = date.day().min(max_day);
+    let nd = anchor_day.min(max_day);
     NaiveDate::from_ymd_opt(ny, nm, nd).unwrap_or(date)
 }
 
@@ -772,8 +801,27 @@ fn accumulate_spend(
     }
 }
 
+/// 首页和助手沿用原来的近期窗口，避免长期逾期挤占首页或进入模型上下文。
 pub fn get_renewals_summary(
     conn: &Connection,
+    within_days: i64,
+    today: NaiveDate,
+) -> Result<RenewalsSummary, String> {
+    query_renewals(conn, -30, within_days, today)
+}
+
+/// 费用与续费页只限制未来日期，不截断逾期记录。
+pub fn get_renewals_page_summary(
+    conn: &Connection,
+    within_days: i64,
+    today: NaiveDate,
+) -> Result<RenewalsSummary, String> {
+    query_renewals(conn, i64::MIN, within_days, today)
+}
+
+fn query_renewals(
+    conn: &Connection,
+    from_days: i64,
     within_days: i64,
     today: NaiveDate,
 ) -> Result<RenewalsSummary, String> {
@@ -800,7 +848,7 @@ pub fn get_renewals_summary(
         let Some(days) = days_until(&day, today) else {
             return;
         };
-        if days >= -30 && days <= within_days {
+        if (from_days..=within_days).contains(&days) {
             timeline.push(RenewalItem {
                 kind: kind.to_string(),
                 id,
@@ -1003,37 +1051,71 @@ pub fn advance_renewal(conn: &Connection, kind: &str, id: i64) -> Result<String,
         _ => return Err("不支持顺延该类型的到期日".to_string()),
     };
 
-    let (current_date, cycle): (Option<String>, Option<String>) = conn
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let (current_date, cycle, anchor): (Option<String>, Option<String>, Option<u32>) = tx
         .query_row(
             &format!(
-                "SELECT {}, billing_cycle FROM {} WHERE id = ?1",
-                col, table
+                "SELECT {col}, billing_cycle, renewal_anchor_day FROM {table} WHERE id = ?1"
             ),
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| "目标资产不存在".to_string())?;
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "目标资产不存在".to_string())?;
 
     let date_str = current_date
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "该资产尚未设置到期或续费日期".to_string())?;
 
-    let repeat = match cycle.as_deref().map(str::trim) {
-        Some("month") => "month",
-        Some("year") => "year",
+    let months = match cycle.as_deref().map(str::trim) {
+        Some("month") => 1,
+        Some("year") => 12,
         _ => return Err("一次性费用无法按周期顺延".to_string()),
     };
 
-    let next = shift_day(&date_str, repeat)?;
-    conn.execute(
-        &format!(
-            "UPDATE {} SET {} = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-            table, col
-        ),
-        params![next, id],
-    )
-    .map_err(|e| e.to_string())?;
+    let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
+        .map_err(|_| format!("无效日期：{}", date_str))?;
+    let anchor_day = anchor.filter(|d| (1..=31).contains(d)).unwrap_or(date.day());
+    let shifted = add_months_clamped(date, months, anchor_day);
+    let next = shifted.format("%Y-%m-%d").to_string();
+    let changed = tx
+        .execute(
+            &format!("UPDATE {table} SET {col} = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"),
+            params![next, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("顺延失败：到期日期未写入".to_string());
+    }
+    // 日期变化已触发旧锚点清理。仅短月截断时需要另存原定日，连续平年也逐次补写。
+    let expected_anchor = (shifted.day() < anchor_day).then_some(anchor_day);
+    if let Some(day) = expected_anchor {
+        let changed = tx
+            .execute(
+                &format!("UPDATE {table} SET renewal_anchor_day = ?1 WHERE id = ?2"),
+                params![day, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("顺延失败：原定日未写入".to_string());
+        }
+    }
+    // 影响行数不包含触发器内部更新，提交前还要核对原定日是否正确复位。
+    let saved: Option<(Option<String>, Option<u32>)> = tx
+        .query_row(
+            &format!("SELECT {col}, renewal_anchor_day FROM {table} WHERE id = ?1"),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("顺延失败：无法核对写入结果：{e}"))?;
+    let (saved_date, saved_anchor) = saved.ok_or("顺延失败：目标资产已不存在")?;
+    if saved_date.as_deref() != Some(next.as_str()) || saved_anchor != expected_anchor {
+        return Err("顺延失败：到期日期或原定日与预期不符".to_string());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(next)
 }
 

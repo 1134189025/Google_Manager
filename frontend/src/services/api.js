@@ -419,9 +419,9 @@ const api = {
         }
     },
 
-    async advanceRenewal(kind, id) {
+    async advanceRenewal(kind, id, generation) {
         try {
-            const nextDate = await adapter.advanceRenewal(kind, id);
+            const nextDate = await adapter.advanceRenewal(kind, id, generation);
             return { success: true, data: nextDate };
         } catch (error) {
             console.error('Failed to advance renewal:', error);

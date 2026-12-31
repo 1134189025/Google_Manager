@@ -124,6 +124,8 @@ const accountCommands = new Set([
 export class TauriAdapter implements ApiAdapter {
   private generation: number | null = null;
   private backupGeneration: number | null = null;
+  // 续费页可以在账号列表首次加载前使用，不能借此授权账号命令。
+  private renewalGeneration: number | null = null;
   private restoreEpoch = 0;
   private restoring = false;
 
@@ -355,6 +357,7 @@ export class TauriAdapter implements ApiAdapter {
       this.restoreEpoch += 1;
       this.generation = null;
       this.backupGeneration = null;
+      this.renewalGeneration = null;
     } finally {
       this.restoring = false;
     }
@@ -503,14 +506,29 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   async getRenewalsSummary(withinDays?: number): Promise<RenewalsSummary> {
-    const result = await this.invokeCommand<any>('get_renewals_summary', {
+    if (this.restoring) throw new Error('正在恢复备份，请稍后刷新');
+    const epoch = this.restoreEpoch;
+    const result = await this.invokeCommand<Record<string, any>>('get_renewals_summary', {
       withinDays: withinDays ?? null,
     });
-    return snakeToCamel<RenewalsSummary>(result || { timeline: [], spend: {} });
+    if (epoch !== this.restoreEpoch || this.restoring || !Number.isSafeInteger(result?.generation) ||
+        result.generation < 1 || !Array.isArray(result.timeline) || !result.spend) {
+      throw new Error('续费快照无效或已过期，请刷新后重试');
+    }
+    this.renewalGeneration = result.generation;
+    return snakeToCamel<RenewalsSummary>(result);
   }
 
-  async advanceRenewal(kind: string, id: number): Promise<string> {
-    return await this.invokeCommand<string>('advance_renewal', { kind, id });
+  async advanceRenewal(kind: string, id: number, generation: number): Promise<string> {
+    if (this.restoring || !Number.isSafeInteger(generation) || generation !== this.renewalGeneration) {
+      throw new Error('续费数据来源缺失或已失效，请刷新后重试');
+    }
+    const epoch = this.restoreEpoch;
+    const next = await this.invokeCommand<string>('advance_renewal', { kind, id, generation });
+    if (epoch !== this.restoreEpoch || this.restoring) {
+      throw new Error('正在恢复或已恢复备份，请刷新续费数据');
+    }
+    return next;
   }
 
   async getReminders(): Promise<Reminder[]> {

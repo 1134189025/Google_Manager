@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import api from '../services/api';
 import {
     BrandLogo,
@@ -53,7 +53,7 @@ const RANGE_OPTIONS = [
     { value: 365, label: '365 天内' },
 ];
 
-const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNavigate, onOverviewChanged }) => {
+const RenewalsView = ({ renewalWrites, fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNavigate, onOverviewChanged }) => {
     const [withinDays, setWithinDays] = useState(90);
     const [summary, setSummary] = useState({
         timeline: [],
@@ -73,7 +73,14 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
     const fxInfo = externalFxInfo || localFxInfo;
     const [reminders, setReminders] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [advancingKey, setAdvancingKey] = useState('');
+    const selectedDays = useRef(withinDays);
+    const requestId = useRef(0);
+    const [loaded, setLoaded] = useState(null);
+    const mounted = useRef(false);
+    const writes = useMemo(() => renewalWrites ?? {
+        pending: new Set(), page: null, isCurrent: () => true,
+    }, [renewalWrites]);
+    const [advancingKeys, setAdvancingKeys] = useState(() => new Set(writes.pending));
     const [modalOpen, setModalOpen] = useState(false);
     const [editingId, setEditingId] = useState(null);
     const [form, setForm] = useState(EMPTY_FORM);
@@ -109,29 +116,79 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         }
     };
 
-    const loadData = useCallback(async (days = withinDays) => {
+    useLayoutEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+            requestId.current += 1;
+        };
+    }, []);
+
+    // 顺延和备忘操作完成时，按此刻选中的窗口刷新，不沿用点击时的范围。
+    const loadData = useCallback(async () => {
+        if (!mounted.current) return;
+        const days = selectedDays.current;
+        const id = ++requestId.current;
         setLoading(true);
+        setLoaded(null);
         try {
             const [renRes, remRes] = await Promise.all([
                 api.getRenewalsSummary(days),
                 api.getReminders(),
             ]);
-            if (renRes.success && renRes.data) {
-                setSummary(renRes.data);
+            if (id !== requestId.current) return;
+            if (!renRes.success || !Array.isArray(renRes.data?.timeline)) {
+                throw new Error(renRes.message || '加载续费失败');
             }
-            if (remRes.success && Array.isArray(remRes.data)) {
-                setReminders(remRes.data);
+            if (!remRes.success || !Array.isArray(remRes.data)) {
+                throw new Error(remRes.message || '加载备忘失败');
             }
+            setSummary(renRes.data);
+            setReminders(remRes.data);
+            setLoaded({ days, id });
         } catch (err) {
-            onNotify?.(err instanceof Error ? err.message : '加载续费与备忘失败', 'error');
+            if (id === requestId.current) {
+                onNotify?.(err instanceof Error ? err.message : '加载续费与备忘失败', 'error');
+            }
         } finally {
-            setLoading(false);
+            if (id === requestId.current) setLoading(false);
         }
-    }, [withinDays, onNotify]);
+    }, [onNotify]);
+
+    // 只向当前挂载的续费页发布锁状态和刷新请求。切页期间完成的写入由首次加载读回。
+    useLayoutEffect(() => {
+        const page = {
+            loadData,
+            notify: onNotify,
+            syncPending: () => setAdvancingKeys(new Set(writes.pending)),
+        };
+        writes.page = page;
+        page.syncPending();
+        return () => {
+            if (writes.page === page) writes.page = null;
+        };
+    }, [writes, loadData, onNotify]);
 
     useEffect(() => {
-        loadData(withinDays);
-    }, [withinDays, loadData]);
+        loadData();
+    }, [loadData]);
+
+    const changeRange = (days) => {
+        if (days === selectedDays.current) return;
+        selectedDays.current = days;
+        setWithinDays(days);
+        loadData();
+    };
+
+    const ready = !loading && loaded?.days === withinDays;
+    // 同步检查渲染快照，覆盖状态提交前的重入和保存对话框等待期间的刷新。
+    const isCurrent = () => mounted.current && writes.isCurrent() && ready
+        && loaded.id === requestId.current && loaded.days === selectedDays.current;
+    const timeline = ready ? summary.timeline : [];
+    const overdueCount = timeline.filter(item => item.days < 0).length;
+    const dueCount = timeline.filter(item => item.days >= 0 && item.days <= withinDays).length;
+    const canExport = ready && advancingKeys.size === 0;
+    const isExportCurrent = () => isCurrent() && writes.pending.size === 0;
 
     useEffect(() => {
         if (!externalFxInfo) {
@@ -146,41 +203,57 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
 
     const handleAdvanceRenewal = async (item) => {
         const key = `${item.kind}:${item.id}`;
-        setAdvancingKey(key);
+        if (!isCurrent() || writes.pending.has(key)) return;
+        writes.pending.add(key);
+        writes.page?.syncPending();
         try {
-            const res = await api.advanceRenewal(item.kind, item.id);
+            const res = await api.advanceRenewal(item.kind, item.id, summary.generation);
+            if (!writes.isCurrent()) return;
             if (res.success) {
-                onNotify?.(`已顺延「${item.name}」至 ${res.data}`);
-                await loadData(withinDays);
                 onOverviewChanged?.();
+                writes.page?.notify?.(`已顺延「${item.name}」至 ${res.data}`);
+                await writes.page?.loadData();
             } else {
-                onNotify?.(res.message || '顺延失败', 'error');
+                writes.page?.notify?.(res.message || '顺延失败', 'error');
+            }
+        } catch (err) {
+            if (writes.isCurrent()) {
+                writes.page?.notify?.(err instanceof Error ? err.message : '顺延失败', 'error');
             }
         } finally {
-            setAdvancingKey('');
+            writes.pending.delete(key);
+            if (writes.isCurrent()) writes.page?.syncPending();
         }
     };
 
     const handleExportIcs = async () => {
-        const ics = buildRenewalsIcs(summary.timeline, reminders);
+        if (!canExport || !isExportCurrent()) return;
+        const calendarItems = timeline.filter(item => item.days >= -30 && item.days <= withinDays);
+        const ics = buildRenewalsIcs(calendarItems, reminders);
         const filename = `googlemanager-renewals-${localTodayDay()}.ics`;
 
         if (isTauriRuntime()) {
             try {
                 const { save } = await import('@tauri-apps/plugin-dialog');
+                if (!mounted.current) return;
                 const path = await save({
                     defaultPath: filename,
                     filters: [{ name: 'iCalendar', extensions: ['ics'] }],
                 });
-                if (!path) return;
+                if (!path || !mounted.current) return;
+                if (!isExportCurrent()) {
+                    onNotify?.('续费数据或范围已变化，未写入日历。请刷新后重新导出。', 'error');
+                    return;
+                }
                 const res = await api.writeTextFile(path, ics);
+                if (!mounted.current) return;
                 if (res.success) {
                     onNotify?.(`日历已导出至 ${res.data}`);
                 } else {
                     onNotify?.(res.message || '导出日历失败', 'error');
                 }
             } catch (err) {
-                onNotify?.(err instanceof Error ? err.message : '导出日历失败', 'error');
+                if (mounted.current) onNotify?.(err instanceof Error ? err.message : '导出日历失败', 'error');
             }
             return;
         }
@@ -234,7 +307,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
             if (res.success) {
                 onNotify?.(editingId ? '备忘已更新' : '备忘已创建');
                 setModalOpen(false);
-                await loadData(withinDays);
+                await loadData();
                 onOverviewChanged?.();
             } else {
                 onNotify?.(res.message || '保存备忘失败', 'error');
@@ -252,7 +325,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                     ? `已完成「${rem.title}」`
                     : `已顺延「${rem.title}」至 ${res.data?.dueAt || '下一期'}`,
             );
-            await loadData(withinDays);
+            await loadData();
             onOverviewChanged?.();
         } else {
             onNotify?.(res.message || '操作失败', 'error');
@@ -269,7 +342,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         const res = await api.deleteReminder(rem.id);
         if (res.success) {
             onNotify?.('已删除备忘');
-            await loadData(withinDays);
+            await loadData();
             onOverviewChanged?.();
         } else {
             onNotify?.(res.message || '删除失败', 'error');
@@ -299,14 +372,18 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                             label="续费时间范围"
                             options={RANGE_OPTIONS}
                             value={withinDays}
-                            onChange={setWithinDays}
+                            onChange={changeRange}
                         />
                         <GlassCapsule>
-                            <GlassButton onClick={() => loadData(withinDays)} disabled={loading} title="刷新数据">
+                            <GlassButton onClick={() => loadData()} disabled={loading} title="刷新数据">
                                 <FluentIcon name="sync" size={16} className={loading ? 'animate-spin' : ''} />
                                 <span>刷新</span>
                             </GlassButton>
-                            <GlassButton onClick={handleExportIcs} title="导出 iCalendar 日历文件">
+                            <GlassButton
+                                onClick={handleExportIcs}
+                                disabled={!canExport}
+                                title={`导出从 30 天前到 ${withinDays} 天后到期的资产（含首尾）及所有未完成备忘`}
+                            >
                                 <FluentIcon name="export" size={16} />
                                 <span>导出 .ics</span>
                             </GlassButton>
@@ -381,9 +458,16 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                         </div>
                         <div className="prov">
                             <FluentIcon name="calendar" size={16} style={{ color: 'var(--orange)' }} />
-                            <span>{withinDays} 天内即将到期</span>
-                            <span className="muted font-semibold" style={{ color: 'var(--text)' }}>
-                                {summary.timeline.length} 项
+                            <span>{withinDays} 天内到期（含今天）</span>
+                            <span className="muted font-semibold whitespace-nowrap" style={{ color: 'var(--text)' }}>
+                                {ready ? `${dueCount} 项` : '—'}
+                            </span>
+                        </div>
+                        <div className="prov">
+                            <FluentIcon name="calendar" size={16} style={{ color: 'var(--orange)' }} />
+                            <span>已逾期</span>
+                            <span className="muted font-semibold whitespace-nowrap" style={{ color: 'var(--text)' }}>
+                                {ready ? `${overdueCount} 项` : '—'}
                             </span>
                         </div>
                         <div className="prov">
@@ -400,20 +484,20 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                         <div className="section-h">
                             <h2>到期与续费时间线</h2>
                             <span className="muted text-[12px] tabular-nums">
-                                共 {summary.timeline.length} 项
+                                {ready && `共 ${timeline.length} 项`}
                             </span>
                         </div>
 
                         <div className="group">
-                            {summary.timeline.length === 0 ? (
+                            {timeline.length === 0 ? (
                                 <EmptyState
                                     icon="calendar"
-                                    title={loading ? '正在统计到期数据…' : `未来 ${withinDays} 天内暂无待续费资产`}
-                                    description="已配置到期日或计费周期的服务器、域名、AI 订阅与支付卡会自动汇聚到这里。"
+                                    title={loading ? '正在统计到期数据…' : ready ? `暂无逾期或 ${withinDays} 天内到期的资产` : '续费与备忘加载失败'}
+                                    description={!loading && !ready ? '请点击上方「刷新」重试。' : '已配置到期日或计费周期的服务器、域名、AI 订阅与支付卡会自动汇聚到这里。'}
                                 />
                             ) : (
                                 <ul className="rows logo-rows">
-                                    {summary.timeline.map(item => {
+                                    {timeline.map(item => {
                                         const badge = formatDaysBadge(item.days);
                                         const key = `${item.kind}:${item.id}`;
                                         const canAdvance = !item.fixedExpiry && (item.billingCycle === 'month' || item.billingCycle === 'year');
@@ -456,8 +540,12 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                                                     {canAdvance ? (
                                                         <button
                                                             type="button"
-                                                            onClick={() => handleAdvanceRenewal(item)}
-                                                            disabled={advancingKey === key}
+                                                            onClick={event => {
+                                                                // 首笔刷新可能已重排行，忽略同一次多击的后续点击。
+                                                                if (event.detail > 1) return;
+                                                                handleAdvanceRenewal(item);
+                                                            }}
+                                                            disabled={advancingKeys.has(key)}
                                                             className="btn"
                                                             style={{ height: 30, padding: '0 12px' }}
                                                             title="按周期顺延一期"

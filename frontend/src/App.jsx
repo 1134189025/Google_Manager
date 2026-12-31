@@ -124,6 +124,8 @@ const AppShell = () => {
     const generationRef = useRef(0);
     const generation = generationRef.current;
     const isCurrent = useCallback(() => generation === generationRef.current, [generation]);
+    // 顺延属于当前数据库，不随续费页卸载而取消；恢复备份后另起一组。
+    const renewalWrites = useMemo(() => ({ pending: new Set(), page: null, isCurrent }), [isCurrent]);
     const [loadedSearch, setLoadedSearch] = useState(null);
     const accountsReady = loadedSearch !== null;
     const [accountsFailed, setAccountsFailed] = useState(false);
@@ -208,11 +210,15 @@ const AppShell = () => {
         refreshHomeAccountProbes();
     }, [refreshHomeAccountProbes, probeVersion, accounts.length]);
 
+    const overviewRequestId = useRef(0);
     const refreshOverview = useCallback(async () => {
         if (!isCurrent() || typeof api?.getWorkspaceOverview !== 'function') return true;
+        const id = ++overviewRequestId.current;
         try {
             const res = await api.getWorkspaceOverview();
             if (!isCurrent()) return false;
+            // 多笔顺延都会刷新概览，迟到的旧快照不能覆盖最新日期。
+            if (id !== overviewRequestId.current) return true;
             if (res?.success && res.data) {
                 setWorkspaceOverview(res.data);
                 return true;
@@ -1486,6 +1492,7 @@ const AppShell = () => {
                             />
                         ) : view === 'renewals' ? (
                             <RenewalsView
+                                renewalWrites={renewalWrites}
                                 fxInfo={fxInfo}
                                 onRefreshFxRate={refreshFxRate}
                                 onNotify={showNotification}
