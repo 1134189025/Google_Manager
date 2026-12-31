@@ -4061,22 +4061,22 @@ pub fn build_compaction_prompt(
     to_compact: &[AgentMessageItem],
     custom_instructions: Option<&str>,
 ) -> Vec<Value> {
-    let mut user_blocks: Vec<String> = Vec::new();
-    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        user_blocks.push(format!(
-            "## 既有压缩摘要（请在此基础上增量合并，保留仍有效的事实与 ID）\n{}",
-            prev
-        ));
-    }
+    compaction_prompt_with_prefix(previous_summary, to_compact, custom_instructions).0
+}
 
-    // 优先保留最新待归档消息并限制总字符数，避免长期未压缩后摘要请求自身超出上下文窗口
-    let mut kept_entries: Vec<String> = Vec::new();
-    let mut total_chars = 0usize;
-    let mut omitted_count = 0usize;
-    for m in to_compact.iter().rev() {
+/// 候选区间的右端已对齐下一轮用户消息。请求与实际归档条数必须来自同一次序列化。
+fn compaction_prompt_with_prefix(
+    previous_summary: Option<&str>,
+    to_compact: &[AgentMessageItem],
+    custom_instructions: Option<&str>,
+) -> (Vec<Value>, usize) {
+    let mut transcript = String::new();
+    let mut remaining = COMPACTION_TRANSCRIPT_MAX_CHARS;
+    let mut prefix_len = 0;
+    let mut complete_bytes = 0;
+    for (idx, m) in to_compact.iter().enumerate() {
         let role_label = if m.role == "user" { "用户" } else { "助手" };
-        let clipped: String = m.content.chars().take(2_500).collect();
-        let mut entry = format!("### [{} #{}]\n{}\n", role_label, m.id, clipped);
+        let mut entry = format!("### [{} #{}]\n{}\n", role_label, m.id, m.content);
         if !m.proposals.is_empty() {
             let prop_notes: Vec<String> = m
                 .proposals
@@ -4087,38 +4087,36 @@ pub fn build_compaction_prompt(
         }
         entry.push('\n');
         let entry_chars = entry.chars().count();
-        if !kept_entries.is_empty() && total_chars + entry_chars > COMPACTION_TRANSCRIPT_MAX_CHARS {
-            omitted_count += 1;
-            continue;
+        if entry_chars > remaining {
+            break;
         }
-        if kept_entries.is_empty() && entry_chars > COMPACTION_TRANSCRIPT_MAX_CHARS {
-            let truncated: String = entry.chars().take(COMPACTION_TRANSCRIPT_MAX_CHARS).collect();
-            total_chars += truncated.chars().count();
-            kept_entries.push(truncated);
-        } else {
-            total_chars += entry_chars;
-            kept_entries.push(entry);
+        remaining -= entry_chars;
+        transcript.push_str(&entry);
+        if to_compact.get(idx + 1).is_none_or(|next| next.role == "user") {
+            prefix_len = idx + 1;
+            complete_bytes = transcript.len();
         }
     }
-    kept_entries.reverse();
+    // 只回退到完整轮次末尾记录的 UTF-8 字节边界，不裁剪正文。
+    transcript.truncate(complete_bytes);
+    if prefix_len == 0 {
+        return (Vec::new(), 0);
+    }
 
-    let mut transcript = String::new();
-    if omitted_count > 0 {
-        transcript.push_str(&format!(
-            "（早期 {} 条更旧消息因超出压缩输入长度上限已省略，请优先结合既有压缩摘要与以下近期对话事实归纳）\n\n",
-            omitted_count
+    let mut user_blocks: Vec<String> = Vec::new();
+    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        user_blocks.push(format!(
+            "## 既有压缩摘要（请在此基础上增量合并，保留仍有效的事实与 ID）\n{}",
+            prev
         ));
     }
-    for entry in kept_entries {
-        transcript.push_str(&entry);
-    }
-    user_blocks.push(format!("## 需要归档压缩的历史对话\n{}", transcript.trim()));
+    user_blocks.push(format!("## 需要归档压缩的历史对话\n{}", transcript));
 
     if let Some(inst) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         user_blocks.push(format!("## 本次压缩补充聚焦要求\n{}", inst));
     }
 
-    vec![
+    let messages = vec![
         json!({
             "role": "system",
             "content": "你是上下文压缩器，负责把多轮历史对话提炼为高信息密度的结构化交接摘要（中文）。
@@ -4135,7 +4133,8 @@ pub fn build_compaction_prompt(
             "role": "user",
             "content": user_blocks.join("\n\n"),
         }),
-    ]
+    ];
+    (messages, prefix_len)
 }
 
 /// 压缩请求的输出上限：当用户显式设置 max_tokens == 0（交由推理模型/服务端自动决定上限）时不强行覆盖
@@ -4185,6 +4184,20 @@ fn persist_compaction_checked(
     summary_text: &str,
     tokens_before: u32,
     custom_clean: Option<&str>,
+) -> Result<AgentCompactionResult, String> {
+    persist_compaction_with_cancel(
+        conn, prev_compaction_id, first_kept_message_id, summary_text, tokens_before, custom_clean, None,
+    )
+}
+
+fn persist_compaction_with_cancel(
+    conn: &Connection,
+    prev_compaction_id: Option<i64>,
+    first_kept_message_id: i64,
+    summary_text: &str,
+    tokens_before: u32,
+    custom_clean: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<AgentCompactionResult, String> {
     let tx = conn
         .unchecked_transaction()
@@ -4238,6 +4251,10 @@ fn persist_compaction_checked(
     )
     .map_err(|e| e.to_string())?;
 
+    // 等待数据库锁或重算上下文期间也可能被取消，此时丢弃整个事务。
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("已手动停止生成".to_string());
+    }
     tx.commit().map_err(|e| format!("提交压缩事务失败: {}", e))?;
 
     let settings = get_agent_settings(conn)?;
@@ -4267,7 +4284,7 @@ pub async fn compact_agent_context(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(500).collect::<String>());
 
-    let (prev_compaction_id, previous_summary, to_compact, first_kept_message_id, tokens_before) = {
+    let (prev_compaction_id, compact_messages, first_kept_message_id, tokens_before) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let settings = get_agent_settings(&conn)?;
         let status = compute_agent_context_status(&conn, &settings)?;
@@ -4284,22 +4301,24 @@ pub async fn compact_agent_context(
             return Err("当前可压缩的活跃对话轮次不足（至少需要 2 轮对话），暂无需压缩".to_string());
         };
 
-        let to_compact = active_msgs[..cut_idx].to_vec();
-        let first_kept_id = active_msgs[cut_idx].id;
+        let (messages, prefix_len) = compaction_prompt_with_prefix(
+            latest.as_ref().map(|c| c.summary.as_str()),
+            &active_msgs[..cut_idx],
+            custom_clean.as_deref(),
+        );
+        if prefix_len == 0 {
+            return Err(format!(
+                "最早一轮活跃对话超过压缩输入上限（{} 字符），未归档任何消息",
+                COMPACTION_TRANSCRIPT_MAX_CHARS
+            ));
+        }
         (
             latest.as_ref().map(|c| c.id),
-            latest.map(|c| c.summary),
-            to_compact,
-            first_kept_id,
+            messages,
+            active_msgs[prefix_len].id,
             status.estimated_tokens,
         )
     };
-
-    let compact_messages = build_compaction_prompt(
-        previous_summary.as_deref(),
-        &to_compact,
-        custom_clean.as_deref(),
-    );
 
     let mut compact_cfg = cfg.clone();
     compact_cfg.temperature = 0.1;
@@ -4321,21 +4340,30 @@ pub async fn compact_agent_context(
         return Err("已手动停止生成".to_string());
     }
 
-    let summary_text = resp
-        .pointer("/choices/0/message")
-        .and_then(extract_delta_content)
+    let choice = resp.pointer("/choices/0").ok_or("模型未返回压缩结果")?;
+    let message = choice.get("message").ok_or("模型未返回压缩摘要")?;
+    // 兼容不提供结束原因的接口；显式的非正常结束不能用部分输出推进归档。
+    check_agent_payload(choice)?;
+    check_agent_payload(message)?;
+    if choice.get("finish_reason").is_some_and(|reason| reason != "stop")
+        || message.get("refusal").is_some_and(|v| !v.is_null() && v != "")
+    {
+        return Err("模型压缩失败、被拒绝或输出不完整，未归档任何消息".to_string());
+    }
+    let summary_text = extract_delta_content(message)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "模型未返回有效的压缩摘要内容".to_string())?;
 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    persist_compaction_checked(
+    persist_compaction_with_cancel(
         &conn,
         prev_compaction_id,
         first_kept_message_id,
         &summary_text,
         tokens_before,
         custom_clean.as_deref(),
+        cancel_flag,
     )
 }
 
