@@ -90,7 +90,12 @@ const EditModal = ({
         baseEmail: currentEmail,
         value: currentEmail,
     }));
-    const [groupText, setGroupText] = useState(account?.groupName || '');
+    const latestGroup = (account?.groupName ?? '').replace(/\r\n?/g, '\n');
+    const [groupDraft, setGroupDraft] = useState({ accountId: currentAccountId, base: latestGroup, text: latestGroup });
+    const { base: groupBase, text: groupText } = groupDraft;
+    const groupConflict = groupBase !== latestGroup && groupText !== groupBase && groupText !== latestGroup;
+    const setGroupText = text => setGroupDraft(prev => ({ ...prev, text }));
+    const quickInputVersion = useRef(0);
     const [quickCatName, setQuickCatName] = useState('');
     const [quickCatError, setQuickCatError] = useState('');
     const [addingQuickCat, setAddingQuickCat] = useState(false);
@@ -197,12 +202,19 @@ const EditModal = ({
         });
     }, [account?.id, account?.email]);
 
-    useEffect(() => {
-        setGroupText(account?.groupName || '');
+    React.useLayoutEffect(() => {
         setQuickCatName('');
         setQuickCatError('');
+        setAddingQuickCat(false);
         setSmsError('');
-    }, [account?.id, account?.groupName]);
+    }, [currentAccountId]);
+
+    // 未编辑时跟随刷新；双方改到相同值时也推进基准，避免下次刷新把旧值当成草稿。
+    React.useLayoutEffect(() => {
+        if (groupDraft.accountId !== currentAccountId || (groupBase !== latestGroup && !groupConflict)) {
+            setGroupDraft({ accountId: currentAccountId, base: latestGroup, text: latestGroup });
+        }
+    }, [currentAccountId, groupDraft.accountId, groupBase, latestGroup, groupConflict]);
 
     const activeTags = useMemo(
         () => splitDelimitedGroupNames(groupText),
@@ -366,26 +378,31 @@ const EditModal = ({
         if (!trimmed || addingQuickCat || typeof onCreateCategory !== 'function') return;
         const targetAccountId = account.id;
         const targetSession = modalSessionRef.current;
+        const inputVersion = quickInputVersion.current;
         setQuickCatError('');
         setAddingQuickCat(true);
         try {
             const res = await onCreateCategory({ name: trimmed, color: 'blue' });
             if (!isActiveTarget(targetAccountId, targetSession)) return;
             if (res?.success && res.data?.name) {
-                const nextTags = hasTag(res.data.name) ? activeTags : [...activeTags, res.data.name];
-                setGroupText(joinMultiValueLines(nextTags));
-                setQuickCatName('');
-            } else {
+                const name = res.data.name;
+                setGroupDraft(prev => {
+                    const tags = splitDelimitedGroupNames(prev.text);
+                    if (tags.some(tag => tag.toLowerCase() === name.toLowerCase())) return prev;
+                    return { ...prev, text: prev.text ? `${prev.text}\n${name}` : name };
+                });
+                if (quickInputVersion.current === inputVersion) setQuickCatName('');
+            } else if (quickInputVersion.current === inputVersion) {
                 setQuickCatError(res?.message || '添加分类失败');
             }
         } catch (err) {
-            if (isActiveTarget(targetAccountId, targetSession)) {
+            if (isActiveTarget(targetAccountId, targetSession) && quickInputVersion.current === inputVersion) {
                 const message = err?.message || '添加分类失败';
                 setQuickCatError(message);
                 onNotify?.(message, 'error');
             }
         } finally {
-            if (mountedRef.current) {
+            if (isActiveTarget(targetAccountId, targetSession)) {
                 setAddingQuickCat(false);
             }
         }
@@ -409,7 +426,7 @@ const EditModal = ({
     };
 
     const handleSubmit = (event) => {
-        if (isSaving) {
+        if (isSaving || groupConflict || addingQuickCat) {
             event.preventDefault();
             return;
         }
@@ -600,6 +617,7 @@ const EditModal = ({
                                                 maxLength={40}
                                                 value={quickCatName}
                                                 onChange={(e) => {
+                                                    quickInputVersion.current += 1;
                                                     setQuickCatName(e.target.value);
                                                     if (quickCatError) setQuickCatError('');
                                                 }}
@@ -636,6 +654,24 @@ const EditModal = ({
                                     placeholder="每行一个分类或标签，支持点击上方快捷勾选"
                                     className={textareaClassName}
                                 />
+                                {groupConflict && (
+                                    <div className="mt-2 space-y-1 text-xs">
+                                        <p role="alert" style={{ color: 'var(--danger)' }}>分类已在其他地方更新，请选择要保存的版本。</p>
+                                        <p className="gm-text-2 whitespace-pre-wrap break-all max-h-24 overflow-auto">最新分类：{latestGroup || '（无分类）'}</p>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            <button
+                                                type="button"
+                                                className="gm-btn gm-btn-secondary gm-btn-sm"
+                                                onClick={() => setGroupDraft({ ...groupDraft, base: latestGroup, text: latestGroup })}
+                                            >使用最新分类</button>
+                                            <button
+                                                type="button"
+                                                className="gm-btn gm-btn-secondary gm-btn-sm"
+                                                onClick={() => setGroupDraft(prev => ({ ...prev, base: latestGroup }))}
+                                            >保留我的编辑</button>
+                                        </div>
+                                    </div>
+                                )}
                                 <p className="mt-1 text-[11px] gm-text-3">每行一个分类/标签，保存时自动去空、去重。</p>
                             </div>
                             <div>
@@ -754,7 +790,7 @@ const EditModal = ({
                         </button>
                         <button
                             type="submit"
-                            disabled={Boolean(browserBusyAction) || isAutomating || isSaving}
+                            disabled={Boolean(browserBusyAction) || isAutomating || isSaving || groupConflict || addingQuickCat}
                             className="gm-btn gm-btn-primary flex-1"
                             title={isAutomating
                                 ? '该账号正在自动化任务队列中，暂不可保存编辑'
