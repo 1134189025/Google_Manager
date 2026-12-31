@@ -2834,13 +2834,22 @@ fn merge_ai_oauth_tokens(
 // RFC3339 保留偏移与纳秒；SQLite 旧版无时区时间按 UTC 解释。
 fn checked_instant(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let raw = raw.trim();
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.to_utc());
+    // 两种解析路径都会截断纳秒以后的部分，仅允许不损失精度的尾零。
+    if let Some((_, fraction)) = raw.split_once('.') {
+        if fraction.bytes().take_while(u8::is_ascii_digit).skip(9).any(|b| b != b'0') {
+            return None;
+        }
     }
-    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
-        .into_iter()
-        .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(raw, fmt).ok())
-        .map(|dt| dt.and_utc())
+    let instant = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        dt.to_utc()
+    } else {
+        ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+            .into_iter()
+            .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(raw, fmt).ok())?
+            .and_utc()
+    };
+    // chrono 用超额纳秒表示第 60 秒，订阅检测时间不接受闰秒。
+    (instant.timestamp_subsec_nanos() < 1_000_000_000).then_some(instant)
 }
 
 // 两处时间不一致时以较新的有效值为准。坏值不能永久挡住修复，但无效新时间不能覆盖已有结果。
