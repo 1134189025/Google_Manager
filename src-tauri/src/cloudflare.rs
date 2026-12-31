@@ -465,11 +465,16 @@ pub async fn apply_dns_record(
                 Some(body),
             )
             .await?;
-            let result = data.get("result").and_then(parse_dns_record);
-            if clear_comment && !result.as_ref().is_some_and(|row| {
-                row.id == rid && row.comment.as_deref().unwrap_or_default().is_empty()
-            }) {
-                return Err("Cloudflare 未确认备注已清空，其他变更可能已生效，请重新加载记录核对".to_string());
+            let raw = data.get("result");
+            let result = raw.and_then(parse_dns_record);
+            if clear_comment {
+                // 解析后的 None 无法区分缺字段、类型错误和显式 null。
+                let cleared = raw
+                    .and_then(|record| record.get("comment"))
+                    .is_some_and(|value| value.is_null() || value.as_str() == Some(""));
+                if !cleared || !result.as_ref().is_some_and(|row| row.id == rid) {
+                    return Err("Cloudflare 未确认备注已清空，其他变更可能已生效，请重新加载记录核对".to_string());
+                }
             }
             Ok(result)
         }
