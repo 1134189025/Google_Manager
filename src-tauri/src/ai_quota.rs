@@ -512,11 +512,12 @@ fn redact_request_tokens(text: &str, tokens: &StoredOAuthTokens, history: &Token
         .flatten()
         .chain(&history.0)
         .filter(|s| !s.is_empty())
-        .map(|s| {
+        .flat_map(|s| {
             let trimmed = s.trim();
-            let value = if trimmed.is_empty() { s.as_str() } else { trimmed };
-            value.chars().collect::<Vec<char>>()
+            let extra = (!trimmed.is_empty() && trimmed != s.as_str()).then_some(trimmed);
+            std::iter::once(s.as_str()).chain(extra)
         })
+        .map(|value| value.chars().collect::<Vec<char>>())
         .collect();
     // 遮蔽符与令牌字符不相交，避免文案自身或它与前后正文拼出敏感值。
     let mut buffer = [0; 4];
