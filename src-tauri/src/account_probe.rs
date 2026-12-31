@@ -147,11 +147,64 @@ pub fn build_antigravity_patch_from_outcome(
 const ERR_ACCOUNT_CHANGED_DURING_PROBE: &str =
     "检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果";
 
+/// 先于账号校验写回继承授权：即使账号改邮箱或删除，也不能丢掉订阅已轮换的令牌。
+/// inherited 保存补齐邮箱、发出请求之前的原始订阅授权，不能从当前数据库反推。
+pub(crate) fn persist_antigravity_probe(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    inherited: Option<(assets_db::AiOAuthOrigin, ai_quota::StoredOAuthTokens)>,
+    updated_tokens: &ai_quota::StoredOAuthTokens,
+    outcome: &ai_quota::CloudCodeProbeOutcome,
+) -> Result<Option<String>, String> {
+    let Some((origin, start)) = inherited else {
+        return persist_antigravity_probe_if_consistent(
+            conn, account_id, expected_email, None, updated_tokens, outcome,
+        );
+    };
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let saved = assets_db::save_ai_usage_result_if_token_unchanged(
+        &tx,
+        &origin,
+        "gemini",
+        &start,
+        updated_tokens,
+        outcome.usage.as_ref().map_err(String::as_str),
+    )?;
+    let warning = match saved {
+        assets_db::AiUsageWrite::AuthorizationChanged => Some(WARN_INHERITED_AUTH_CHANGED),
+        assets_db::AiUsageWrite::Stale => Some("已跳过过期或重复的订阅检测结果"),
+        assets_db::AiUsageWrite::Applied(_) => None,
+    };
+    if let Some(warning) = warning {
+        tx.commit().map_err(|e| e.to_string())?;
+        if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
+            return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
+        }
+        return Ok(Some(warning.to_string()));
+    }
+    let result = persist_antigravity_probe_if_consistent(
+        &tx,
+        account_id,
+        expected_email,
+        Some(origin.subscription_id),
+        updated_tokens,
+        outcome,
+    );
+    // 即使账号已删除或改名导致联动失败，也应保留已验证归属的订阅轮换。
+    tx.commit().map_err(|e| e.to_string())?;
+    result
+}
+
+const WARN_INHERITED_AUTH_CHANGED: &str =
+    "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果";
+
 /// 在写回 Antigravity 探测结果前执行状态一致性校验：
 /// 1) 账号未被删除且邮箱未变更（防跨账号串号污染）；
 /// 2) 自有 OAuth 令牌未被断开（防静默复活）；
 /// 3) 继承自 AI 订阅的令牌不落入 account_probes.gemini_oauth_json，仅在源订阅仍连接时更新结果与订阅配额。
-pub(crate) fn persist_antigravity_probe_if_consistent(
+fn persist_antigravity_probe_if_consistent(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
@@ -178,16 +231,18 @@ pub(crate) fn persist_antigravity_probe_if_consistent(
                 sub_id,
                 expected_email,
             ) {
-                return Ok(Some(
-                    "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果"
-                        .to_string(),
-                ));
+                return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
             }
             None
         }
     };
 
     let patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
+    if inherited_sub_id.is_some()
+        && !assets_db::newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)?
+    {
+        return Ok(Some("已跳过过期或重复的账号检测结果".to_string()));
+    }
     let err_opt = outcome.usage.as_ref().err().map(String::as_str);
     let _ = assets_db::save_account_antigravity_result(
         conn,
@@ -467,7 +522,7 @@ pub async fn probe_single_account(
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         let gem_tok = if run_antigravity {
-            assets_db::resolve_account_gemini_tokens(&conn, account_id)?
+            assets_db::resolve_account_gemini_request(&conn, account_id)?
         } else {
             None
         };
@@ -541,7 +596,8 @@ pub async fn probe_single_account(
 
     // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
-        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+        if let Some((mut tokens, origin)) = gemini_tokens_opt {
+            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(account_before.email.clone());
             }
@@ -554,11 +610,11 @@ pub async fn probe_single_account(
             .await;
 
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if let Some(skip_warn) = persist_antigravity_probe_if_consistent(
+            if let Some(skip_warn) = persist_antigravity_probe(
                 &conn,
                 account_id,
                 &account_before.email,
-                inherited_sub_id,
+                inherited,
                 &updated_tokens,
                 &outcome,
             )? {

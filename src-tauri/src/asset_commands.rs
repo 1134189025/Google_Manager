@@ -556,16 +556,17 @@ pub async fn refresh_ai_subscription_quota(
     db: State<'_, Database>,
     id: i64,
 ) -> Result<AiSubscription, String> {
-    let (provider, tokens, gemini_override) = {
+    let (provider, tokens, origin, gemini_override) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let (provider, tokens) = assets_db::get_ai_oauth_credentials(&conn, id)?;
+        let (provider, tokens, origin) = assets_db::get_ai_oauth_credentials(&conn, id)?;
         let ov = if provider == "gemini" {
             ai_quota::load_gemini_oauth_override(&conn)
         } else {
             None
         };
-        (provider, tokens, ov)
+        (provider, tokens, origin, ov)
     };
+    let start = tokens.clone();
     if provider == "gemini" {
         let (updated_tokens, outcome) =
             ai_quota::fetch_gemini_cloud_code_with_outcome(tokens, gemini_override.as_ref()).await;
@@ -573,14 +574,30 @@ pub async fn refresh_ai_subscription_quota(
             account_probe::build_antigravity_patch_from_outcome(&outcome, "ai_subscription_sync");
         let err_opt = outcome.usage.as_ref().err().map(String::as_str);
 
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let updated_sub = match outcome.usage {
-            Ok(ref usage) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Ok(usage))?,
-            Err(ref err) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Err(err))?,
+        let mut conn = db.0.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let updated_sub = match assets_db::save_ai_usage_result_if_token_unchanged(
+            &tx,
+            &origin,
+            &provider,
+            &start,
+            &updated_tokens,
+            outcome.usage.as_ref().map_err(String::as_str),
+        )? {
+            assets_db::AiUsageWrite::Applied(sub) => sub,
+            assets_db::AiUsageWrite::Stale => {
+                tx.commit().map_err(|e| e.to_string())?;
+                return assets_db::get_ai_subscription_by_id(&conn, id);
+            }
+            assets_db::AiUsageWrite::AuthorizationChanged => {
+                log::info!("AI 订阅授权在刷新期间已变更，已放弃旧结果 (sub_id={})", id);
+                return assets_db::get_ai_subscription_by_id(&tx, id);
+            }
         };
         // 双向联动：将识别出的四档权益与反重力健康状态自动回写关联的谷歌账号
         if let Err(e) = assets_db::sync_account_probe_from_ai_subscription(
-            &conn,
+            &tx,
             id,
             &updated_tokens,
             &patch,
@@ -588,15 +605,36 @@ pub async fn refresh_ai_subscription_quota(
         ) {
             log::warn!("AI 订阅刷新同步谷歌账号探针失败 (sub_id={}): {}", id, e);
         }
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(updated_sub);
     }
 
     let (updated_tokens, usage_res) =
         ai_quota::fetch_provider_usage(&provider, tokens, gemini_override.as_ref()).await;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    match usage_res {
-        Ok(ref usage) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Ok(usage)),
-        Err(ref err) => assets_db::save_ai_usage_result(&conn, id, &updated_tokens, Err(err)),
+    let mut conn = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let saved = assets_db::save_ai_usage_result_if_token_unchanged(
+        &tx,
+        &origin,
+        &provider,
+        &start,
+        &updated_tokens,
+        usage_res.as_ref().map_err(String::as_str),
+    )?;
+    match saved {
+        assets_db::AiUsageWrite::Applied(updated_sub) => {
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(updated_sub)
+        }
+        assets_db::AiUsageWrite::Stale => {
+            tx.commit().map_err(|e| e.to_string())?;
+            assets_db::get_ai_subscription_by_id(&conn, id)
+        }
+        assets_db::AiUsageWrite::AuthorizationChanged => {
+            log::info!("AI 订阅授权在刷新期间已变更，已放弃旧结果 (sub_id={})", id);
+            assets_db::get_ai_subscription_by_id(&tx, id)
+        }
     }
 }
 

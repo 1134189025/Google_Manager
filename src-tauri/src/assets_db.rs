@@ -324,7 +324,30 @@ pub fn init_asset_tables(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
-    Ok(())
+    // 仅此连接可见，每个活跃订阅只留一份代号与当前凭据摘要，不随主库备份。
+    // 显式授权和解除都会写 oauth_account_id，即便值未变也要中断此前请求。
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS ai_oauth_origin (
+            subscription_id INTEGER PRIMARY KEY, generation BLOB NOT NULL, digest BLOB NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TEMP TRIGGER IF NOT EXISTS ai_oauth_rebind
+         AFTER UPDATE OF oauth_account_id ON main.ai_subscriptions BEGIN
+            DELETE FROM ai_oauth_origin WHERE subscription_id = OLD.id;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS ai_oauth_provider_change
+         AFTER UPDATE OF oauth_provider ON main.ai_subscriptions
+         WHEN lower(trim(OLD.oauth_provider)) IS NOT lower(trim(NEW.oauth_provider)) BEGIN
+            DELETE FROM ai_oauth_origin WHERE subscription_id = OLD.id;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS ai_oauth_delete
+         AFTER DELETE ON main.ai_subscriptions BEGIN
+            DELETE FROM ai_oauth_origin WHERE subscription_id = OLD.id;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS ai_oauth_insert
+         AFTER INSERT ON main.ai_subscriptions BEGIN
+            DELETE FROM ai_oauth_origin WHERE subscription_id = NEW.id;
+         END;",
+    )
 }
 
 /// 所有扩展表定义（按外键依赖拓扑序排列，删除时倒序，恢复时正序）
@@ -2752,11 +2775,63 @@ pub fn disconnect_ai_oauth(conn: &Connection, subscription_id: i64) -> Result<Ai
     get_ai_subscription_by_id(conn, subscription_id)
 }
 
+pub(crate) struct AiOAuthOrigin {
+    pub subscription_id: i64,
+    generation: Vec<u8>,
+    account_id: Option<String>,
+}
+
+// 只比较凭据组，不比较 JSON 排版、到期时间、套餐等可独立更新的字段。
+// id_token 只参与识别写入来源，不用作用户身份。
+fn credential_digest(tokens: &crate::ai_quota::StoredOAuthTokens) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for value in [
+        tokens.access_token.as_str(),
+        tokens.refresh_token.as_deref().unwrap_or_default(),
+        tokens.id_token.as_deref().unwrap_or_default(),
+    ] {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+// 在读取起始令牌的同一短事务内登记。只有本连接已知的凭据组才能延续代号；
+// 外部换令牌后即便又开始了新请求，也不会把先前请求纳入新的一代。
+fn ai_oauth_origin(
+    conn: &Connection,
+    subscription_id: i64,
+    tokens: &crate::ai_quota::StoredOAuthTokens,
+) -> Result<AiOAuthOrigin, String> {
+    let account_id = conn
+        .query_row(
+            "SELECT oauth_account_id FROM ai_subscriptions WHERE id = ?1",
+            [subscription_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let generation = conn
+        .query_row(
+            "INSERT INTO temp.ai_oauth_origin (subscription_id, generation, digest)
+             VALUES (?1, randomblob(16), ?2)
+             ON CONFLICT(subscription_id) DO UPDATE SET
+                generation = CASE WHEN digest = excluded.digest THEN generation ELSE excluded.generation END,
+                digest = excluded.digest
+             RETURNING generation",
+            params![subscription_id, credential_digest(tokens)],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(AiOAuthOrigin { subscription_id, generation, account_id })
+}
+
 pub fn get_ai_oauth_credentials(
     conn: &Connection,
     subscription_id: i64,
-) -> Result<(String, crate::ai_quota::StoredOAuthTokens), String> {
-    let (provider_opt, token_raw): (Option<String>, Option<String>) = conn
+) -> Result<(String, crate::ai_quota::StoredOAuthTokens, AiOAuthOrigin), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let (provider_opt, token_raw): (Option<String>, Option<String>) = tx
         .query_row(
             "SELECT oauth_provider, oauth_token_json FROM ai_subscriptions WHERE id = ?1",
             [subscription_id],
@@ -2771,22 +2846,238 @@ pub fn get_ai_oauth_credentials(
         .ok_or_else(|| "该订阅尚未授权，请先点击 OAuth 授权".to_string())?;
     let tokens: crate::ai_quota::StoredOAuthTokens =
         serde_json::from_str(&raw).map_err(|_| "已保存的 OAuth 令牌损坏，请重新授权".to_string())?;
-    Ok((provider, tokens))
+    let origin = ai_oauth_origin(&tx, subscription_id, &tokens)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((provider, tokens, origin))
 }
 
-pub fn save_ai_usage_result(
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 库中授权与请求开始时不是同一份则返回 None；否则返回应保存的令牌，以及库中令牌是否仍对应本次请求的结果。
+/// 同一授权可能有多路请求并发刷新，附属字段或 JSON 格式的差异不能算作授权变更，否则会丢掉已轮换的 refresh token。
+fn merge_ai_oauth_tokens(
+    start: &crate::ai_quota::StoredOAuthTokens,
+    updated: &crate::ai_quota::StoredOAuthTokens,
+    stored: &crate::ai_quota::StoredOAuthTokens,
+) -> Option<(crate::ai_quota::StoredOAuthTokens, bool)> {
+    let start_refresh = non_blank(start.refresh_token.as_deref());
+    if non_blank(stored.refresh_token.as_deref()) != start_refresh {
+        return None;
+    }
+    let stored_access_changed = stored.access_token != start.access_token;
+    if start_refresh.is_none() && stored_access_changed {
+        return None;
+    }
+
+    let updated_refresh = non_blank(updated.refresh_token.as_deref());
+    let rotated = updated_refresh.is_some() && updated_refresh != start_refresh;
+    let expiry = |t: &crate::ai_quota::StoredOAuthTokens| {
+        chrono::DateTime::parse_from_rfc3339(&t.token_expires_at).ok()
+    };
+    let adopt = rotated
+        || (updated.access_token != start.access_token
+            && (!stored_access_changed || expiry(updated) > expiry(stored)));
+
+    // 与起始值相同的字段只是沿用旧快照，不能盖掉另一路刚写入的值。
+    let pick = |start: &Option<String>, updated: &Option<String>, stored: &Option<String>| {
+        let fresh = non_blank(updated.as_deref()).filter(|v| Some(*v) != non_blank(start.as_deref()));
+        fresh
+            .or(non_blank(stored.as_deref()))
+            .or(non_blank(updated.as_deref()))
+            .map(str::to_string)
+    };
+    let mut merged = stored.clone();
+    merged.email = pick(&start.email, &updated.email, &stored.email);
+    merged.plan = pick(&start.plan, &updated.plan, &stored.plan);
+    merged.project_id = pick(&start.project_id, &updated.project_id, &stored.project_id);
+    merged.is_gcp_tos = updated
+        .is_gcp_tos
+        .filter(|v| Some(*v) != start.is_gcp_tos)
+        .or(stored.is_gcp_tos)
+        .or(updated.is_gcp_tos);
+    if adopt {
+        merged.access_token = updated.access_token.clone();
+        merged.token_expires_at = updated.token_expires_at.clone();
+        if updated_refresh.is_some() {
+            merged.refresh_token = updated.refresh_token.clone();
+        }
+        merged.id_token = pick(&start.id_token, &updated.id_token, &stored.id_token);
+        merged.oauth_client_id = pick(
+            &start.oauth_client_id,
+            &updated.oauth_client_id,
+            &stored.oauth_client_id,
+        );
+    }
+    Some((merged, adopt || !stored_access_changed))
+}
+
+// RFC3339 保留偏移与纳秒；SQLite 旧版无时区时间按 UTC 解释。
+fn checked_instant(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = raw.trim();
+    // 两种解析路径都会截断纳秒以后的部分，仅允许不损失精度的尾零。
+    if let Some((_, fraction)) = raw.split_once('.') {
+        if fraction.bytes().take_while(u8::is_ascii_digit).skip(9).any(|b| b != b'0') {
+            return None;
+        }
+    }
+    let instant = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        dt.to_utc()
+    } else {
+        ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+            .into_iter()
+            .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(raw, fmt).ok())?
+            .and_utc()
+    };
+    // chrono 用超额纳秒表示第 60 秒，订阅检测时间不接受闰秒。
+    (instant.timestamp_subsec_nanos() < 1_000_000_000).then_some(instant)
+}
+
+// 两处时间不一致时以较新的有效值为准。坏值不能永久挡住修复，但无效新时间不能覆盖已有结果。
+fn newer_usage(
+    conn: &Connection,
+    subscription_id: i64,
+    checked_at: &str,
+) -> Result<bool, String> {
+    let Some(incoming) = checked_instant(checked_at) else {
+        return Ok(false);
+    };
+    let (column, raw): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT usage_checked_at, usage_json FROM ai_subscriptions WHERE id = ?1",
+            [subscription_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let embedded = raw.as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|json| checked_instant(json.get("checked_at")?.as_str()?));
+    let latest = column.as_deref().and_then(checked_instant).max(embedded);
+    Ok(latest.is_none_or(|previous| incoming > previous))
+}
+
+pub(crate) enum AiUsageWrite {
+    AuthorizationChanged,
+    // 可能已保存合法轮换：调用方仍须提交事务，但不再联动业务结果。
+    Stale,
+    Applied(AiSubscription),
+}
+
+/// 先判断授权归属，再独立判断凭据轮换和业务结果的新旧。
+/// 调用方须在同一次短写事务内完成本调用及后续联动写入。
+pub fn save_ai_usage_result_if_token_unchanged(
+    conn: &rusqlite::Transaction<'_>,
+    origin: &AiOAuthOrigin,
+    oauth_provider: &str,
+    start: &crate::ai_quota::StoredOAuthTokens,
+    tokens: &crate::ai_quota::StoredOAuthTokens,
+    usage_res: Result<&crate::ai_quota::NormalizedUsage, &str>,
+) -> Result<AiUsageWrite, String> {
+    let subscription_id = origin.subscription_id;
+    let current = conn
+        .query_row(
+            "SELECT s.oauth_token_json, s.oauth_account_id, o.digest
+             FROM ai_subscriptions s JOIN temp.ai_oauth_origin o ON o.subscription_id = s.id
+             WHERE s.id = ?1 AND o.generation = ?2 AND trim(s.oauth_provider) = ?3 COLLATE NOCASE",
+            params![subscription_id, origin.generation, oauth_provider.trim()],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
+                      row.get::<_, Vec<u8>>(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((Some(current_raw), account_id, digest)) = current else {
+        return Ok(AiUsageWrite::AuthorizationChanged);
+    };
+    let Ok(stored) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&current_raw) else {
+        return Ok(AiUsageWrite::AuthorizationChanged);
+    };
+    // 先证明当前凭据来自同代读入或本连接的受保护轮换，再比较有效期。
+    // 仅 refresh 相同不足以证明归属；非空稳定账号标识之间也不得有冲突。
+    let mut ids = [
+        origin.account_id.as_deref(),
+        account_id.as_deref(),
+        Some(start.account_id.as_str()),
+        Some(stored.account_id.as_str()),
+        Some(tokens.account_id.as_str()),
+    ]
+    .into_iter()
+    .filter_map(non_blank);
+    let first = ids.next();
+    if digest.as_slice() != credential_digest(&stored) || ids.any(|id| Some(id) != first) {
+        return Ok(AiUsageWrite::AuthorizationChanged);
+    }
+    drop(ids);
+    let Some((mut merged, result_is_current)) = merge_ai_oauth_tokens(start, tokens, &stored) else {
+        return Ok(AiUsageWrite::AuthorizationChanged);
+    };
+    let changed = merged.access_token != stored.access_token
+        || merged.refresh_token != stored.refresh_token;
+    let result = match usage_res {
+        // 另一路已换上更新的 access token，旧令牌的失败不能记到它头上。
+        Err(_) if !result_is_current => return Ok(AiUsageWrite::Stale),
+        Ok(usage) if !newer_usage(conn, subscription_id, &usage.checked_at)? => {
+            // 迟到的业务结果不能覆盖套餐或其他附属字段。仅接收必要轮换，
+            // 不用较长的有效期替换另一路已经更新的同 refresh 凭据。
+            if !changed || (merged.refresh_token == stored.refresh_token
+                && stored.access_token != start.access_token)
+            {
+                return Ok(AiUsageWrite::Stale);
+            }
+            merged.email = stored.email;
+            merged.plan = stored.plan;
+            merged.project_id = stored.project_id;
+            merged.is_gcp_tos = stored.is_gcp_tos;
+            let json = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE ai_subscriptions SET oauth_token_json = ?1 WHERE id = ?2",
+                params![json, subscription_id],
+            )
+            .map_err(|e| e.to_string())?;
+            AiUsageWrite::Stale
+        }
+        _ => {
+            if usage_res.is_err() && !changed {
+                merged = stored;
+            }
+            AiUsageWrite::Applied(save_ai_usage_result(conn, subscription_id, &merged, usage_res)?)
+        }
+    };
+    conn.execute(
+        "UPDATE temp.ai_oauth_origin SET digest = ?1 WHERE subscription_id = ?2",
+        params![credential_digest(&merged), subscription_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+fn save_ai_usage_result(
     conn: &Connection,
     subscription_id: i64,
     tokens: &crate::ai_quota::StoredOAuthTokens,
     usage_res: Result<&crate::ai_quota::NormalizedUsage, &str>,
 ) -> Result<AiSubscription, String> {
+    let stored_raw: Option<String> = conn
+        .query_row(
+            "SELECT oauth_token_json FROM ai_subscriptions WHERE id = ?1",
+            [subscription_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let stored_json = stored_raw
+        .and_then(|raw| serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&raw).ok())
+        .and_then(|stored| serde_json::to_string(&stored).ok());
     let token_json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
+    // 内容未变时传 NULL 保留库中原文，不改写旧格式 JSON。
+    let token_json = (stored_json.as_ref() != Some(&token_json)).then_some(token_json);
     match usage_res {
         Ok(usage) => {
             let usage_json = serde_json::to_string(usage).map_err(|e| e.to_string())?;
             conn.execute(
                 "UPDATE ai_subscriptions
-                 SET oauth_token_json = ?1,
+                 SET oauth_token_json = COALESCE(?1, oauth_token_json),
                      plan = COALESCE(?2, plan),
                      usage_json = ?3,
                      usage_checked_at = ?4,
@@ -2815,7 +3106,7 @@ pub fn save_ai_usage_result(
             });
             conn.execute(
                 "UPDATE ai_subscriptions
-                 SET oauth_token_json = ?1,
+                 SET oauth_token_json = COALESCE(?1, oauth_token_json),
                      usage_json = COALESCE(?2, usage_json),
                      usage_error = ?3,
                      updated_at = CURRENT_TIMESTAMP
@@ -4377,6 +4668,20 @@ pub fn disconnect_account_oauth(
     get_account_probe_by_id(conn, account_id)
 }
 
+/// 仅真实探测请求登记订阅来源，普通查询和账号自有授权不登记。
+pub(crate) fn resolve_account_gemini_request(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Option<(crate::ai_quota::StoredOAuthTokens, Option<AiOAuthOrigin>)>, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let Some((tokens, inherited)) = resolve_account_gemini_tokens(&tx, account_id)? else {
+        return Ok(None);
+    };
+    let origin = inherited.map(|id| ai_oauth_origin(&tx, id, &tokens)).transpose()?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some((tokens, origin)))
+}
+
 pub fn resolve_account_gemini_tokens(
     conn: &Connection,
     account_id: i64,
@@ -5124,13 +5429,26 @@ pub fn find_linked_google_account_for_ai_sub(
     Ok(None)
 }
 
-/// 双向联动：账号库探测 Gemini/反重力后，仅同步更新当前仍处于已连接态且邮箱一致的 Gemini AI 订阅
+/// 双向联动：账号库探测 Gemini/反重力成功后，把套餐与额度同步到仍处于已连接态且邮箱一致的 Gemini AI 订阅。
+/// 订阅的令牌与 usage_error 只反映订阅自己的授权，账号检测无论成败都不改动。
 pub fn sync_ai_subscriptions_from_account_probe(
     conn: &Connection,
     account_id: i64,
     updated_tokens: &crate::ai_quota::StoredOAuthTokens,
     usage_res: Result<&crate::ai_quota::NormalizedUsage, &str>,
 ) -> Result<(), String> {
+    let Ok(usage) = usage_res else {
+        return Ok(());
+    };
+    // 继承路径复用外层事务；账号自有授权路径也要保证逐订阅比较与更新之间没有其他写入。
+    let tx = if conn.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let usage_json = serde_json::to_string(usage).map_err(|e| e.to_string())?;
+    let plan = usage.plan.as_deref().or(updated_tokens.plan.as_deref());
     let account = crate::database::get_account_by_id(conn, account_id)?;
     let mut stmt = conn
         .prepare(
@@ -5150,17 +5468,49 @@ pub fn sync_ai_subscriptions_from_account_probe(
     drop(stmt);
 
     for (sub_id, existing_raw) in subs {
-        // 若该订阅已存其他邮箱的令牌，绝不覆盖
+        // 若该订阅已授权给其他邮箱，额度不属于同一账号，不同步
         let existing_matches = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&existing_raw)
             .ok()
             .map(|tok| token_email_matches_account(tok.email.as_deref(), &account.email))
             .unwrap_or(true);
-        if !existing_matches {
+        if !existing_matches || !newer_usage(conn, sub_id, &usage.checked_at)? {
             continue;
         }
-        let _ = save_ai_usage_result(conn, sub_id, updated_tokens, usage_res);
+        conn.execute(
+            "UPDATE ai_subscriptions
+             SET plan = COALESCE(?1, plan),
+                 usage_json = ?2,
+                 usage_checked_at = ?3,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?4",
+            params![plan, usage_json, usage.checked_at, sub_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn newer_antigravity_probe(
+    conn: &Connection,
+    account_id: i64,
+    checked_at: &str,
+) -> Result<bool, String> {
+    let Some(incoming) = checked_instant(checked_at) else {
+        return Ok(false);
+    };
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT antigravity_checked_at FROM account_probes WHERE account_id = ?1",
+            [account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    Ok(previous.as_deref().and_then(checked_instant).is_none_or(|dt| incoming > dt))
 }
 
 /// 双向联动：AI 订阅页刷新 Gemini 额度后，同步回写关联谷歌账号的探针状态与四档权益
@@ -5176,6 +5526,31 @@ pub fn sync_account_probe_from_ai_subscription(
     else {
         return Ok(None);
     };
+    if !newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)? {
+        return Ok(None);
+    }
+    // 账号有自己的授权时，订阅令牌失效、授权范围不足或请求出错不代表账号授权出错；
+    // 封禁、待验证、地区或资格不符属于账号本身，仍需同步。自有授权已损坏的账号实际借用订阅授权，不在此列。
+    let has_usable_own_oauth = matches!(
+        resolve_account_gemini_tokens(conn, account_id)?,
+        Some((ref own, None))
+            if non_blank(Some(&own.access_token)).is_some()
+                || non_blank(own.refresh_token.as_deref()).is_some()
+    );
+    if has_usable_own_oauth
+        && (patch.antigravity_status == "error"
+            || crate::account_probe::invalid_entitlement_auth(
+                &patch.antigravity_status,
+                patch.antigravity_reason_code.as_deref(),
+            )
+            || (patch.antigravity_status == "ineligible"
+                && crate::ai_quota::is_scope_insufficient(
+                    patch.antigravity_reason_code.as_deref(),
+                    patch.antigravity_message.as_deref(),
+                )))
+    {
+        return Ok(None);
+    }
     // 不把 AI 订阅令牌拷贝写入 account_probes.gemini_oauth_json，保持继承关系清晰，
     // 防止后续断开 AI 订阅 OAuth 时在账号侧残留旧令牌。
     // 本次权益来自已匹配账号的 Gemini OAuth 额度刷新，不沿用账号上次的来源。
