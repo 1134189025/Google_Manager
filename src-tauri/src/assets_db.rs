@@ -4491,13 +4491,42 @@ pub fn save_account_antigravity_result(
     get_probe_snapshot(conn, account_id, false)
 }
 
+fn probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    let time = chrono::DateTime::parse_from_rfc3339(value)
+        .map_err(|_| "检测时间无效，已中止写入")?;
+    // chrono 只保留纳秒；不能把被截断的不同时间当作同刻。
+    if let Some((_, fraction)) = value.split_once('.') {
+        if fraction.bytes().take_while(u8::is_ascii_digit).skip(9).any(|b| b != b'0') {
+            return Err("检测时间精度超出支持范围，已中止写入".into());
+        }
+    }
+    Ok(time)
+}
+
 pub fn save_account_browser_login_status(
     conn: &Connection,
     account_id: i64,
     status: &str,
     checked_at: &str,
 ) -> Result<AccountProbeView, String> {
+    let incoming = probe_instant(checked_at)?;
+    // 独立调用自建短事务；关联写入复用外层事务，冲突时由调用方一并回滚。
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()
+        .map_err(|_| "登录状态写入失败")?;
     ensure_account_probe_row(conn, account_id)?;
+    let (old_status, old_at): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT browser_login_status, browser_login_checked_at FROM account_probes WHERE account_id = ?1",
+        [account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| "无法确认原登录状态")?;
+    if let Some(at) = old_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let old = probe_instant(at)?;
+        if incoming < old || (incoming == old && old_status.as_deref() != Some(status)) {
+            return Err("登录状态已过期或同刻冲突，已保留原记录".into());
+        }
+    } else if old_status.is_some() {
+        return Err("原登录状态缺少检测时间，已保留原记录".into());
+    }
     let changed = conn.execute(
         "UPDATE account_probes
          SET browser_login_status = ?1,
@@ -4512,6 +4541,9 @@ pub fn save_account_browser_login_status(
         || actual.browser_login_checked_at.as_deref() != Some(checked_at)
     {
         return Err("登录状态未按预期保存".into());
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|_| "登录状态提交失败")?;
     }
     Ok(actual)
 }
@@ -4708,9 +4740,39 @@ pub fn save_account_appeal_result(
         Some("unconfirmed") => 1,
         _ => 0,
     };
-    let previous = get_account_probe_by_id(conn, account_id)?;
-    if rank(previous.appeal_outcome.as_deref()) > rank(patch.appeal_outcome.as_deref()) {
-        return Ok(previous);
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()
+        .map_err(|_| "回执写入失败")?;
+    let previous = get_probe_snapshot(conn, account_id, false)?;
+    let old_rank = rank(previous.appeal_outcome.as_deref());
+    let new_rank = rank(patch.appeal_outcome.as_deref());
+    if old_rank > new_rank {
+        return Err("已保留更强的原回执，未写入本次结果".into());
+    }
+    let incoming = probe_instant(&patch.appeal_checked_at)?;
+    let mut latest = (incoming, patch.appeal_checked_at.as_str());
+    if let Some(at) = previous.appeal_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let old = probe_instant(at)?;
+        if old_rank == new_rank {
+            let same = previous.appeal_outcome == patch.appeal_outcome
+                && previous.appeal_mode == patch.appeal_mode
+                && previous.appeal_message == patch.appeal_message;
+            if incoming < old || (incoming == old && !same) {
+                return Err("回执已过期或同刻冲突，已保留原记录".into());
+            }
+        }
+        // 更强的回执可以迟到，但不能使全局检测时间回退。
+        if old > incoming {
+            latest = (old, at);
+        }
+    } else if old_rank == new_rank && (previous.appeal_outcome.is_some()
+        || previous.appeal_mode.is_some() || previous.appeal_message.is_some()) {
+        return Err("原回执缺少检测时间，已保留原记录".into());
+    }
+    if let Some(at) = previous.last_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        let global = probe_instant(at)?;
+        if global >= latest.0 {
+            latest = (global, at);
+        }
     }
     ensure_account_probe_row(conn, account_id)?;
     let changed = conn.execute(
@@ -4719,7 +4781,7 @@ pub fn save_account_appeal_result(
              appeal_mode = ?2,
              appeal_message = ?3,
              appeal_checked_at = ?4,
-             last_checked_at = ?4,
+             last_checked_at = ?6,
              updated_at = CURRENT_TIMESTAMP
          WHERE account_id = ?5
            AND CASE appeal_outcome
@@ -4734,6 +4796,7 @@ pub fn save_account_appeal_result(
             patch.appeal_message,
             patch.appeal_checked_at,
             account_id,
+            latest.1,
         ],
     )
     .map_err(|_| "回执写入失败")?;
@@ -4742,9 +4805,12 @@ pub fn save_account_appeal_result(
         || actual.appeal_mode != patch.appeal_mode
         || actual.appeal_message != patch.appeal_message
         || actual.appeal_checked_at.as_deref() != Some(patch.appeal_checked_at.as_str())
-        || actual.last_checked_at != actual.appeal_checked_at
+        || actual.last_checked_at.as_deref() != Some(latest.1)
     {
         return Err("回执未按预期保存".into());
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|_| "本地回执提交失败")?;
     }
     Ok(actual)
 }
@@ -4906,14 +4972,22 @@ pub fn save_account_cookies(
 }
 
 pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    if tx.execute("DELETE FROM account_cookies WHERE account_id = ?1", [account_id])
-        .map_err(|e| e.to_string())? == 0 {
+    let tx = conn.unchecked_transaction().map_err(|_| "无法开始清除本地会话")?;
+    if tx.execute("DELETE FROM main.account_cookies WHERE account_id = ?1", [account_id])
+        .map_err(|_| "清除本地会话失败")? == 0 {
         // 无现存记录也要阻止正在进行的导入在清除之后写入。
         tx.execute("INSERT INTO temp.gm_revision VALUES (?1,1) ON CONFLICT(id) DO UPDATE SET rev=rev+1", [account_id])
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "无法更新本地记录版本")?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    let remains: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.account_cookies WHERE account_id = ?1)",
+        [account_id],
+        |row| row.get(0),
+    ).map_err(|_| "无法确认本地会话清除结果")?;
+    if remains {
+        return Err("本地会话清除未生效，已中止提交".into());
+    }
+    tx.commit().map_err(|_| "本地会话清除提交失败".into())
 }
 
 pub fn set_account_manual_status_lock(
