@@ -10,7 +10,7 @@ use tauri::State;
 // 普通命令在 DB 锁内取代际；跨 await 写回的操作保留读许可，但不保留 SQLite 锁。
 static GENERATION: tokio::sync::RwLock<u64> = tokio::sync::RwLock::const_new(1);
 
-fn generation() -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
+pub(crate) fn generation() -> Result<tokio::sync::RwLockReadGuard<'static, u64>, String> {
     GENERATION.try_read().map_err(|_| "正在恢复备份，请稍后刷新".to_string())
 }
 

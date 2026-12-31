@@ -838,16 +838,6 @@ pub fn save_agent_settings(
     agent::save_agent_settings(&conn, &settings)
 }
 
-fn urls_share_origin(a: &str, b: &str) -> bool {
-    let Ok(ua) = url::Url::parse(a.trim()) else {
-        return false;
-    };
-    let Ok(ub) = url::Url::parse(b.trim()) else {
-        return false;
-    };
-    ua.origin().is_tuple() && ua.origin() == ub.origin()
-}
-
 /// 解析测试连接 / 拉取模型时最终使用的 API Key：
 /// - 入参为 `Some(raw)`（含前端勾选「清除密钥」时显式传入的 `Some("")`）时直接使用，绝不回退已保存密钥；
 /// - 入参为 `None` 时，仅当目标 URL 与已保存 URL 同源（scheme + host + port 一致）才回退复用 `saved_key`。
@@ -860,7 +850,7 @@ fn resolve_effective_agent_api_key(
     match api_key {
         Some(raw) => raw.trim().to_string(),
         None => {
-            if urls_share_origin(effective_url, saved_url) {
+            if agent::urls_share_origin(effective_url, saved_url) {
                 saved_key.trim().to_string()
             } else {
                 String::new()
@@ -983,11 +973,14 @@ pub async fn compact_agent_context(
     db: State<'_, Database>,
     instructions: Option<String>,
 ) -> Result<AgentCompactionResult, String> {
-    let cfg = {
+    let (generation, cfg) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        agent::load_agent_config(&conn)?
+        let generation = *crate::commands::generation()?;
+        (generation, agent::load_agent_config(&conn)?)
     };
-    agent::compact_agent_context(&db, &cfg, instructions.as_deref(), true, None).await
+    let result = agent::compact_agent_context(&db, generation, &cfg, instructions.as_deref(), true, None).await;
+    drop(crate::commands::account_operation(generation)?);
+    result
 }
 
 #[tauri::command]
@@ -1083,12 +1076,13 @@ pub async fn send_agent_message(
         return Err("提问内容不能为空且不能超过 32000 个字符".to_string());
     }
 
-    let (cfg, pre_status) = {
+    let (generation, cfg, pre_status) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let generation = *crate::commands::generation()?;
         let cfg = agent::load_agent_config(&conn)?;
         let settings = agent::get_agent_settings(&conn)?;
         let status = agent::compute_agent_context_status(&conn, &settings)?;
-        (cfg, status)
+        (generation, cfg, status)
     };
 
     let stream_id = uuid::Uuid::new_v4().to_string();
@@ -1101,16 +1095,24 @@ pub async fn send_agent_message(
         && pre_status.active_message_count >= 2
         && pre_status.estimated_tokens.saturating_add(incoming_tokens) > pre_status.threshold_tokens
     {
-        let _ = app.emit(
-            "agent-stream",
-            serde_json::json!({
-                "stream_id": stream_id,
-                "type": "compacting",
-                "reason": "auto",
-                "tokens_before": pre_status.estimated_tokens,
-            }),
-        );
-        match agent::compact_agent_context(&db, &cfg, None, false, Some(&cancel_flag)).await {
+        {
+            let _permit = crate::commands::account_operation(generation)?;
+            let _ = app.emit(
+                "agent-stream",
+                serde_json::json!({
+                    "stream_id": stream_id,
+                    "type": "compacting",
+                    "reason": "auto",
+                    "tokens_before": pre_status.estimated_tokens,
+                }),
+            );
+        }
+        let result = agent::compact_agent_context(
+            &db, generation, &cfg, None, false, Some(&cancel_flag),
+        ).await;
+        // 仅在原代际允许压缩失败后继续使用未归档的历史。
+        let _permit = crate::commands::account_operation(generation)?;
+        match result {
             Ok(compacted) => {
                 let _ = app.emit(
                     "agent-stream",
@@ -1130,6 +1132,7 @@ pub async fn send_agent_message(
 
     // 若用户在自动压缩期间点击停止生成，不再写入用户消息或空助手回复，直接结束本轮
     if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        let conn = crate::commands::account_connection(&db, generation)?;
         let _ = app.emit(
             "agent-stream",
             serde_json::json!({
@@ -1138,29 +1141,28 @@ pub async fn send_agent_message(
                 "cancelled": true,
             }),
         );
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
         return agent::query_agent_messages(&conn);
     }
 
-    let (compaction_summary, history, user_msg) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let (compaction_summary, history) = {
+        let conn = crate::commands::account_connection(&db, generation)?;
         let (latest_comp, history) = agent::active_history_messages(&conn)?;
         let user_msg = agent::insert_agent_message(&conn, "user", &trimmed, &[])?;
-        (latest_comp.map(|c| c.summary), history, user_msg)
+        let _ = app.emit(
+            "agent-stream",
+            serde_json::json!({
+                "stream_id": stream_id,
+                "type": "start",
+                "user_message": user_msg,
+            }),
+        );
+        (latest_comp.map(|c| c.summary), history)
     };
-
-    let _ = app.emit(
-        "agent-stream",
-        serde_json::json!({
-            "stream_id": stream_id,
-            "type": "start",
-            "user_message": user_msg,
-        }),
-    );
 
     let turn_res = agent::run_agent_chat_turn(
         Some(&app),
         &db,
+        generation,
         cfg,
         compaction_summary,
         history,
@@ -1171,6 +1173,7 @@ pub async fn send_agent_message(
     .await;
     drop(_stream_guard);
 
+    let conn = crate::commands::account_connection(&db, generation)?;
     if let Err(err) = turn_res {
         let _ = app.emit(
             "agent-stream",
@@ -1180,7 +1183,6 @@ pub async fn send_agent_message(
                 "error": err,
             }),
         );
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
         let _ = agent::insert_agent_message(
             &conn,
             "assistant",
@@ -1188,7 +1190,6 @@ pub async fn send_agent_message(
             &[],
         );
     }
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
     agent::query_agent_messages(&conn)
 }
 

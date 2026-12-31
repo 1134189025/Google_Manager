@@ -275,6 +275,15 @@ pub fn validate_agent_base_url(raw: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+// 保存、测试连接和拉取模型共用同一条规则：仅合法的同源接口可以沿用已存密钥。
+pub(crate) fn urls_share_origin(a: &str, b: &str) -> bool {
+    fn origin(raw: &str) -> Option<url::Origin> {
+        let normalized = validate_agent_base_url(raw).ok()?;
+        Some(Url::parse(&normalized).ok()?.origin())
+    }
+    matches!((origin(a), origin(b)), (Some(left), Some(right)) if left == right)
+}
+
 pub fn mask_api_key(key: &str) -> String {
     let chars: Vec<char> = key.trim().chars().collect();
     if chars.len() <= 8 {
@@ -368,102 +377,75 @@ pub fn save_agent_settings(
     conn: &Connection,
     input: &AgentSettingsInput,
 ) -> Result<AgentSettingsView, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let conn = &*tx;
     let existing = get_agent_settings(conn)?;
     let base_trimmed = input.base_url.trim();
-    if base_trimmed.is_empty() {
-        database::set_setting(conn, SETTING_AGENT_BASE_URL, None)?;
-    } else {
-        let normalized = validate_agent_base_url(base_trimmed)?;
-        database::set_setting(conn, SETTING_AGENT_BASE_URL, Some(&normalized))?;
+    let clear_key = input.clear_api_key == Some(true);
+    let new_key = input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if !clear_key && new_key.is_none() && existing.has_api_key
+        && !urls_share_origin(&existing.base_url, base_trimmed)
+    {
+        return Err("接口地址已更换，请填写新 API Key，或勾选清除已存 Key".to_string());
     }
-
-    let model_trimmed = input.model.trim();
-    let model_capped: String = model_trimmed.chars().take(200).collect();
-    if model_capped.is_empty() {
-        database::set_setting(conn, SETTING_AGENT_MODEL, None)?;
+    let base_url = if base_trimmed.is_empty() {
+        if !clear_key && new_key.is_some() {
+            return Err("请先填写接口地址，再保存 API Key".to_string());
+        }
+        None
     } else {
-        database::set_setting(conn, SETTING_AGENT_MODEL, Some(&model_capped))?;
-    }
-
+        Some(validate_agent_base_url(base_trimmed)?)
+    };
+    // 截断可能产生尾部空格，按 set_setting 的实际存储规则再次规范化。
+    let capped = |text: &str, limit: usize| {
+        let value: String = text.trim().chars().take(limit).collect();
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
     let max_tokens = normalize_max_tokens(input.max_tokens.unwrap_or(existing.max_tokens));
-    database::set_setting(
-        conn,
-        SETTING_AGENT_MAX_TOKENS,
-        Some(&max_tokens.to_string()),
-    )?;
-
+    let mut writes = vec![
+        (SETTING_AGENT_BASE_URL, base_url),
+        (SETTING_AGENT_MODEL, capped(&input.model, 200)),
+        (SETTING_AGENT_MAX_TOKENS, Some(max_tokens.to_string())),
+    ];
     if let Some(cw) = input.context_window {
-        let normalized_cw = normalize_context_window(cw);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_CONTEXT_WINDOW,
-            Some(&normalized_cw.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_CONTEXT_WINDOW, Some(normalize_context_window(cw).to_string())));
     }
-
     if let Some(temp) = input.temperature {
-        let normalized_temp = normalize_temperature(temp);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_TEMPERATURE,
-            Some(&format!("{:.2}", normalized_temp)),
-        )?;
+        writes.push((SETTING_AGENT_TEMPERATURE, Some(format!("{:.2}", normalize_temperature(temp)))));
     }
-
-    if let Some(auto_compact) = input.auto_compact {
-        database::set_setting(
-            conn,
-            SETTING_AGENT_AUTO_COMPACT,
-            Some(if auto_compact { "1" } else { "0" }),
-        )?;
+    if let Some(auto) = input.auto_compact {
+        writes.push((SETTING_AGENT_AUTO_COMPACT, Some(u8::from(auto).to_string())));
     }
-
     if let Some(reserve) = input.reserve_tokens {
-        let normalized_reserve = normalize_reserve_tokens(reserve);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_RESERVE_TOKENS,
-            Some(&normalized_reserve.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_RESERVE_TOKENS, Some(normalize_reserve_tokens(reserve).to_string())));
     }
-
     if let Some(keep) = input.keep_recent_tokens {
-        let normalized_keep = normalize_keep_recent_tokens(keep);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_KEEP_RECENT_TOKENS,
-            Some(&normalized_keep.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_KEEP_RECENT_TOKENS, Some(normalize_keep_recent_tokens(keep).to_string())));
+    }
+    if let Some(enabled) = input.memory_enabled {
+        writes.push((SETTING_AGENT_MEMORY_ENABLED, Some(u8::from(enabled).to_string())));
+    }
+    if let Some(prompt) = &input.custom_system_prompt {
+        writes.push((SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, capped(prompt, MAX_CUSTOM_SYSTEM_PROMPT_CHARS)));
+    }
+    if clear_key || new_key.is_some() {
+        writes.push((SETTING_AGENT_API_KEY, if clear_key { None } else { new_key.map(str::to_owned) }));
     }
 
-    if let Some(mem_enabled) = input.memory_enabled {
-        database::set_setting(
-            conn,
-            SETTING_AGENT_MEMORY_ENABLED,
-            Some(if mem_enabled { "1" } else { "0" }),
-        )?;
+    const SAVE_ERROR: &str = "保存 AI 设置失败，原设置未更改";
+    for (key, value) in &writes {
+        database::set_setting(conn, key, value.as_deref()).map_err(|_| SAVE_ERROR)?;
     }
-
-    if let Some(ref custom_prompt) = input.custom_system_prompt {
-        let trimmed = custom_prompt.trim();
-        if trimmed.is_empty() {
-            database::set_setting(conn, SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, None)?;
-        } else {
-            let capped: String = trimmed.chars().take(MAX_CUSTOM_SYSTEM_PROMPT_CHARS).collect();
-            database::set_setting(conn, SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, Some(&capped))?;
+    // 逐一回读原始存储值，避免被忽略的写入被视图默认值或后续写入掩盖。
+    for (key, expected) in writes {
+        if database::get_setting(conn, key).map_err(|_| SAVE_ERROR)? != expected {
+            return Err(SAVE_ERROR.to_string());
         }
     }
-
-    if input.clear_api_key == Some(true) {
-        database::set_setting(conn, SETTING_AGENT_API_KEY, None)?;
-    } else if let Some(ref key) = input.api_key {
-        let k = key.trim();
-        if !k.is_empty() {
-            database::set_setting(conn, SETTING_AGENT_API_KEY, Some(k))?;
-        }
-    }
-
-    get_agent_settings(conn)
+    let saved = get_agent_settings(conn).map_err(|_| SAVE_ERROR)?;
+    tx.commit().map_err(|_| SAVE_ERROR)?;
+    Ok(saved)
 }
 
 fn json_u32(val: Option<&Value>) -> Option<u32> {
@@ -490,6 +472,45 @@ fn json_u32(val: Option<&Value>) -> Option<u32> {
     None
 }
 
+// 网关可能在错误正文、响应头或请求异常里回显凭据。只传递本地文案和状态码。
+async fn send_agent_request(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    let response = req.send().await.map_err(|err| {
+        if err.is_timeout() { "AI 接口请求超时" } else { "AI 接口请求失败，请检查网络和接口配置" }
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let code = status.as_u16();
+    let reason = match code {
+        300..=399 => "不允许重定向",
+        401 => "鉴权失败，请检查 API Key",
+        403 => "权限不足",
+        404 => "未找到接口或模型",
+        408 | 504 => "请求超时",
+        429 => "请求受到限制，请稍后重试",
+        500..=599 => "服务暂时不可用",
+        _ => "请求失败",
+    };
+    Err(format!("AI 接口{reason}（HTTP {code}）"))
+}
+
+fn check_agent_payload(value: &Value) -> Result<(), String> {
+    match value.get("error") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(()),
+        _ => Err("AI 接口返回错误，请检查接口配置或稍后重试".to_string()),
+    }
+}
+
+async fn read_agent_json(response: reqwest::Response) -> Result<Value, String> {
+    let text = response.text().await.map_err(|_| "读取 AI 接口响应失败")?;
+    let value = serde_json::from_str(&text).map_err(|_| "AI 接口未返回有效的 JSON")?;
+    check_agent_payload(&value)?;
+    Ok(value)
+}
+
+#[cfg(test)]
 fn extract_api_error_message(val: &Value) -> Option<String> {
     let err = val.get("error")?;
     if err.is_null() || err == &Value::Bool(false) {
@@ -579,7 +600,7 @@ pub async fn fetch_agent_models(
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let mut req = client.get(&endpoint).header("Accept", "application/json");
     let key = api_key.trim();
@@ -587,33 +608,8 @@ pub async fn fetch_agent_models(
         req = req.bearer_auth(key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("拉取模型列表失败: {}", e))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取模型列表响应失败: {}", e))?;
-
-    if !status.is_success() {
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!(
-            "拉取模型列表失败 ({}): {}",
-            status.as_u16(),
-            snippet
-        ));
-    }
-
-    let parsed = serde_json::from_str::<Value>(&text)
-        .map_err(|e| format!("解析模型列表 JSON 失败: {}", e))?;
+    let parsed = read_agent_json(send_agent_request(req).await?).await?;
     let models = parse_models_response(&parsed);
-    if models.is_empty() {
-        if let Some(api_err) = extract_api_error_message(&parsed) {
-            return Err(format!("拉取模型列表失败: {}", api_err));
-        }
-    }
     let fetched_count = models.len();
     Ok(AgentModelListResult {
         models,
@@ -4060,27 +4056,28 @@ pub fn select_compaction_cut_index(
         .then_some(cut_idx)
 }
 
+#[cfg(test)]
 pub fn build_compaction_prompt(
     previous_summary: Option<&str>,
     to_compact: &[AgentMessageItem],
     custom_instructions: Option<&str>,
 ) -> Vec<Value> {
-    let mut user_blocks: Vec<String> = Vec::new();
-    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        user_blocks.push(format!(
-            "## 既有压缩摘要（请在此基础上增量合并，保留仍有效的事实与 ID）\n{}",
-            prev
-        ));
-    }
+    compaction_prompt_with_prefix(previous_summary, to_compact, custom_instructions).0
+}
 
-    // 优先保留最新待归档消息并限制总字符数，避免长期未压缩后摘要请求自身超出上下文窗口
-    let mut kept_entries: Vec<String> = Vec::new();
-    let mut total_chars = 0usize;
-    let mut omitted_count = 0usize;
-    for m in to_compact.iter().rev() {
+/// 候选区间的右端已对齐下一轮用户消息。请求与实际归档条数必须来自同一次序列化。
+fn compaction_prompt_with_prefix(
+    previous_summary: Option<&str>,
+    to_compact: &[AgentMessageItem],
+    custom_instructions: Option<&str>,
+) -> (Vec<Value>, usize) {
+    let mut transcript = String::new();
+    let mut remaining = COMPACTION_TRANSCRIPT_MAX_CHARS;
+    let mut prefix_len = 0;
+    let mut complete_bytes = 0;
+    for (idx, m) in to_compact.iter().enumerate() {
         let role_label = if m.role == "user" { "用户" } else { "助手" };
-        let clipped: String = m.content.chars().take(2_500).collect();
-        let mut entry = format!("### [{} #{}]\n{}\n", role_label, m.id, clipped);
+        let mut entry = format!("### [{} #{}]\n{}\n", role_label, m.id, m.content);
         if !m.proposals.is_empty() {
             let prop_notes: Vec<String> = m
                 .proposals
@@ -4091,38 +4088,36 @@ pub fn build_compaction_prompt(
         }
         entry.push('\n');
         let entry_chars = entry.chars().count();
-        if !kept_entries.is_empty() && total_chars + entry_chars > COMPACTION_TRANSCRIPT_MAX_CHARS {
-            omitted_count += 1;
-            continue;
+        if entry_chars > remaining {
+            break;
         }
-        if kept_entries.is_empty() && entry_chars > COMPACTION_TRANSCRIPT_MAX_CHARS {
-            let truncated: String = entry.chars().take(COMPACTION_TRANSCRIPT_MAX_CHARS).collect();
-            total_chars += truncated.chars().count();
-            kept_entries.push(truncated);
-        } else {
-            total_chars += entry_chars;
-            kept_entries.push(entry);
+        remaining -= entry_chars;
+        transcript.push_str(&entry);
+        if to_compact.get(idx + 1).is_none_or(|next| next.role == "user") {
+            prefix_len = idx + 1;
+            complete_bytes = transcript.len();
         }
     }
-    kept_entries.reverse();
+    // 只回退到完整轮次末尾记录的 UTF-8 字节边界，不裁剪正文。
+    transcript.truncate(complete_bytes);
+    if prefix_len == 0 {
+        return (Vec::new(), 0);
+    }
 
-    let mut transcript = String::new();
-    if omitted_count > 0 {
-        transcript.push_str(&format!(
-            "（早期 {} 条更旧消息因超出压缩输入长度上限已省略，请优先结合既有压缩摘要与以下近期对话事实归纳）\n\n",
-            omitted_count
+    let mut user_blocks: Vec<String> = Vec::new();
+    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        user_blocks.push(format!(
+            "## 既有压缩摘要（请在此基础上增量合并，保留仍有效的事实与 ID）\n{}",
+            prev
         ));
     }
-    for entry in kept_entries {
-        transcript.push_str(&entry);
-    }
-    user_blocks.push(format!("## 需要归档压缩的历史对话\n{}", transcript.trim()));
+    user_blocks.push(format!("## 需要归档压缩的历史对话\n{}", transcript));
 
     if let Some(inst) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         user_blocks.push(format!("## 本次压缩补充聚焦要求\n{}", inst));
     }
 
-    vec![
+    let messages = vec![
         json!({
             "role": "system",
             "content": "你是上下文压缩器，负责把多轮历史对话提炼为高信息密度的结构化交接摘要（中文）。
@@ -4139,7 +4134,8 @@ pub fn build_compaction_prompt(
             "role": "user",
             "content": user_blocks.join("\n\n"),
         }),
-    ]
+    ];
+    (messages, prefix_len)
 }
 
 /// 压缩请求的输出上限：当用户显式设置 max_tokens == 0（交由推理模型/服务端自动决定上限）时不强行覆盖
@@ -4150,6 +4146,26 @@ fn compaction_max_tokens_override(cfg: &LoadedAgentConfig) -> Option<u32> {
         let summary_cap = (cfg.reserve_tokens / 2).clamp(1_024, 4_096);
         Some(cfg.max_tokens.min(summary_cap).max(256))
     }
+}
+
+// 每次网络唤醒前后核对原代际；无回包时也能及时丢弃旧请求。读许可不跨网络等待。
+async fn await_agent_generation<T>(
+    generation: u64,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut fut = std::pin::pin!(fut);
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    std::future::poll_fn(|cx| {
+        drop(crate::commands::account_operation(generation)?);
+        let result = fut.as_mut().poll(cx);
+        drop(crate::commands::account_operation(generation)?);
+        if result.is_pending() {
+            while ticker.poll_tick(cx).is_ready() {}
+        }
+        result
+    })
+    .await
 }
 
 async fn await_with_cancel<T>(
@@ -4182,6 +4198,7 @@ async fn await_with_cancel<T>(
     .await
 }
 
+#[cfg(test)]
 fn persist_compaction_checked(
     conn: &Connection,
     prev_compaction_id: Option<i64>,
@@ -4189,6 +4206,20 @@ fn persist_compaction_checked(
     summary_text: &str,
     tokens_before: u32,
     custom_clean: Option<&str>,
+) -> Result<AgentCompactionResult, String> {
+    persist_compaction_with_cancel(
+        conn, prev_compaction_id, first_kept_message_id, summary_text, tokens_before, custom_clean, None,
+    )
+}
+
+fn persist_compaction_with_cancel(
+    conn: &Connection,
+    prev_compaction_id: Option<i64>,
+    first_kept_message_id: i64,
+    summary_text: &str,
+    tokens_before: u32,
+    custom_clean: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<AgentCompactionResult, String> {
     let tx = conn
         .unchecked_transaction()
@@ -4242,6 +4273,10 @@ fn persist_compaction_checked(
     )
     .map_err(|e| e.to_string())?;
 
+    // 等待数据库锁或重算上下文期间也可能被取消，此时丢弃整个事务。
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("已手动停止生成".to_string());
+    }
     tx.commit().map_err(|e| format!("提交压缩事务失败: {}", e))?;
 
     let settings = get_agent_settings(conn)?;
@@ -4255,8 +4290,32 @@ fn persist_compaction_checked(
     })
 }
 
+// 压缩必须整份有效，不能把拒答或错误分段里的 text 当成交接摘要。
+fn validate_compaction_response(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(fields) => {
+            check_agent_payload(value)?;
+            let refused = match fields.get("refusal") {
+                None | Some(Value::Null | Value::Bool(false)) => false,
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                _ => true,
+            };
+            let invalid_type = fields.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                matches!(kind.trim().to_ascii_lowercase().as_str(), "refusal" | "error")
+            });
+            if refused || invalid_type || fields.get("finish_reason").is_some_and(|v| v != "stop") {
+                return Err("模型压缩失败、被拒绝或输出不完整，未归档任何消息".to_string());
+            }
+            fields.values().try_for_each(validate_compaction_response)
+        }
+        Value::Array(items) => items.iter().try_for_each(validate_compaction_response),
+        _ => Ok(()),
+    }
+}
+
 pub async fn compact_agent_context(
     db: &crate::database::Database,
+    generation: u64,
     cfg: &LoadedAgentConfig,
     custom_instructions: Option<&str>,
     force_manual: bool,
@@ -4271,8 +4330,8 @@ pub async fn compact_agent_context(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(500).collect::<String>());
 
-    let (prev_compaction_id, previous_summary, to_compact, first_kept_message_id, tokens_before) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let (prev_compaction_id, compact_messages, first_kept_message_id, tokens_before) = {
+        let conn = crate::commands::account_connection(db, generation)?;
         let settings = get_agent_settings(&conn)?;
         let status = compute_agent_context_status(&conn, &settings)?;
         let all_msgs = query_agent_messages(&conn)?;
@@ -4288,22 +4347,24 @@ pub async fn compact_agent_context(
             return Err("当前可压缩的活跃对话轮次不足（至少需要 2 轮对话），暂无需压缩".to_string());
         };
 
-        let to_compact = active_msgs[..cut_idx].to_vec();
-        let first_kept_id = active_msgs[cut_idx].id;
+        let (messages, prefix_len) = compaction_prompt_with_prefix(
+            latest.as_ref().map(|c| c.summary.as_str()),
+            &active_msgs[..cut_idx],
+            custom_clean.as_deref(),
+        );
+        if prefix_len == 0 {
+            return Err(format!(
+                "最早一轮活跃对话超过压缩输入上限（{} 字符），未归档任何消息",
+                COMPACTION_TRANSCRIPT_MAX_CHARS
+            ));
+        }
         (
             latest.as_ref().map(|c| c.id),
-            latest.map(|c| c.summary),
-            to_compact,
-            first_kept_id,
+            messages,
+            active_msgs[prefix_len].id,
             status.estimated_tokens,
         )
     };
-
-    let compact_messages = build_compaction_prompt(
-        previous_summary.as_deref(),
-        &to_compact,
-        custom_clean.as_deref(),
-    );
 
     let mut compact_cfg = cfg.clone();
     compact_cfg.temperature = 0.1;
@@ -4313,33 +4374,32 @@ pub async fn compact_agent_context(
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
-    let resp = await_with_cancel(
-        call_chat_completions(&client, &compact_cfg, &compact_messages, false, max_override),
-        cancel_flag,
-    )
+    let request = call_chat_completions(&client, &compact_cfg, &compact_messages, false, max_override);
+    let resp = await_agent_generation(generation, await_with_cancel(request, cancel_flag))
     .await?;
 
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err("已手动停止生成".to_string());
     }
 
-    let summary_text = resp
-        .pointer("/choices/0/message")
-        .and_then(extract_delta_content)
+    validate_compaction_response(&resp)?;
+    let message = resp.pointer("/choices/0/message").ok_or("模型未返回压缩摘要")?;
+    let summary_text = extract_delta_content(message)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "模型未返回有效的压缩摘要内容".to_string())?;
 
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    persist_compaction_checked(
+    let conn = crate::commands::account_connection(db, generation)?;
+    persist_compaction_with_cancel(
         &conn,
         prev_compaction_id,
         first_kept_message_id,
         &summary_text,
         tokens_before,
         custom_clean.as_deref(),
+        cancel_flag,
     )
 }
 
@@ -5606,20 +5666,7 @@ async fn call_chat_completions(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求 AI 模型接口失败: {}", e))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取模型响应失败: {}", e))?;
-    if !status.is_success() {
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!("AI 接口返回错误 ({}): {}", status.as_u16(), snippet));
-    }
-    serde_json::from_str::<Value>(&text).map_err(|e| format!("解析模型响应 JSON 失败: {}", e))
+    read_agent_json(send_agent_request(req).await?).await
 }
 
 #[derive(Debug, Default)]
@@ -5798,16 +5845,7 @@ async fn call_chat_completions_streaming(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求 AI 模型接口失败: {}", e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!("AI 接口返回错误 ({}): {}", status.as_u16(), snippet));
-    }
+    let mut resp = send_agent_request(req).await?;
 
     let content_type = resp
         .headers()
@@ -5822,12 +5860,7 @@ async fn call_chat_completions_streaming(
 
     // 兼容服务端忽略 stream:true 返回 application/json 的场景
     if content_type.contains("application/json") {
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("读取模型响应失败: {}", e))?;
-        let val = serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("解析模型响应 JSON 失败: {}", e))?;
+        let val = read_agent_json(resp).await?;
         apply_sse_json_chunk(
             &val,
             &mut content_acc,
@@ -5839,8 +5872,9 @@ async fn call_chat_completions_streaming(
         let mut pending_bytes: Vec<u8> = Vec::new();
         let mut raw_fallback: Vec<u8> = Vec::new();
         let mut saw_sse_data = false;
+        let mut previous_cr = false;
 
-        loop {
+        'stream: loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Ok(StreamedTurnOutcome {
                     content: content_acc,
@@ -5852,13 +5886,22 @@ async fn call_chat_completions_streaming(
             let next_chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
                 .await
                 .map_err(|_| "模型流式响应超时".to_string())?
-                .map_err(|e| format!("读取流式响应失败: {}", e))?;
-            let Some(bytes) = next_chunk else {
-                break;
-            };
-            pending_bytes.extend_from_slice(&bytes);
-            if !saw_sse_data && raw_fallback.len() < 256 * 1024 {
-                raw_fallback.extend_from_slice(&bytes);
+                .map_err(|_| "读取流式响应失败".to_string())?;
+            if let Some(bytes) = &next_chunk {
+                // CR 立即结束当前行；只跳过紧跟它的 LF，即使两者跨网络块。
+                for &byte in bytes.iter() {
+                    let skip_lf = previous_cr && byte == b'\n';
+                    previous_cr = byte == b'\r';
+                    if !skip_lf {
+                        pending_bytes.push(if previous_cr { b'\n' } else { byte });
+                    }
+                }
+                if !saw_sse_data && raw_fallback.len() < 256 * 1024 {
+                    raw_fallback.extend_from_slice(bytes);
+                }
+            } else if !pending_bytes.is_empty() {
+                // 末行没有换行符时，仍按正常 SSE 行处理。
+                pending_bytes.push(b'\n');
             }
 
             while let Some(pos) = pending_bytes.iter().position(|&b| b == b'\n') {
@@ -5868,13 +5911,17 @@ async fn call_chat_completions_streaming(
                 if trimmed.is_empty() || trimmed.starts_with(':') {
                     continue;
                 }
+                if line.strip_prefix("event:").is_some_and(|name| name.trim() == "error") {
+                    return Err("AI 接口返回错误，请检查接口配置或稍后重试".to_string());
+                }
                 if let Some(payload) = trimmed.strip_prefix("data:") {
                     saw_sse_data = true;
                     let payload = payload.trim();
                     if payload == "[DONE]" {
-                        break;
+                        break 'stream;
                     }
                     if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        check_agent_payload(&val)?;
                         apply_sse_json_chunk(
                             &val,
                             &mut content_acc,
@@ -5885,31 +5932,15 @@ async fn call_chat_completions_streaming(
                     }
                 }
             }
-        }
-
-        // 处理末尾未带换行的残留行，或无 Content-Type 但实际返回纯 JSON 的网关
-        if !pending_bytes.is_empty() {
-            let line = String::from_utf8_lossy(&pending_bytes);
-            let trimmed = line.trim();
-            if let Some(payload) = trimmed.strip_prefix("data:") {
-                saw_sse_data = true;
-                let payload = payload.trim();
-                if !payload.is_empty() && payload != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                        apply_sse_json_chunk(
-                            &val,
-                            &mut content_acc,
-                            &mut reasoning_acc,
-                            &mut tool_acc,
-                            &mut on_chunk,
-                        );
-                    }
-                }
+            if next_chunk.is_none() {
+                break;
             }
         }
 
+        // 兼容无 Content-Type 但实际返回纯 JSON 的网关。
         if !saw_sse_data && !raw_fallback.is_empty() {
             if let Ok(val) = serde_json::from_slice::<Value>(&raw_fallback) {
+                check_agent_payload(&val)?;
                 apply_sse_json_chunk(
                     &val,
                     &mut content_acc,
@@ -5951,10 +5982,27 @@ pub async fn test_agent_connection(
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
     let start = Instant::now();
     let messages = vec![json!({ "role": "user", "content": "请回复 OK" })];
     let resp = call_chat_completions(&client, cfg, &messages, false, Some(64)).await?;
+    // 仅测试连接要求实质文字，正常聊天的增量空白和工具调用仍按原样处理。
+    let has_text = |s: &str| !s.trim().is_empty();
+    let valid_choice = resp.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+        choices.iter().any(|choice| {
+            choice.get("text").and_then(Value::as_str).is_some_and(has_text)
+                || ["message", "delta"].iter().any(|&field| {
+                    let Some(msg) = choice.get(field) else { return false };
+                    extract_delta_content(msg).as_deref().is_some_and(has_text)
+                        || ["reasoning_content", "reasoning", "thinking"].iter().any(|&key| {
+                            msg.get(key).and_then(Value::as_str).is_some_and(has_text)
+                        })
+                })
+        })
+    });
+    if !valid_choice {
+        return Err("AI 接口未返回有效的模型回复，请检查接口地址和模型名称".to_string());
+    }
     let model = resp
         .get("model")
         .and_then(|v| v.as_str())
@@ -5973,6 +6021,7 @@ pub async fn test_agent_connection(
 pub async fn run_agent_chat_turn(
     app: Option<&AppHandle>,
     db: &crate::database::Database,
+    generation: u64,
     cfg: LoadedAgentConfig,
     compaction_summary: Option<String>,
     history_before_user: Vec<Value>,
@@ -5984,10 +6033,10 @@ pub async fn run_agent_chat_turn(
         .timeout(Duration::from_secs(AGENT_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let (today_str, fx_rate, frozen_memory_block) = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = crate::commands::account_connection(db, generation)?;
         let mem = if cfg.memory_enabled {
             build_frozen_memory_prompt_block(&conn)?
         } else {
@@ -6028,13 +6077,14 @@ pub async fn run_agent_chat_turn(
             break;
         }
         let allow_tools = step < MAX_TOOL_STEPS;
-        let outcome = call_chat_completions_streaming(
+        let request = call_chat_completions_streaming(
             &client,
             &cfg,
             &messages,
             allow_tools,
             cancel_flag,
             |kind, chunk_text| {
+                let Ok(_permit) = crate::commands::account_operation(generation) else { return };
                 if let Some(handle) = app {
                     let _ = handle.emit(
                         "agent-stream",
@@ -6046,8 +6096,8 @@ pub async fn run_agent_chat_turn(
                     );
                 }
             },
-        )
-        .await?;
+        );
+        let outcome = await_agent_generation(generation, request).await?;
 
         if outcome.cancelled {
             was_cancelled = true;
@@ -6089,6 +6139,7 @@ pub async fn run_agent_chat_turn(
 
         // 通知前端工具执行开始
         if let Some(handle) = app {
+            let _permit = crate::commands::account_operation(generation)?;
             for tc in &tool_calls {
                 let fn_name = tc
                     .pointer("/function/name")
@@ -6109,7 +6160,7 @@ pub async fn run_agent_chat_turn(
         // 短暂加锁执行本地只读工具、提案与记忆写入，绝不在 .await 期间持有锁
         let mut memory_dirty = false;
         let tool_outputs: Vec<(String, String, String, bool)> = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let conn = crate::commands::account_connection(db, generation)?;
             tool_calls
                 .iter()
                 .map(|tc| {
@@ -6151,8 +6202,9 @@ pub async fn run_agent_chat_turn(
 
         if memory_dirty {
             let dir = agent_memory_dir();
+            // 与恢复后的记忆文件同步共用 DB 锁，避免旧快照覆盖新文件。
+            let conn = crate::commands::account_connection(db, generation)?;
             let sync_res = {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
                 let user_md = render_memory_markdown(
                     MEMORY_TARGET_USER,
                     &query_memory_entries(&conn, Some(MEMORY_TARGET_USER))?,
@@ -6170,6 +6222,7 @@ pub async fn run_agent_chat_turn(
                 }
             }
             if let Some(handle) = app {
+                let _permit = crate::commands::account_operation(generation)?;
                 let _ = handle.emit(
                     "agent-stream",
                     json!({
@@ -6182,6 +6235,7 @@ pub async fn run_agent_chat_turn(
 
         for (call_id, fn_name, out_json, ok) in tool_outputs {
             if let Some(handle) = app {
+                let _permit = crate::commands::account_operation(generation)?;
                 let _ = handle.emit(
                     "agent-stream",
                     json!({
@@ -6202,6 +6256,7 @@ pub async fn run_agent_chat_turn(
     }
 
     if let Some(handle) = app {
+        let _permit = crate::commands::account_operation(generation)?;
         let _ = handle.emit(
             "agent-stream",
             json!({
@@ -6212,7 +6267,7 @@ pub async fn run_agent_chat_turn(
         );
     }
 
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(db, generation)?;
     insert_agent_message(&conn, "assistant", &final_text, &proposals)
 }
 
