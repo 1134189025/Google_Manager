@@ -955,8 +955,13 @@ const api = {
 
     async sftpUploadFile(serverId, localPath, remotePath, overwrite = false) {
         try {
-            const bytes = await adapter.sftpUploadFile(serverId, localPath, remotePath, overwrite);
-            return { success: true, data: bytes };
+            const result = await adapter.sftpUploadFile(serverId, localPath, remotePath, overwrite);
+            const { bytes, backupPath } = typeof result === 'number' ? { bytes: result, backupPath: null } : result ?? {};
+            if (!Number.isSafeInteger(bytes) || bytes < 0 ||
+                (backupPath !== null && (typeof backupPath !== 'string' || !backupPath.trim()))) {
+                return { success: false, message: `上传结果未确认：返回信息不完整，请核对远端目标文件和备份。\n目标路径：${remotePath}` };
+            }
+            return { success: true, data: bytes, backupPath };
         } catch (error) {
             console.error('Failed to upload via SFTP:', error);
             return { success: false, message: getErrorMessage(error) };
