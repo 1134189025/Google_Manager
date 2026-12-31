@@ -5010,13 +5010,35 @@ pub fn update_account_cookies_json_only(
 }
 
 #[allow(dead_code)]
-pub fn clear_account_cookies(conn: &Connection, account_id: i64) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM account_cookies WHERE account_id = ?1",
+pub fn clear_account_cookies(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<AccountCookieSummary, String> {
+    let tx = conn.unchecked_transaction().map_err(|_| "无法开始清除本地会话")?;
+    ensure_active_account_exists(&tx, account_id)?;
+    tx.execute(
+        "DELETE FROM main.account_cookies WHERE account_id = ?1",
         [account_id],
     )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .map_err(|_| "清除本地会话失败")?;
+
+    // 空记录的摘要也可能显示无会话，必须直接确认目标行已不存在。
+    let remains: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.account_cookies WHERE account_id = ?1)",
+            [account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "无法确认本地会话清除结果")?;
+    if remains {
+        return Err("本地会话清除未生效，已中止提交".into());
+    }
+    let summary = get_account_cookie_summary(&tx, account_id)?;
+    if summary.account_id != account_id || summary.has_cookies || summary.cookie_count != 0 {
+        return Err("清除后的本地会话摘要异常，已中止提交".into());
+    }
+    tx.commit().map_err(|_| "本地会话清除提交失败")?;
+    Ok(summary)
 }
 
 pub fn set_account_manual_status_lock(
