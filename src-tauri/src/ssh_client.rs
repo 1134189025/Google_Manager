@@ -11,8 +11,9 @@ use russh_sftp::client::fs::File as SftpFile;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::assets_db::{ServerItem, ServerProbeUpdate};
@@ -1406,7 +1407,7 @@ async fn copy_remote_attributes(
     let (Some(mode), Some(uid), Some(gid)) = (original.permissions, original.uid, original.gid) else {
         return Err("无法确认原文件权限或属主，已中止覆盖".to_string());
     };
-    let failure = |e| format!("无法确认临时文件权限，已中止覆盖: {}", e);
+    let failure = |e| format!("无法确认新文件权限，已停止写入: {}", e);
     let mut meta = file.metadata().await.map_err(failure)?;
     if meta.uid != Some(uid) || meta.gid != Some(gid) {
         file.set_metadata(FileAttributes {
@@ -1416,7 +1417,7 @@ async fn copy_remote_attributes(
         }).await.map_err(failure)?;
         meta = file.metadata().await.map_err(failure)?;
         if meta.uid != Some(uid) || meta.gid != Some(gid) {
-            return Err("临时文件属主、属组与原件不符，已中止覆盖".to_string());
+            return Err("新文件属主、属组与原件不符，已停止写入".to_string());
         }
     }
     let wanted = mode & if finished { 0o7777 } else { 0o600 };
@@ -1449,9 +1450,51 @@ fn ensure_not_looser(meta: &FileAttributes, original: &FileAttributes) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileContent {
+    bytes: u64,
+    digest: [u8; 32],
+}
+
+// 摘要取自本次实际写出的数据，不依赖再次打开本地路径。读到预期长度后仍须验证 EOF。
+async fn stream_content(
+    source: &mut (impl AsyncRead + Unpin),
+    mut destination: Option<&mut SftpFile>,
+    bytes: u64,
+) -> Result<FileContent, String> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut remaining = bytes;
+    let mut hash = Sha256::new();
+    loop {
+        let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let n = source.read(&mut buffer[..limit]).await
+            .map_err(|e| format!("读取文件内容失败: {}", e))?;
+        if n == 0 {
+            if remaining != 0 {
+                return Err("文件提前结束，内容不完整".to_string());
+            }
+            break;
+        }
+        if n as u64 > remaining {
+            return Err("文件内容超出预期长度".to_string());
+        }
+        if let Some(file) = destination.as_deref_mut() {
+            file.write_all(&buffer[..n]).await
+                .map_err(|e| format!("上传文件失败: {}", e))?;
+        }
+        hash.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    if let Some(file) = destination {
+        file.flush().await.map_err(|e| format!("确认远端文件写入失败: {}", e))?;
+    }
+    Ok(FileContent { bytes, digest: hash.finalize().into() })
+}
+
 enum TempState {
     NotCreated,
-    Created,
+    Created(FileContent),
+    Verified,
     Preserve,
     Moved,
 }
@@ -1468,10 +1511,15 @@ async fn upload_to_temp(
     temp: &str,
     state: &mut TempState,
     original: Option<&FileAttributes>,
-) -> Result<u64, String> {
+) -> Result<FileContent, String> {
     let mut local_file = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| format!("打开本地文件失败: {}", e))?;
+    let local_meta = local_file.metadata().await
+        .map_err(|e| format!("读取本地文件属性失败: {}", e))?;
+    if !local_meta.is_file() {
+        return Err("只能上传普通文件".to_string());
+    }
     let attrs = FileAttributes {
         permissions: original.and_then(|m| m.permissions).map(|m| m & 0o600),
         ..Default::default()
@@ -1491,45 +1539,16 @@ async fn upload_to_temp(
             }
             format!("创建远端临时文件失败: {}", e)
         })?;
-    *state = TempState::Created;
     if let Some(original) = original {
         copy_remote_attributes(&remote_file, original, false).await?;
     }
-    let bytes = tokio::io::copy(&mut local_file, &mut remote_file)
-        .await
-        .map_err(|e| format!("上传文件失败: {}", e))?;
+    let content = stream_content(&mut local_file, Some(&mut remote_file), local_meta.len()).await?;
     if let Some(original) = original {
         copy_remote_attributes(&remote_file, original, true).await?;
     }
-    remote_file
-        .shutdown()
-        .await
+    remote_file.shutdown().await
         .map_err(|e| format!("完成远端文件写入失败: {}", e))?;
-
-    let meta = remote_lstat(sftp, temp)
-        .await
-        .map_err(|e| format!("核对远端临时文件失败: {}", e))?
-        .ok_or_else(|| "核对远端临时文件失败: 文件已不存在".to_string())?;
-    if !meta.is_regular() {
-        *state = TempState::Preserve;
-        return Err("远端临时文件类型异常，已停止上传".to_string());
-    }
-    if let Some(original) = original {
-        ensure_not_looser(&meta, original)?;
-    }
-    let written = meta.size;
-    if written != Some(bytes) {
-        return Err(format!(
-            "远端文件大小核对不一致：应为 {} 字节，实际为 {}",
-            bytes,
-            written.map_or("未知".to_string(), |n| format!("{} 字节", n))
-        ));
-    }
-    Ok(bytes)
-}
-
-fn is_uploaded_file(meta: &FileAttributes, bytes: u64) -> bool {
-    meta.is_regular() && meta.size == Some(bytes)
+    Ok(content)
 }
 
 // 属性变化可以阻止覆盖，但属性相同不能证明文件身份或代替成功应答。
@@ -1549,41 +1568,60 @@ fn unconfirmed(target: &str, reason: impl std::fmt::Display) -> String {
     )
 }
 
-async fn check_uploaded(
+// 先检查路径，再只读打开并核对句柄。v3 无法把路径校验和后续操作合为条件事务。
+async fn remote_content(
     sftp: &SftpSession,
     path: &str,
     bytes: u64,
     original: Option<&FileAttributes>,
+    destination: Option<&mut SftpFile>,
+) -> Result<FileContent, String> {
+    tokio::time::timeout(SFTP_TIMEOUT, async {
+        let failure = |e| format!("核对远端文件失败: {}", e);
+        let meta = remote_lstat(sftp, path).await.map_err(failure)?
+            .ok_or_else(|| "文件不存在".to_string())?;
+        if !meta.is_regular() || meta.size != Some(bytes) {
+            return Err("文件类型或大小不符".to_string());
+        }
+        if let Some(original) = original {
+            ensure_not_looser(&meta, original)?;
+        }
+        let mut file = sftp.open(path).await.map_err(failure)?;
+        if !unchanged_attributes(&file.metadata().await.map_err(failure)?, &meta) {
+            return Err("打开文件时属性已变化".to_string());
+        }
+        let content = stream_content(&mut file, destination, bytes).await?;
+        if !unchanged_attributes(&file.metadata().await.map_err(failure)?, &meta) {
+            return Err("读取文件时属性已变化".to_string());
+        }
+        file.shutdown().await.map_err(|e| format!("关闭核对文件失败: {}", e))?;
+        Ok(content)
+    }).await.map_err(|_| "核对远端文件内容超时".to_string())?
+}
+
+async fn check_uploaded(
+    sftp: &SftpSession,
+    path: &str,
+    expected: FileContent,
+    original: Option<&FileAttributes>,
 ) -> Result<(), String> {
-    let meta = remote_lstat(sftp, path).await
-        .map_err(|e| format!("无法核实文件: {}", e))?
-        .ok_or_else(|| "文件不存在".to_string())?;
-    if !is_uploaded_file(&meta, bytes) {
-        return Err("文件的类型或大小与本次上传不符".to_string());
-    }
-    if let Some(original) = original {
-        ensure_not_looser(&meta, original)?;
+    if remote_content(sftp, path, expected.bytes, original, None).await? != expected {
+        return Err("文件内容与本次上传不符".to_string());
     }
     Ok(())
 }
 
-/// 目标原本不存在时的落位，不得覆盖上传期间才出现的同名文件。
+/// 新建与移走原件后的落位都必须在服务器端拒绝同名目标，不能用先查再 rename 代替。
 async fn place_new_file(
     sftp: &SftpSession,
-    local_path: &str,
     temp: &str,
     target: &str,
+    original: Option<&FileAttributes>,
     state: &mut TempState,
-    bytes: u64,
-) -> Result<u64, String> {
+    content: FileContent,
+) -> Result<(), String> {
     match sftp.hardlink(temp, target).await {
-        Ok(true) => {
-            if let Err(e) = check_uploaded(sftp, target, bytes, None).await {
-                *state = TempState::Preserve;
-                return Err(unconfirmed(target, e));
-            }
-            return Ok(bytes);
-        }
+        Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
         Err(e) if refused(&e) => {
@@ -1597,25 +1635,21 @@ async fn place_new_file(
             return Err(unconfirmed(target, format!("创建硬链接时出错: {}", e)));
         }
     }
-    match remote_lstat(sftp, target).await {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(remote_exists_error(target)),
-        Err(e) => return Err(format!("检查远端同名文件失败，尚未写入目标文件: {}", e)),
-    }
-    // 普通 rename 在部分服务器上会直接覆盖，只有独占创建能保证不碰后来出现的文件
-    write_new_file_exclusively(sftp, local_path, target, state).await
+    write_new_file_exclusively(sftp, temp, target, original, state, content).await
 }
 
 async fn write_new_file_exclusively(
     sftp: &SftpSession,
-    local_path: &str,
+    temp: &str,
     target: &str,
+    original: Option<&FileAttributes>,
     state: &mut TempState,
-) -> Result<u64, String> {
-    let mut local_file = tokio::fs::File::open(local_path)
-        .await
-        .map_err(|e| format!("打开本地文件失败: {}", e))?;
-    let attrs = FileAttributes::default();
+    content: FileContent,
+) -> Result<(), String> {
+    let attrs = FileAttributes {
+        permissions: original.and_then(|m| m.permissions).map(|m| m & 0o600),
+        ..Default::default()
+    };
     // 创建请求不套总时限：被取消后无法得知文件是否由自己创建
     let mut remote_file = match sftp
         .open_with_flags_and_attributes(
@@ -1638,31 +1672,36 @@ async fn write_new_file_exclusively(
         }
     };
 
+    // 只从暂存文件流式复制，不重开本地路径。任何失败都不能按路径删除目标。
+    *state = TempState::Preserve;
     let written = tokio::time::timeout(SFTP_TIMEOUT, async {
-        let bytes = tokio::io::copy(&mut local_file, &mut remote_file)
-            .await
-            .map_err(|e| format!("上传文件失败: {}", e))?;
-        let meta = remote_file
-            .metadata()
-            .await
-            .map_err(|e| format!("核对远端文件大小失败: {}", e))?;
-        if meta.size != Some(bytes) {
-            return Err("远端文件大小核对不一致".to_string());
+        if let Some(original) = original {
+            copy_remote_attributes(&remote_file, original, false).await?;
         }
-        Ok(bytes)
+        let copied = remote_content(sftp, temp, content.bytes, original, Some(&mut remote_file)).await?;
+        if copied != content {
+            return Err("复制期间临时文件内容与本次上传不符".to_string());
+        }
+        let meta = remote_file.metadata().await
+            .map_err(|e| format!("核对远端文件大小失败: {}", e))?;
+        if !meta.is_regular() || meta.size != Some(content.bytes) {
+            return Err("远端文件类型或大小核对不一致".to_string());
+        }
+        if let Some(original) = original {
+            copy_remote_attributes(&remote_file, original, true).await?;
+        }
+        Ok(())
     })
     .await
     .unwrap_or_else(|_| Err("SFTP 写入目标文件超时".to_string()));
-
-    // v3 无法按句柄删除。即使属性完全吻合，也可能已是别人的文件。
-    *state = TempState::Preserve;
-    let closed = remote_file.shutdown().await;
-    let bytes = written.map_err(|e| unconfirmed(target, e))?;
-    closed.map_err(|e| unconfirmed(target, format!("关闭目标文件时出错: {}", e)))?;
-    check_uploaded(sftp, target, bytes, None).await
-        .map_err(|e| unconfirmed(target, e))?;
-    *state = TempState::Created;
-    Ok(bytes)
+    let closed = tokio::time::timeout(
+        Duration::from_secs(SFTP_COMMIT_REQUEST_TIMEOUT_SECS),
+        remote_file.shutdown(),
+    ).await;
+    written.map_err(|e| unconfirmed(target, e))?;
+    closed.map_err(|_| unconfirmed(target, "关闭目标文件超时"))?
+        .map_err(|e| unconfirmed(target, format!("关闭目标文件时出错: {}", e)))?;
+    Ok(())
 }
 
 async fn replace_existing_file(
@@ -1670,13 +1709,13 @@ async fn replace_existing_file(
     temp: &str,
     target: &str,
     original: &FileAttributes,
-    bytes: u64,
+    content: FileContent,
     state: &mut TempState,
 ) -> Result<(), String> {
     match sftp.posix_rename(temp, target).await {
         Ok(true) => {
             *state = TempState::Moved;
-            return check_uploaded(sftp, target, bytes, Some(original)).await
+            return check_uploaded(sftp, target, content, Some(original)).await
                 .map_err(|e| unconfirmed(target, e));
         }
         Ok(false) => {}
@@ -1684,7 +1723,7 @@ async fn replace_existing_file(
         Err(e) => {
             if refused(&e)
                 && matches!(remote_lstat(sftp, target).await, Ok(Some(meta)) if unchanged_attributes(&meta, original))
-                && check_uploaded(sftp, temp, bytes, Some(original)).await.is_ok()
+                && check_uploaded(sftp, temp, content, Some(original)).await.is_ok()
             {
                 return Err(format!("服务器拒绝替换目标文件 {}: {}", target, e));
             }
@@ -1692,7 +1731,7 @@ async fn replace_existing_file(
             return Err(unconfirmed(target, format!("替换远端文件时出错: {}", e)));
         }
     }
-    replace_with_backup(sftp, temp, target, original, bytes, state).await
+    replace_with_backup(sftp, temp, target, original, content, state).await
 }
 
 async fn replace_with_backup(
@@ -1700,21 +1739,26 @@ async fn replace_with_backup(
     temp: &str,
     target: &str,
     original: &FileAttributes,
-    bytes: u64,
+    content: FileContent,
     state: &mut TempState,
 ) -> Result<(), String> {
+    // 以移走之前读到的原件为准，不能只凭备份名及属性相同就清理。
+    *state = TempState::Preserve;
+    let original_size = original.size
+        .ok_or_else(|| unconfirmed(target, "无法核对原件大小，已停止替换"))?;
+    let old_content = remote_content(sftp, target, original_size, Some(original), None).await
+        .map_err(|e| unconfirmed(target, format!("核对原件失败，已停止替换: {}", e)))?;
     let backup = remote_sibling(target, &format!(".gm-backup-{}", uuid::Uuid::new_v4()));
     let uncertain = |reason: String| {
         format!("{}\n原件备份路径：{}", unconfirmed(target, reason), backup)
     };
     // 从首次改名发出开始，不能用路径消失或同长度推断成功，也不再自动回滚。
-    *state = TempState::Preserve;
     if let Err(e) = sftp.rename(target, &backup).await {
         if refused(&e)
             && matches!(remote_lstat(sftp, &backup).await, Ok(None))
             && matches!(remote_lstat(sftp, target).await, Ok(Some(meta)) if unchanged_attributes(&meta, original))
         {
-            *state = TempState::Created;
+            *state = TempState::Created(content);
             return Err(format!("服务器拒绝备份远端原文件 {}: {}", target, e));
         }
         return Err(uncertain(format!("备份原文件时出错: {}", e)));
@@ -1727,53 +1771,75 @@ async fn replace_with_backup(
         }
     };
     verify_backup().await?;
-    check_uploaded(sftp, temp, bytes, Some(original)).await
+    check_uploaded(sftp, temp, content, Some(original)).await
         .map_err(|e| uncertain(format!("核对临时文件失败: {}", e)))?;
+    // 先报告已知冲突；即使此时没有目标，后续仍只能用不覆盖的创建操作。
     match remote_lstat(sftp, target).await {
         Ok(None) => {}
         Ok(Some(_)) => return Err(uncertain("备份后目标路径已被占用，已停止替换".to_string())),
         Err(e) => return Err(uncertain(format!("检查目标路径失败: {}", e))),
     }
-    sftp.rename(temp, target).await
-        .map_err(|e| uncertain(format!("临时文件改名失败或未收到应答: {}", e)))?;
-    *state = TempState::Moved;
-    check_uploaded(sftp, target, bytes, Some(original)).await.map_err(uncertain)?;
+    if let Err(e) = place_new_file(sftp, temp, target, Some(original), state, content).await {
+        // 原件已移走，不能让前端按普通同名冲突再次询问覆盖。
+        return Err(if e.starts_with(REMOTE_FILE_EXISTS_PREFIX) {
+            uncertain("备份后目标路径已被占用，已停止替换".to_string())
+        } else if e.starts_with("结果未确认") {
+            format!("{}\n原件备份路径：{}", e, backup)
+        } else {
+            uncertain(e)
+        });
+    }
+    check_uploaded(sftp, temp, content, Some(original)).await
+        .map_err(|e| uncertain(format!("清理前核对临时文件失败: {}", e)))?;
+    check_uploaded(sftp, target, content, Some(original)).await.map_err(uncertain)?;
     verify_backup().await?;
+    check_uploaded(sftp, &backup, old_content, Some(original)).await
+        .map_err(|e| uncertain(format!("核对原件备份内容失败: {}", e)))?;
     if !remove_remote_file(sftp, &backup).await {
         return Err(format!(
             "目标文件已上传：{}\n原件备份清理结果未确认，请先核对内容：{}",
             target, backup
         ));
     }
+    *state = TempState::Verified;
     Ok(())
 }
 
 async fn commit_upload(
     sftp: &SftpSession,
-    local_path: &str,
     temp: &str,
     target: &UploadTarget,
-    bytes: u64,
+    content: FileContent,
     state: &mut TempState,
 ) -> Result<u64, String> {
     let path = &target.path;
+    check_uploaded(sftp, temp, content, target.existing.as_ref()).await
+        .map_err(|e| unconfirmed(path, format!("落位前核对临时文件失败: {}", e)))?;
     let Some(original) = &target.existing else {
-        return place_new_file(sftp, local_path, temp, path, state, bytes).await;
+        *state = TempState::Created(content);
+        place_new_file(sftp, temp, path, None, state, content).await?;
+        *state = TempState::Preserve;
+        check_uploaded(sftp, temp, content, None).await
+            .map_err(|e| unconfirmed(path, format!("清理前核对临时文件失败: {}", e)))?;
+        check_uploaded(sftp, path, content, None).await.map_err(|e| unconfirmed(path, e))?;
+        *state = TempState::Verified;
+        return Ok(content.bytes);
     };
     match remote_lstat(sftp, path)
         .await
-        .map_err(|e| format!("替换前检查远端文件失败，尚未替换目标文件: {}", e))?
+        .map_err(|e| unconfirmed(path, format!("替换前检查远端文件失败，已中止覆盖: {}", e)))?
     {
         Some(meta) => {
-            ensure_replaceable(path, &meta)?;
+            ensure_replaceable(path, &meta).map_err(|e| unconfirmed(path, e))?;
             if !unchanged_attributes(&meta, original) {
-                return Err(format!("远端文件属性已变化，已中止覆盖: {}", path));
+                return Err(unconfirmed(path, "远端文件属性已变化，已中止覆盖"));
             }
-            replace_existing_file(sftp, temp, path, original, bytes, state)
+            *state = TempState::Created(content);
+            replace_existing_file(sftp, temp, path, original, content, state)
                 .await
-                .map(|_| bytes)
+                .map(|_| content.bytes)
         }
-        None => Err(format!("远端原文件已消失，已中止覆盖: {}", path)),
+        None => Err(unconfirmed(path, "远端原文件已消失，已中止覆盖")),
     }
 }
 
@@ -1846,18 +1912,28 @@ async fn upload_via_temp(
 
     // 替换阶段不受 deadline 约束：中途取消会让目标停在已改名为备份的状态
     let result = match uploaded {
-        Ok(bytes) => {
+        Ok(content) => {
             sftp.set_timeout(SFTP_COMMIT_REQUEST_TIMEOUT_SECS);
-            commit_upload(sftp, local_path, &temp, &target, bytes, &mut state).await
+            commit_upload(sftp, &temp, &target, content, &mut state).await
         }
+        Err(e) if matches!(state, TempState::Preserve) => Err(unconfirmed(&target.path, e)),
         Err(e) => Err(e),
     };
 
+    if let TempState::Created(content) = state {
+        // 明确拒绝等分支也要确认临时路径仍是本次内容，否则禁止清理和再次询问覆盖。
+        if let Err(e) = check_uploaded(sftp, &temp, content, target.existing.as_ref()).await {
+            let reason = result.err().unwrap_or_default();
+            return Err(format!("{}\n临时文件路径：{}", unconfirmed(&target.path, format!(
+                "{}；清理前核对临时文件失败: {}", reason.trim_start_matches(REMOTE_FILE_EXISTS_PREFIX), e
+            )), temp));
+        }
+    }
     match state {
         TempState::NotCreated | TempState::Moved => result,
         TempState::Preserve => result.map_err(|e| format!("{}\n请一并核对临时文件路径：{}", e, temp)),
-        TempState::Created if remove_remote_file(sftp, &temp).await => result,
-        TempState::Created => {
+        TempState::Created(_) | TempState::Verified if remove_remote_file(sftp, &temp).await => result,
+        TempState::Created(_) | TempState::Verified => {
             let message = match result {
                 Ok(_) => format!("目标文件已上传：{}", target.path),
                 Err(e) => e.trim_start_matches(REMOTE_FILE_EXISTS_PREFIX).to_string(),
