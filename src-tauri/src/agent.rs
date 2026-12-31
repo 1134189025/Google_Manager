@@ -396,100 +396,52 @@ pub fn save_agent_settings(
     } else {
         Some(validate_agent_base_url(base_trimmed)?)
     };
-    database::set_setting(conn, SETTING_AGENT_BASE_URL, base_url.as_deref())?;
-
-    let model_trimmed = input.model.trim();
-    let model_capped: String = model_trimmed.chars().take(200).collect();
-    if model_capped.is_empty() {
-        database::set_setting(conn, SETTING_AGENT_MODEL, None)?;
-    } else {
-        database::set_setting(conn, SETTING_AGENT_MODEL, Some(&model_capped))?;
-    }
-
+    // 截断可能产生尾部空格，按 set_setting 的实际存储规则再次规范化。
+    let capped = |text: &str, limit: usize| {
+        let value: String = text.trim().chars().take(limit).collect();
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
     let max_tokens = normalize_max_tokens(input.max_tokens.unwrap_or(existing.max_tokens));
-    database::set_setting(
-        conn,
-        SETTING_AGENT_MAX_TOKENS,
-        Some(&max_tokens.to_string()),
-    )?;
-
+    let mut writes = vec![
+        (SETTING_AGENT_BASE_URL, base_url),
+        (SETTING_AGENT_MODEL, capped(&input.model, 200)),
+        (SETTING_AGENT_MAX_TOKENS, Some(max_tokens.to_string())),
+    ];
     if let Some(cw) = input.context_window {
-        let normalized_cw = normalize_context_window(cw);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_CONTEXT_WINDOW,
-            Some(&normalized_cw.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_CONTEXT_WINDOW, Some(normalize_context_window(cw).to_string())));
     }
-
     if let Some(temp) = input.temperature {
-        let normalized_temp = normalize_temperature(temp);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_TEMPERATURE,
-            Some(&format!("{:.2}", normalized_temp)),
-        )?;
+        writes.push((SETTING_AGENT_TEMPERATURE, Some(format!("{:.2}", normalize_temperature(temp)))));
     }
-
-    if let Some(auto_compact) = input.auto_compact {
-        database::set_setting(
-            conn,
-            SETTING_AGENT_AUTO_COMPACT,
-            Some(if auto_compact { "1" } else { "0" }),
-        )?;
+    if let Some(auto) = input.auto_compact {
+        writes.push((SETTING_AGENT_AUTO_COMPACT, Some(u8::from(auto).to_string())));
     }
-
     if let Some(reserve) = input.reserve_tokens {
-        let normalized_reserve = normalize_reserve_tokens(reserve);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_RESERVE_TOKENS,
-            Some(&normalized_reserve.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_RESERVE_TOKENS, Some(normalize_reserve_tokens(reserve).to_string())));
     }
-
     if let Some(keep) = input.keep_recent_tokens {
-        let normalized_keep = normalize_keep_recent_tokens(keep);
-        database::set_setting(
-            conn,
-            SETTING_AGENT_KEEP_RECENT_TOKENS,
-            Some(&normalized_keep.to_string()),
-        )?;
+        writes.push((SETTING_AGENT_KEEP_RECENT_TOKENS, Some(normalize_keep_recent_tokens(keep).to_string())));
     }
-
-    if let Some(mem_enabled) = input.memory_enabled {
-        database::set_setting(
-            conn,
-            SETTING_AGENT_MEMORY_ENABLED,
-            Some(if mem_enabled { "1" } else { "0" }),
-        )?;
+    if let Some(prompt) = &input.custom_system_prompt {
+        writes.push((SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, capped(prompt, MAX_CUSTOM_SYSTEM_PROMPT_CHARS)));
     }
-
-    if let Some(ref custom_prompt) = input.custom_system_prompt {
-        let trimmed = custom_prompt.trim();
-        if trimmed.is_empty() {
-            database::set_setting(conn, SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, None)?;
-        } else {
-            let capped: String = trimmed.chars().take(MAX_CUSTOM_SYSTEM_PROMPT_CHARS).collect();
-            database::set_setting(conn, SETTING_AGENT_CUSTOM_SYSTEM_PROMPT, Some(&capped))?;
-        }
-    }
-
     if clear_key || new_key.is_some() {
-        let expected_key = if clear_key { None } else { new_key };
-        database::set_setting(conn, SETTING_AGENT_API_KEY, expected_key)
-            .map_err(|_| "保存 API Key 失败，AI 设置未更改".to_string())?;
-        // set_setting 不检查受影响行数，防止写入被忽略后旧 Key 仍与新接口一起提交。
-        if database::get_setting(conn, SETTING_AGENT_API_KEY)?.as_deref() != expected_key {
-            return Err("保存 API Key 失败，AI 设置未更改".to_string());
-        }
+        writes.push((SETTING_AGENT_API_KEY, if clear_key { None } else { new_key.map(str::to_owned) }));
     }
 
-    let saved = get_agent_settings(conn)?;
-    if saved.base_url != base_url.as_deref().unwrap_or_default() || saved.model != model_capped {
-        return Err("保存接口地址或模型失败，AI 设置未更改".to_string());
+    const SAVE_ERROR: &str = "保存 AI 设置失败，原设置未更改";
+    for (key, value) in &writes {
+        database::set_setting(conn, key, value.as_deref()).map_err(|_| SAVE_ERROR)?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    // 逐一回读原始存储值，避免被忽略的写入被视图默认值或后续写入掩盖。
+    for (key, expected) in writes {
+        if database::get_setting(conn, key).map_err(|_| SAVE_ERROR)? != expected {
+            return Err(SAVE_ERROR.to_string());
+        }
+    }
+    let saved = get_agent_settings(conn).map_err(|_| SAVE_ERROR)?;
+    tx.commit().map_err(|_| SAVE_ERROR)?;
     Ok(saved)
 }
 
@@ -517,6 +469,45 @@ fn json_u32(val: Option<&Value>) -> Option<u32> {
     None
 }
 
+// 网关可能在错误正文、响应头或请求异常里回显凭据。只传递本地文案和状态码。
+async fn send_agent_request(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    let response = req.send().await.map_err(|err| {
+        if err.is_timeout() { "AI 接口请求超时" } else { "AI 接口请求失败，请检查网络和接口配置" }
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let code = status.as_u16();
+    let reason = match code {
+        300..=399 => "不允许重定向",
+        401 => "鉴权失败，请检查 API Key",
+        403 => "权限不足",
+        404 => "未找到接口或模型",
+        408 | 504 => "请求超时",
+        429 => "请求受到限制，请稍后重试",
+        500..=599 => "服务暂时不可用",
+        _ => "请求失败",
+    };
+    Err(format!("AI 接口{reason}（HTTP {code}）"))
+}
+
+fn check_agent_payload(value: &Value) -> Result<(), String> {
+    match value.get("error") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(()),
+        _ => Err("AI 接口返回错误，请检查接口配置或稍后重试".to_string()),
+    }
+}
+
+async fn read_agent_json(response: reqwest::Response) -> Result<Value, String> {
+    let text = response.text().await.map_err(|_| "读取 AI 接口响应失败")?;
+    let value = serde_json::from_str(&text).map_err(|_| "AI 接口未返回有效的 JSON")?;
+    check_agent_payload(&value)?;
+    Ok(value)
+}
+
+#[cfg(test)]
 fn extract_api_error_message(val: &Value) -> Option<String> {
     let err = val.get("error")?;
     if err.is_null() || err == &Value::Bool(false) {
@@ -606,7 +597,7 @@ pub async fn fetch_agent_models(
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let mut req = client.get(&endpoint).header("Accept", "application/json");
     let key = api_key.trim();
@@ -614,33 +605,8 @@ pub async fn fetch_agent_models(
         req = req.bearer_auth(key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("拉取模型列表失败: {}", e))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取模型列表响应失败: {}", e))?;
-
-    if !status.is_success() {
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!(
-            "拉取模型列表失败 ({}): {}",
-            status.as_u16(),
-            snippet
-        ));
-    }
-
-    let parsed = serde_json::from_str::<Value>(&text)
-        .map_err(|e| format!("解析模型列表 JSON 失败: {}", e))?;
+    let parsed = read_agent_json(send_agent_request(req).await?).await?;
     let models = parse_models_response(&parsed);
-    if models.is_empty() {
-        if let Some(api_err) = extract_api_error_message(&parsed) {
-            return Err(format!("拉取模型列表失败: {}", api_err));
-        }
-    }
     let fetched_count = models.len();
     Ok(AgentModelListResult {
         models,
@@ -4340,7 +4306,7 @@ pub async fn compact_agent_context(
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let resp = await_with_cancel(
         call_chat_completions(&client, &compact_cfg, &compact_messages, false, max_override),
@@ -5633,20 +5599,7 @@ async fn call_chat_completions(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求 AI 模型接口失败: {}", e))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取模型响应失败: {}", e))?;
-    if !status.is_success() {
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!("AI 接口返回错误 ({}): {}", status.as_u16(), snippet));
-    }
-    serde_json::from_str::<Value>(&text).map_err(|e| format!("解析模型响应 JSON 失败: {}", e))
+    read_agent_json(send_agent_request(req).await?).await
 }
 
 #[derive(Debug, Default)]
@@ -5825,16 +5778,7 @@ async fn call_chat_completions_streaming(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求 AI 模型接口失败: {}", e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!("AI 接口返回错误 ({}): {}", status.as_u16(), snippet));
-    }
+    let mut resp = send_agent_request(req).await?;
 
     let content_type = resp
         .headers()
@@ -5849,12 +5793,7 @@ async fn call_chat_completions_streaming(
 
     // 兼容服务端忽略 stream:true 返回 application/json 的场景
     if content_type.contains("application/json") {
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("读取模型响应失败: {}", e))?;
-        let val = serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("解析模型响应 JSON 失败: {}", e))?;
+        let val = read_agent_json(resp).await?;
         apply_sse_json_chunk(
             &val,
             &mut content_acc,
@@ -5879,7 +5818,7 @@ async fn call_chat_completions_streaming(
             let next_chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
                 .await
                 .map_err(|_| "模型流式响应超时".to_string())?
-                .map_err(|e| format!("读取流式响应失败: {}", e))?;
+                .map_err(|_| "读取流式响应失败".to_string())?;
             let Some(bytes) = next_chunk else {
                 break;
             };
@@ -5902,6 +5841,7 @@ async fn call_chat_completions_streaming(
                         break;
                     }
                     if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        check_agent_payload(&val)?;
                         apply_sse_json_chunk(
                             &val,
                             &mut content_acc,
@@ -5923,6 +5863,7 @@ async fn call_chat_completions_streaming(
                 let payload = payload.trim();
                 if !payload.is_empty() && payload != "[DONE]" {
                     if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        check_agent_payload(&val)?;
                         apply_sse_json_chunk(
                             &val,
                             &mut content_acc,
@@ -5937,6 +5878,7 @@ async fn call_chat_completions_streaming(
 
         if !saw_sse_data && !raw_fallback.is_empty() {
             if let Ok(val) = serde_json::from_slice::<Value>(&raw_fallback) {
+                check_agent_payload(&val)?;
                 apply_sse_json_chunk(
                     &val,
                     &mut content_acc,
@@ -5978,10 +5920,23 @@ pub async fn test_agent_connection(
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
     let start = Instant::now();
     let messages = vec![json!({ "role": "user", "content": "请回复 OK" })];
     let resp = call_chat_completions(&client, cfg, &messages, false, Some(64)).await?;
+    let valid_choice = resp.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+        choices.iter().any(|choice| {
+            let message = choice.get("message").or_else(|| choice.get("delta"));
+            message.is_some_and(|msg| {
+                extract_delta_content(msg).is_some()
+                    || extract_delta_reasoning(msg).is_some()
+                    || msg.get("tool_calls").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+            }) || choice.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        })
+    });
+    if !valid_choice {
+        return Err("AI 接口未返回有效的模型回复，请检查接口地址和模型名称".to_string());
+    }
     let model = resp
         .get("model")
         .and_then(|v| v.as_str())
@@ -6011,7 +5966,7 @@ pub async fn run_agent_chat_turn(
         .timeout(Duration::from_secs(AGENT_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "初始化 AI 接口客户端失败".to_string())?;
 
     let (today_str, fx_rate, frozen_memory_block) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;

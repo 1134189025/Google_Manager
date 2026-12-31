@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     SlidersHorizontal,
     Bot,
@@ -125,7 +125,10 @@ const SystemSettingsDialog = ({
     const [fetchingModels, setFetchingModels] = useState(false);
     const [modelsOpen, setModelsOpen] = useState(false);
     const [modelsHint, setModelsHint] = useState(null);
-    const [settingsLoaded, setSettingsLoaded] = useState(false);
+    const [aiLoadState, setAiLoadState] = useState('loading');
+    const settingsLoaded = aiLoadState === 'ready';
+    const aiSessionRef = useRef(0);
+    const testRequestIdRef = useRef(0);
     const lastAutoFetchedUrlRef = useRef('');
     const savedBaseUrlRef = useRef('');
     const isOpenRef = useRef(isOpen);
@@ -156,7 +159,7 @@ const SystemSettingsDialog = ({
     };
 
     const fetchModels = useCallback(async (urlOverride, keyOverride, { silent = false } = {}) => {
-        if (typeof api?.fetchAgentModels !== 'function') return;
+        if (!settingsLoaded || !isOpenRef.current || typeof api?.fetchAgentModels !== 'function') return;
         const targetUrl = String(urlOverride ?? '').trim();
         if (!looksLikeValidBaseUrl(targetUrl)) {
             if (!silent) {
@@ -201,49 +204,80 @@ const SystemSettingsDialog = ({
                         : (res?.message || '拉取模型列表失败'),
                 });
             }
-        } finally {
+        } catch {
             if (reqId === fetchModelsRequestIdRef.current) {
-                setFetchingModels(false);
+                setModelsHint({ ok: false, text: '拉取模型列表失败，请重试' });
             }
+        } finally {
+            if (reqId === fetchModelsRequestIdRef.current) setFetchingModels(false);
         }
-    }, []);
+    }, [settingsLoaded]);
 
-    const loadAll = useCallback(async () => {
+    const resetTest = useCallback(() => {
+        testRequestIdRef.current += 1;
+        setTestingAi(false);
+        setTestResult(null);
+    }, []);
+    const resetModels = useCallback(() => {
+        fetchModelsRequestIdRef.current += 1;
+        lastAutoFetchedUrlRef.current = '';
+        setFetchingModels(false);
+        setModelsList([]);
+        setModelsOpen(false);
+        setModelsHint(null);
+        setModelQuery('');
+    }, []);
+    useLayoutEffect(resetTest, [resetTest, baseUrl, model, draftKey, clearApiKey]);
+    useLayoutEffect(resetModels, [resetModels, baseUrl, draftKey, clearApiKey]);
+
+    const applyAiSettings = useCallback((d = {}) => {
+        resetModels();
+        resetTest();
+        savedBaseUrlRef.current = String(d.baseUrl || '').trim();
+        setBaseUrl(d.baseUrl || '');
+        setModel(d.model || '');
+        setMaxTokens(String(d.maxTokens ?? 16384));
+        setContextWindow(String(d.contextWindow ?? 128000));
+        setTemperature(String(d.temperature ?? 0.2));
+        setAutoCompact(d.autoCompact ?? true);
+        setReserveTokens(String(d.reserveTokens ?? 16384));
+        setKeepRecentTokens(String(d.keepRecentTokens ?? 20000));
+        setMemoryEnabled(d.memoryEnabled ?? true);
+        setCustomSystemPrompt(d.customSystemPrompt || '');
+        setApiKeyHint(d.apiKeyHint || null);
+        setDraftKey(null);
+        setKeyDiscarded(false);
+        setClearApiKey(false);
+    }, [resetModels, resetTest]);
+
+    const loadAi = useCallback(async () => {
+        const session = ++aiSessionRef.current;
+        setAiLoadState('loading');
+        try {
+            const res = await api.getAgentSettings();
+            if (session !== aiSessionRef.current) return;
+            if (!res?.success || !res.data) {
+                setAiLoadState('error');
+                return;
+            }
+            applyAiSettings(res.data);
+            setShowCustomPrompt(Boolean(res.data.customSystemPrompt));
+            setAiLoadState('ready');
+        } catch {
+            if (session === aiSessionRef.current) setAiLoadState('error');
+        }
+    }, [applyAiSettings]);
+
+    const loadOtherSettings = useCallback(async () => {
         const reqId = ++loadRequestIdRef.current;
         try {
-            const [aiRes, monRes, closeRes] = await Promise.all([
-                api.getAgentSettings(),
+            const [monRes, closeRes] = await Promise.all([
                 api.getAppMonitorSettings(),
                 typeof api?.getWindowCloseSettings === 'function'
                     ? api.getWindowCloseSettings()
                     : Promise.resolve(null),
             ]);
             if (!isOpenRef.current || reqId !== loadRequestIdRef.current) return;
-            if (aiRes.success && aiRes.data) {
-                const d = aiRes.data;
-                const initialUrl = String(d.baseUrl || '').trim();
-                savedBaseUrlRef.current = initialUrl;
-                setBaseUrl(d.baseUrl || '');
-                setModel(d.model || '');
-                setMaxTokens(
-                    d.maxTokens === 0
-                        ? '0'
-                        : String(d.maxTokens || 16384),
-                );
-                setContextWindow(String(d.contextWindow || 128000));
-                setTemperature(String(d.temperature ?? 0.2));
-                setAutoCompact(d.autoCompact ?? true);
-                setReserveTokens(String(d.reserveTokens || 16384));
-                setKeepRecentTokens(String(d.keepRecentTokens || 20000));
-                setMemoryEnabled(d.memoryEnabled ?? true);
-                setCustomSystemPrompt(d.customSystemPrompt || '');
-                setShowCustomPrompt(Boolean(d.customSystemPrompt));
-                setApiKeyHint(d.apiKeyHint || null);
-                setDraftKey(null);
-                setKeyDiscarded(false);
-                setClearApiKey(false);
-                setSettingsLoaded(true);
-            }
             if (monRes.success && monRes.data) {
                 setMonitorMinutes(monRes.data.serverMonitorMinutes ?? 5);
             }
@@ -267,30 +301,27 @@ const SystemSettingsDialog = ({
         }
     }, []);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         isOpenRef.current = isOpen;
-        if (!isOpen) {
+        initialAutoFetchDoneRef.current = false;
+        applyAiSettings();
+        setShowCustomPrompt(false);
+        setSavingAi(false);
+        setAiLoadState('loading');
+        if (isOpen) {
+            setTab(initialTab || 'ai');
+            loadAi();
+            loadOtherSettings();
+            loadBackups();
+        }
+        return () => {
+            isOpenRef.current = false;
+            aiSessionRef.current += 1;
             loadRequestIdRef.current += 1;
             fetchModelsRequestIdRef.current += 1;
-            lastAutoFetchedUrlRef.current = '';
-            savedBaseUrlRef.current = '';
-            initialAutoFetchDoneRef.current = false;
-            setSettingsLoaded(false);
-            setFetchingModels(false);
-            setModelsList([]);
-            setModelsOpen(false);
-            setModelQuery('');
-            return;
-        }
-        initialAutoFetchDoneRef.current = false;
-        setSettingsLoaded(false);
-        setTab(initialTab || 'ai');
-        setTestResult(null);
-        setModelsHint(null);
-        setModelsOpen(false);
-        loadAll();
-        loadBackups();
-    }, [isOpen, initialTab, loadAll, loadBackups]);
+            testRequestIdRef.current += 1;
+        };
+    }, [isOpen, initialTab, applyAiSettings, loadAi, loadOtherSettings, loadBackups]);
 
     // 仅在弹窗打开且停留在 AI Tab 时，对已保存地址执行一次静默自动拉取
     useEffect(() => {
@@ -353,6 +384,8 @@ const SystemSettingsDialog = ({
 
     const handleSaveAi = async (e) => {
         e.preventDefault();
+        if (!settingsLoaded || !isOpenRef.current || savingAi) return;
+        const session = aiSessionRef.current;
         setSavingAi(true);
         try {
             const trimmedMax = String(maxTokens ?? '').trim();
@@ -385,38 +418,24 @@ const SystemSettingsDialog = ({
                 memoryEnabled,
                 customSystemPrompt: customSystemPrompt.trim(),
             });
+            if (session !== aiSessionRef.current) return;
             if (!res.success || !res.data) {
                 onNotify?.(res.message || '保存 AI 设置失败', 'error');
                 return;
             }
-            const d = res.data;
-            savedBaseUrlRef.current = String(d.baseUrl || '').trim();
-            setBaseUrl(d.baseUrl || '');
-            setModel(d.model || '');
-            setMaxTokens(
-                d.maxTokens === 0
-                    ? '0'
-                    : String(d.maxTokens || 16384),
-            );
-            setContextWindow(String(d.contextWindow ?? normalizedCw));
-            setTemperature(String(d.temperature ?? normalizedTemp));
-            setAutoCompact(d.autoCompact ?? autoCompact);
-            setReserveTokens(String(d.reserveTokens ?? normalizedReserve));
-            setKeepRecentTokens(String(d.keepRecentTokens ?? normalizedKeep));
-            setMemoryEnabled(d.memoryEnabled ?? memoryEnabled);
-            setCustomSystemPrompt(d.customSystemPrompt ?? '');
-            setApiKeyHint(d.apiKeyHint || null);
-            setDraftKey(null);
-            setKeyDiscarded(false);
-            setClearApiKey(false);
-            onAgentSettingsSaved?.(d);
+            applyAiSettings(res.data);
+            onAgentSettingsSaved?.(res.data);
             onNotify?.('AI 模型配置已保存');
+        } catch {
+            if (session === aiSessionRef.current) onNotify?.('保存 AI 设置失败，请重试', 'error');
         } finally {
-            setSavingAi(false);
+            if (session === aiSessionRef.current) setSavingAi(false);
         }
     };
 
     const handleTestAi = async () => {
+        if (!settingsLoaded || !isOpenRef.current || !baseUrl.trim() || savingAi) return;
+        const reqId = ++testRequestIdRef.current;
         setTestingAi(true);
         setTestResult(null);
         try {
@@ -425,13 +444,16 @@ const SystemSettingsDialog = ({
                 clearApiKey ? '' : (apiKey.trim() || null),
                 model.trim() || null,
             );
+            if (reqId !== testRequestIdRef.current) return;
             if (res.success && res.data) {
                 setTestResult({ ok: true, message: res.data.message });
             } else {
                 setTestResult({ ok: false, message: res.message || '连接失败' });
             }
+        } catch {
+            if (reqId === testRequestIdRef.current) setTestResult({ ok: false, message: '连接失败，请重试' });
         } finally {
-            setTestingAi(false);
+            if (reqId === testRequestIdRef.current) setTestingAi(false);
         }
     };
 
@@ -614,8 +636,19 @@ const SystemSettingsDialog = ({
                                 </div>
                             </div>
                         )}
-                    {tab === 'ai' && (
-                        <form onSubmit={handleSaveAi} className="space-y-3.5">
+                    {tab === 'ai' && !settingsLoaded && (
+                        <div role="status" className="space-y-3">
+                            {aiLoadState === 'error' ? (
+                                <>
+                                    <p>读取 AI 设置失败。为避免覆盖已保存的配置，请重新读取后再编辑。</p>
+                                    <button type="button" className="gm-btn gm-btn-primary" onClick={loadAi}>重试</button>
+                                </>
+                            ) : '正在读取 AI 设置…'}
+                        </div>
+                    )}
+                    {tab === 'ai' && settingsLoaded && (
+                        <form onSubmit={handleSaveAi}>
+                        <fieldset disabled={savingAi} className="min-w-0 space-y-3.5">
                             <label className="block space-y-1">
                                 <span className="text-[var(--text-secondary)]">
                                     OpenAI 兼容接口地址（远程需 HTTPS，本机服务可用 HTTP）
@@ -631,14 +664,6 @@ const SystemSettingsDialog = ({
                                             setKeyDiscarded(Boolean(draftKey.value.trim()));
                                         }
                                         setBaseUrl(nextUrl);
-                                        fetchModelsRequestIdRef.current += 1;
-                                        setFetchingModels(false);
-                                        setModelsHint(null);
-                                        setTestResult(null);
-                                        if (nextUrl.trim() !== lastAutoFetchedUrlRef.current) {
-                                            setModelsList([]);
-                                            setModelsOpen(false);
-                                        }
                                     }}
                                     onBlur={() => {
                                         const trimmed = baseUrl.trim();
@@ -1003,6 +1028,7 @@ const SystemSettingsDialog = ({
                                     {savingAi ? '保存中...' : '保存 AI 设置'}
                                 </button>
                             </div>
+                        </fieldset>
                         </form>
                     )}
 
