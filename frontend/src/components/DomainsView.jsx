@@ -384,13 +384,14 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
         if (!ownsRead()) return;
         if (res?.success && Array.isArray(res.data)) {
             setDnsRecords(res.data);
-            if (write) onNotify?.('DNS 变更已应用');
+            if (write) onNotify?.(`${session.domain.name}：DNS 变更已应用`);
+        } else if (write) {
+            const reason = res?.message ? `。刷新失败原因：${res.message}` : '';
+            setDnsListError(`DNS 变更已写入，但列表未更新，请重新打开 DNS 管理核对，不要重复提交${reason}`);
         } else {
-            const message = write
-                ? 'DNS 变更已写入，但列表未更新，请重新打开 DNS 管理核对，不要重复提交'
-                : '加载 DNS 记录失败，请重新打开 DNS 管理';
+            const message = '加载 DNS 记录失败，请重新打开 DNS 管理';
             setDnsListError(message);
-            onNotify?.(write ? message : res?.message || message, 'error');
+            onNotify?.(`${session.domain.name}：${res?.message || message}`, 'error');
         }
     };
 
@@ -426,7 +427,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
         const before = dnsEditingId
             ? dnsRecords.find(r => r.id === dnsEditingId) || null
             : null;
-        if (dnsEditingId && !before) return onNotify?.('原记录已失效，请重新加载 DNS 记录', 'error');
+        if (dnsEditingId && !before) return onNotify?.(`${dnsDomain.name}：原记录已失效，请重新加载 DNS 记录`, 'error');
         const comment = dnsForm.comment.trim();
         const commentChanged = before ? dnsForm.comment !== (before.comment ?? '') : Boolean(comment);
         const after = {
@@ -477,7 +478,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
             );
             if (!ownsWrite()) return;
             if (!res?.success) {
-                onNotify?.(res?.message || 'DNS 变更失败', 'error');
+                onNotify?.(`${session.domain.name}：${res?.message || 'DNS 变更失败'}`, 'error');
                 return;
             }
             setDnsPreview(null);
@@ -485,7 +486,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
             setDnsForm({ ...EMPTY_DNS_FORM, name: dnsDomain.name });
             await loadDnsRecords(session, write);
         } catch {
-            if (ownsWrite()) onNotify?.('DNS 变更结果未确认，请重新加载记录核对', 'error');
+            if (ownsWrite()) onNotify?.(`${session.domain.name}：DNS 变更结果未确认，请重新加载记录核对`, 'error');
         } finally {
             if (ownsWrite()) {
                 session.write = null;
