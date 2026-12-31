@@ -183,6 +183,20 @@ const looksLikePublicSshKey = (text) => {
 
 export const createProbeLocks = () => ({ running: new Set(), editing: new Set(), batch: false });
 
+// 只合并探测输出，不用整个返回快照覆盖编辑、暂停或指纹设置。
+const probeFields = [
+    'status', 'os', 'kernel', 'cpu', 'memory', 'disk', 'memTotalKb', 'diskTotalKb',
+    'loadavg', 'uptime', 'servicesJson', 'probeError', 'probedAt',
+];
+
+const mergeProbe = (row, result) => {
+    if (!row || row.id !== result.id || row.host !== result.host || row.port !== result.port
+        || (row.probedAt && row.probedAt > result.probedAt)) return row;
+    const next = { ...row };
+    for (const key of probeFields) next[key] = result[key];
+    return next;
+};
+
 const ServersView = ({
     schedule,
     probeLocks: sharedLocks,
@@ -231,6 +245,7 @@ const ServersView = ({
     const serversRef = useRef([]);
     const mounted = useRef(false);
     const listRead = useRef(null);
+    const listSource = useRef(null);
     const autoQueue = useRef(null);
     useLayoutEffect(() => {
         serversRef.current = servers;
@@ -252,29 +267,48 @@ const ServersView = ({
         // 写入可能跨越切页；同步更新队列依据，并保护尚未返回的列表读取。
         probeLocks.applyCollect = (id, collectEnabled) => {
             if (!collectEnabled) autoQueue.current?.delete(id);
-            listRead.current?.set(id, collectEnabled);
+            listRead.current?.collect.set(id, collectEnabled);
             const update = rows => rows.map(row => row.id === id ? { ...row, collectEnabled } : row);
             serversRef.current = update(serversRef.current);
             setServers(update);
         };
+        probeLocks.applyProbe = result => {
+            listRead.current?.probes.set(result.id, result);
+            setServers(rows => rows.map(row => mergeProbe(row, result)));
+            setServicesDrawerServer(row => mergeProbe(row, result));
+        };
+        probeLocks.removeRow = id => {
+            listRead.current?.deleted.add(id);
+            autoQueue.current?.delete(id);
+            setServicesDrawerServer(prev => prev?.id === id ? null : prev);
+            setServers(rows => rows.filter(row => row.id !== id));
+        };
         return () => {
             mounted.current = false;
-            listRead.current = null;
+            listRead.current = listSource.current = null;
             probeLocks.publish = probeLocks.applyCollect = null;
+            probeLocks.applyProbe = probeLocks.removeRow = null;
         };
     }, [probeLocks]);
 
     const loadServers = useCallback(async () => {
         if (!mounted.current) return;
-        const changed = new Map();
+        const changed = { collect: new Map(), probes: new Map(), deleted: new Set() };
         listRead.current = changed;
         setLoading(true);
         try {
             const res = await api.getServers();
             if (listRead.current !== changed) return;
             if (res.success && Array.isArray(res.data)) {
-                setServers(res.data.map(row => changed.has(row.id)
-                    ? { ...row, collectEnabled: changed.get(row.id) } : row));
+                listSource.current = res.data;
+                const rows = res.data.filter(row => !changed.deleted.has(row.id)).map(row => {
+                    const probe = changed.probes.get(row.id);
+                    const next = probe ? mergeProbe(row, probe) : row;
+                    return changed.collect.has(row.id)
+                        ? { ...next, collectEnabled: changed.collect.get(row.id) } : next;
+                });
+                setServers(rows);
+                setServicesDrawerServer(prev => prev && (rows.find(row => row.id === prev.id) ?? null));
             }
         } catch (err) {
             if (listRead.current === changed) onNotify?.(`加载服务器列表失败: ${err?.message || err}`, 'error');
@@ -286,27 +320,27 @@ const ServersView = ({
         }
     }, [onNotify]);
 
+    useLayoutEffect(() => {
+        probeLocks.reload = loadServers;
+        return () => { probeLocks.reload = null; };
+    }, [loadServers, probeLocks]);
+
     useEffect(() => {
         loadServers();
     }, [loadServers]);
 
     const handleProbeOne = useCallback(
-        async (server, { silent = false } = {}) => {
+        async (server, { batch = null, minutes = null } = {}) => {
             if (!mounted.current || probeLocks.running.has(server.id)) return;
             autoQueue.current?.delete(server.id);
             probeLocks.running.add(server.id);
             probeLocks.publish?.();
             try {
-                const res = await api.probeServer(server.id);
-                if (!mounted.current) return;
+                const res = await api.probeServer(server.id, listSource.current, minutes);
                 if (res.success && res.data) {
-                    // 探测返回的节点快照可能早于用户刚保存的暂停操作。
-                    setServers(prev => prev.map(item => item.id === server.id
-                        ? { ...res.data, collectEnabled: item.collectEnabled } : item));
-                    setServicesDrawerServer(prev =>
-                        prev && prev.id === server.id ? res.data : prev,
-                    );
-                    if (!silent) {
+                    // 切页后原组件不再持有发布函数，结果仅发给同库代际当前挂载的页面。
+                    probeLocks.applyProbe?.(res.data);
+                    if (!batch && mounted.current) {
                         if (res.data.status === 'online') {
                             onNotify?.(`${server.name} 探测成功`);
                         } else {
@@ -317,8 +351,10 @@ const ServersView = ({
                 }
                 const mismatch = parseHostKeyMismatch(res.message);
                 if (mismatch) {
-                    await loadServers();
-                    if (!silent) {
+                    // 指纹失配按原协议返回错误而非节点快照；整批只补读一次。
+                    if (batch) batch.reload = true;
+                    else await probeLocks.reload?.();
+                    if (!batch && mounted.current) {
                         setFpResetTarget({
                             server,
                             expected: mismatch.expected,
@@ -328,7 +364,9 @@ const ServersView = ({
                     }
                     return;
                 }
-                if (!silent) {
+                // 自动项未获许可（空结果）或 IPC 失败：两个协程共同丢弃剩余队列。
+                if (minutes !== null) batch.stopped = true;
+                if (!batch && mounted.current) {
                     onNotify?.(res.message || `探测 ${server.name} 失败`, 'error');
                 }
             } finally {
@@ -336,11 +374,12 @@ const ServersView = ({
                 probeLocks.publish?.();
             }
         },
-        [loadServers, onNotify, probeLocks],
+        [onNotify, probeLocks],
     );
 
     const handleProbeAll = useCallback(
         async (canContinue = null) => {
+            const batch = { stopped: false, reload: false };
             if (probeLocks.batch || probeLocks.running.size || !mounted.current) return;
             const targets = serversRef.current.filter(row => !canContinue || row.collectEnabled);
             if (!targets.length) return;
@@ -352,14 +391,15 @@ const ServersView = ({
                 // 两个工作协程共享游标。仅自动批次受周期、可见性与单项开关约束。
                 let cursor = 0;
                 const worker = async () => {
-                    while (cursor < targets.length && mounted.current) {
+                    while (cursor < targets.length && mounted.current && !batch.stopped) {
                         if (canContinue && !canContinue()) return;
                         const target = targets[cursor++];
                         if (canContinue && (probeLocks.editing.has(target.id) || !autoQueue.current.has(target.id))) continue;
-                        await handleProbeOne(target, { silent: true });
+                        await handleProbeOne(target, { batch, minutes: canContinue ? monitorMinutes : null });
                     }
                 };
                 const results = await Promise.allSettled([worker(), worker()]);
+                if (batch.reload) await probeLocks.reload?.();
                 if (!canContinue && mounted.current) {
                     if (results.some(result => result.status === 'rejected')) {
                         onNotify?.('部分服务器未完成探测，请重试', 'error');
@@ -373,7 +413,7 @@ const ServersView = ({
                 probeLocks.publish?.();
             }
         },
-        [handleProbeOne, onNotify, probeLocks],
+        [handleProbeOne, monitorMinutes, onNotify, probeLocks],
     );
 
     useLayoutEffect(() => {
@@ -543,7 +583,7 @@ const ServersView = ({
             onNotify?.(res.message || '删除服务器失败', 'error');
             return;
         }
-        setServers(prev => prev.filter(item => item.id !== server.id));
+        probeLocks.removeRow?.(server.id);
         onOverviewChanged?.();
         onNotify?.('服务器已删除');
     };

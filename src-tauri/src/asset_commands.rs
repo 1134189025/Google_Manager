@@ -613,10 +613,19 @@ fn persist_pinned_fingerprint(
     Ok(())
 }
 
+#[derive(Serialize)]
+pub struct ServerSnapshot {
+    generation: u64,
+    data: Vec<ServerItem>,
+}
+
 #[tauri::command]
-pub fn get_servers(db: State<Database>, search: Option<String>) -> Result<Vec<ServerItem>, String> {
+pub fn get_servers(db: State<Database>, search: Option<String>) -> Result<ServerSnapshot, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    assets_db::query_servers(&conn, search.as_deref())
+    Ok(ServerSnapshot {
+        generation: *crate::commands::generation()?,
+        data: assets_db::query_servers(&conn, search.as_deref())?,
+    })
 }
 
 #[tauri::command]
@@ -641,44 +650,83 @@ pub fn delete_server(db: State<Database>, id: i64) -> Result<(), String> {
     assets_db::delete_server(&conn, id)
 }
 
-#[tauri::command]
-pub async fn probe_server(db: State<'_, Database>, id: i64) -> Result<ServerItem, String> {
-    let server = load_server_snapshot(&db, id)?;
-    match ssh_client::probe_server_remote(&server).await {
-        Ok((probe_update, pinned)) => {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if let Some(fp) = pinned {
-                assets_db::set_server_host_fingerprint(&conn, id, &fp)?;
-            }
-            assets_db::save_server_probe_result(&conn, id, &probe_update)
-        }
-        Err(err) => {
-            let is_host_key_changed = err.starts_with("HOST_KEY_CHANGED:");
-            let offline_update = ServerProbeUpdate {
-                status: "offline".to_string(),
-                os: None,
-                kernel: None,
-                cpu: None,
-                memory: None,
-                disk: None,
-                mem_total_kb: None,
-                disk_total_kb: None,
-                loadavg: None,
-                uptime: None,
-                services_json: None,
-                probe_error: Some(err.clone()),
-            };
-            let saved = {
-                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                assets_db::save_server_probe_result(&conn, id, &offline_update)
-            };
-            if is_host_key_changed {
-                Err(err)
-            } else {
-                saved
-            }
-        }
+fn check_server_generation(expected: u64) -> Result<(), String> {
+    if *crate::commands::generation()? != expected {
+        return Err("服务器列表已因恢复备份而失效，请重新打开服务器页".to_string());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn probe_server(
+    window: tauri::WebviewWindow,
+    db: State<'_, Database>,
+    id: i64,
+    generation: u64,
+    automatic: bool,
+    monitor_minutes: Option<u64>,
+) -> Result<Option<ServerItem>, String> {
+    let server = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        check_server_generation(generation)?;
+        let server = assets_db::require_server_by_id(&conn, id)?;
+        if automatic {
+            let minutes = assets_db::get_app_monitor_settings(&conn)?.server_monitor_minutes;
+            if !server.collect_enabled || minutes == 0 || Some(minutes) != monitor_minutes {
+                return Ok(None);
+            }
+        }
+        server
+    };
+    // 每次出队都向发起命令的原生主窗口取证，不依赖 WebView 的缓存或焦点。
+    // 查询窗口时也不能持库锁，以免与主线程上的同步命令互等。
+    if automatic && (window.label() != "main"
+        || !matches!(window.is_minimized(), Ok(false))
+        || !matches!(window.is_visible(), Ok(true)))
+    {
+        return Ok(None);
+    }
+    check_server_generation(generation)?;
+    let result = ssh_client::probe_server_remote(&server).await;
+
+    // 网络期间不持库锁或恢复许可。恢复、删除或更换主机后丢弃旧结果及首次指纹。
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    check_server_generation(generation)?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let current = assets_db::require_server_by_id(&tx, id)?;
+    if current.host != server.host || current.port != server.port
+        || current.host_fingerprint != server.host_fingerprint
+    {
+        return Err("主机信息已变更，请重新探测".to_string());
+    }
+    let update = match result {
+        Ok((update, pinned)) => {
+            if let Some(fp) = pinned {
+                assets_db::set_server_host_fingerprint(&tx, id, &fp)?;
+            }
+            update
+        }
+        Err(err) => ServerProbeUpdate {
+            status: "offline".to_string(),
+            os: None,
+            kernel: None,
+            cpu: None,
+            memory: None,
+            disk: None,
+            mem_total_kb: None,
+            disk_total_kb: None,
+            loadavg: None,
+            uptime: None,
+            services_json: None,
+            probe_error: Some(err),
+        },
+    };
+    let saved = assets_db::save_server_probe_result(&tx, id, &update)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(err) = update.probe_error.filter(|e| e.starts_with("HOST_KEY_CHANGED:")) {
+        return Err(err);
+    }
+    Ok(Some(saved))
 }
 
 #[tauri::command]

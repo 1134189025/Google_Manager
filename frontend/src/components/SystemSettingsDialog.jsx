@@ -137,7 +137,7 @@ export function useMonitorSettings(active, isCurrent) {
             const saved = res?.data?.serverMonitorMinutes;
             if (!res?.success || !validMonitorMinutes(saved)) {
                 if (res?.success) apply(null);
-                throw new Error(res?.message || '保存采集周期失败');
+                throw new Error(`${res?.message || '无法确认采集周期'}。请再次点击「保存采集设置」重试。`);
             }
             if (saved !== minutes) {
                 const actual = saved === 0 ? '已关闭' : `每 ${saved} 分钟`;

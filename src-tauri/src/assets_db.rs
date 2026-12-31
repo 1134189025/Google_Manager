@@ -3166,11 +3166,13 @@ pub fn reset_server_host_fingerprint(conn: &Connection, id: i64) -> Result<Serve
 
 pub fn get_app_monitor_settings(conn: &Connection) -> Result<AppMonitorSettings, String> {
     let raw = crate::database::get_setting(conn, SETTING_SERVER_MONITOR_MINUTES)?;
-    let parsed = raw
-        .as_deref()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|m| matches!(m, 0 | 1 | 5 | 15 | 30 | 60))
-        .unwrap_or(5);
+    // 只有从未配置过的库使用默认周期，非法值不能授予自动采集许可。
+    let parsed = match raw.as_deref() {
+        None => 5,
+        Some(value) => value.parse::<u64>().ok()
+            .filter(|m| matches!(m, 0 | 1 | 5 | 15 | 30 | 60) && m.to_string() == value)
+            .ok_or_else(|| "采集周期无效，请重新选择并保存".to_string())?,
+    };
     Ok(AppMonitorSettings {
         server_monitor_minutes: parsed,
     })
@@ -3183,12 +3185,16 @@ pub fn save_app_monitor_settings(
     if !matches!(minutes, 0 | 1 | 5 | 15 | 30 | 60) {
         return Err("采集周期只允许设为 0 / 1 / 5 / 15 / 30 / 60 分钟".to_string());
     }
-    crate::database::set_setting(
-        conn,
-        SETTING_SERVER_MONITOR_MINUTES,
-        Some(&minutes.to_string()),
-    )?;
-    get_app_monitor_settings(conn)
+    let expected = minutes.to_string();
+    let tx = conn.unchecked_transaction().map_err(|e| format!("无法保存采集周期: {e}"))?;
+    crate::database::set_setting(&tx, SETTING_SERVER_MONITOR_MINUTES, Some(&expected))?;
+    // 在提交前核对原文。触发器静默忽略、改写或删除时，连同其副作用一起回滚。
+    let actual = crate::database::get_setting(&tx, SETTING_SERVER_MONITOR_MINUTES)?;
+    if tx.changes() != 1 || actual.as_deref() != Some(expected.as_str()) {
+        return Err("采集周期写入校验失败，未保存".to_string());
+    }
+    tx.commit().map_err(|e| format!("采集周期未提交: {e}"))?;
+    Ok(AppMonitorSettings { server_monitor_minutes: minutes })
 }
 
 // ─── 谷歌账号权益 / 反重力 / Colab 探针 (account_probes) ──────────
