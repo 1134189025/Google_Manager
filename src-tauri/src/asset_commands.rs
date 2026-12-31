@@ -789,17 +789,18 @@ pub async fn sftp_upload_file(
     local_path: String,
     remote_path: String,
     overwrite: Option<bool>,
-) -> Result<u64, String> {
+) -> Result<ssh_client::SftpUploadResult, String> {
     let server = load_server_snapshot(&db, server_id)?;
-    let (bytes, pinned) = ssh_client::sftp_upload_file(
+    let (upload, pinned) = ssh_client::sftp_upload_file(
         &server,
         &local_path,
         &remote_path,
         overwrite.unwrap_or(false),
     )
     .await?;
-    persist_pinned_fingerprint(&db, server_id, pinned)?;
-    Ok(bytes)
+    persist_pinned_fingerprint(&db, server_id, pinned)
+        .map_err(|e| format!("{}\n保存主机指纹失败: {}", upload.uploaded_paths(), e))?;
+    Ok(upload)
 }
 
 #[tauri::command]
