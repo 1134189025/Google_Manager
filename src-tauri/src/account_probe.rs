@@ -153,37 +153,42 @@ pub(crate) fn persist_antigravity_probe(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
-    inherited: Option<(i64, ai_quota::StoredOAuthTokens)>,
+    inherited: Option<(assets_db::AiOAuthOrigin, ai_quota::StoredOAuthTokens)>,
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
 ) -> Result<Option<String>, String> {
-    let inherited_sub_id = if let Some((sub_id, start)) = inherited {
-        let saved = assets_db::save_ai_usage_result_if_token_unchanged(
-            conn,
-            sub_id,
-            "gemini",
-            &start,
-            updated_tokens,
-            outcome.usage.as_ref().map_err(String::as_str),
-        )?;
-        if saved.is_none() {
-            if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
-                return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
-            }
-            return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
-        }
-        Some(sub_id)
-    } else {
-        None
+    let Some((origin, start)) = inherited else {
+        return persist_antigravity_probe_if_consistent(
+            conn, account_id, expected_email, None, updated_tokens, outcome,
+        );
     };
-    persist_antigravity_probe_if_consistent(
-        conn,
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let saved = assets_db::save_ai_usage_result_if_token_unchanged(
+        &tx,
+        &origin,
+        "gemini",
+        &start,
+        updated_tokens,
+        outcome.usage.as_ref().map_err(String::as_str),
+    )?;
+    if saved.is_none() {
+        if !assets_db::verify_account_email_unchanged(&tx, account_id, expected_email)? {
+            return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
+        }
+        return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
+    }
+    let result = persist_antigravity_probe_if_consistent(
+        &tx,
         account_id,
         expected_email,
-        inherited_sub_id,
+        Some(origin.subscription_id),
         updated_tokens,
         outcome,
-    )
+    );
+    // 即使账号已删除或改名导致联动失败，也应保留已验证归属的订阅轮换。
+    tx.commit().map_err(|e| e.to_string())?;
+    result
 }
 
 const WARN_INHERITED_AUTH_CHANGED: &str =
@@ -506,7 +511,7 @@ pub async fn probe_single_account(
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         let gem_tok = if run_antigravity {
-            assets_db::resolve_account_gemini_tokens(&conn, account_id)?
+            assets_db::resolve_account_gemini_request(&conn, account_id)?
         } else {
             None
         };
@@ -580,8 +585,8 @@ pub async fn probe_single_account(
 
     // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
-        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
-            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
+        if let Some((mut tokens, origin)) = gemini_tokens_opt {
+            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(account_before.email.clone());
             }

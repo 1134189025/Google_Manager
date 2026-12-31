@@ -1709,7 +1709,7 @@ async fn execute_automation_item(
                 let prev_antigravity_status = assets_db::get_account_probe_by_id(&conn, account_id)
                     .ok()
                     .map(|p| p.antigravity_status);
-                let gemini_tokens = assets_db::resolve_account_gemini_tokens(&conn, account_id)?;
+                let gemini_tokens = assets_db::resolve_account_gemini_request(&conn, account_id)?;
                 let colab_tokens = assets_db::get_account_colab_tokens(&conn, account_id)?;
                 let gemini_override = ai_quota::load_gemini_oauth_override(&conn);
                 let colab_override = colab_probe::load_colab_oauth_override(&conn);
@@ -2163,7 +2163,7 @@ async fn execute_probe_fast_oauth(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
     colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
@@ -2200,8 +2200,8 @@ async fn execute_probe_fast_oauth(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
-            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
+        if let Some((mut tokens, origin)) = gemini_tokens_opt {
+            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -2981,7 +2981,7 @@ async fn execute_full_probe(
     old_status: &str,
     prev_antigravity_status: Option<&str>,
     creds: &GoogleLoginCredentials,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
     colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
@@ -2995,8 +2995,8 @@ async fn execute_full_probe(
     let mut errors: Vec<String> = Vec::new();
 
     // ─── Step C1：已有 OAuth 先尝试纯 HTTP 直连快检 ───────────────
-    if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
-        let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
+    if let Some((mut tokens, origin)) = gemini_tokens_opt {
+        let inherited = origin.map(|source| (source, tokens.clone()));
         if tokens.email.is_none() {
             tokens.email = Some(email.to_string());
         }
@@ -5320,7 +5320,7 @@ async fn execute_protocol_probe(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<i64>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
     colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
@@ -5364,8 +5364,8 @@ async fn execute_protocol_probe(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
-            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
+        if let Some((mut tokens, origin)) = gemini_tokens_opt {
+            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
