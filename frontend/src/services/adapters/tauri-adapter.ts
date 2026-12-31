@@ -800,13 +800,12 @@ export class TauriAdapter implements ApiAdapter {
     localPath: string,
     remotePath: string,
     overwrite = false,
-  ): Promise<number> {
-    return await this.invokeCommand<number>('sftp_upload_file', {
-      serverId,
-      localPath,
-      remotePath,
-      overwrite,
-    });
+  ): Promise<{ bytes: number; backupPath: string | null }> {
+    const result = await this.invokeCommand<number | { bytes: number; backup_path: string | null }>(
+      'sftp_upload_file', { serverId, localPath, remotePath, overwrite },
+    );
+    if (typeof result === 'number') return { bytes: result, backupPath: null };
+    return { bytes: result?.bytes, backupPath: result?.backup_path };
   }
 
   async sftpMkdir(serverId: number, remotePath: string): Promise<void> {

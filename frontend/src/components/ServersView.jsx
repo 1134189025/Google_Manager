@@ -580,6 +580,7 @@ const ServersView = ({
     const handleSftpUpload = async () => {
         if (!sftpServer || sftpLoading || sftpBusy) return;
         const revision = sftpRevision.current;
+        const sourceServer = `${sftpServer.host}:${sftpServer.port}`;
         try {
             const localPath = await openFileDialog({
                 title: '选择要上传的本地文件',
@@ -596,14 +597,24 @@ const ServersView = ({
                     return;
                 }
                 const ok = await confirmDialog(
-                    `远端已存在同名文件 "${remote}"，确定要覆盖吗？原内容将被替换，此操作不可撤销。`,
+                    `确定要覆盖远端同名文件吗？\n服务器：${sourceServer}\n目标路径：${remote}\n\n` +
+                    '服务器支持原子替换时，直接覆盖，不另存备份。\n' +
+                    '不支持时，原件会保留为备份，占用远端空间。请核对后手动清理备份。',
                     { title: '覆盖远端文件', okLabel: '覆盖', cancelLabel: '取消', kind: 'warning' },
                 );
                 if (!ok || revision !== sftpRevision.current) return;
                 res = await api.sftpUploadFile(sftpServer.id, localPath, remote, true);
             }
             if (res.success) {
-                onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
+                if (res.backupPath) {
+                    await messageDialog(
+                        `服务器：${sourceServer}\n目标路径：${remote}\n已上传：${res.data} 字节\n\n` +
+                        `远端原件备份路径：\n${res.backupPath}\n\n备份占用远端空间，请核对后手动清理备份。`,
+                        { title: '上传成功，已保留原件备份', kind: 'info' },
+                    );
+                } else {
+                    onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
+                }
             } else {
                 const message = res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)
                     ? res.message.slice(REMOTE_FILE_EXISTS_PREFIX.length)
