@@ -5809,7 +5809,7 @@ async fn call_chat_completions_streaming(
         let mut raw_fallback: Vec<u8> = Vec::new();
         let mut saw_sse_data = false;
 
-        loop {
+        'stream: loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Ok(StreamedTurnOutcome {
                     content: content_acc,
@@ -5822,12 +5822,14 @@ async fn call_chat_completions_streaming(
                 .await
                 .map_err(|_| "模型流式响应超时".to_string())?
                 .map_err(|_| "读取流式响应失败".to_string())?;
-            let Some(bytes) = next_chunk else {
-                break;
-            };
-            pending_bytes.extend_from_slice(&bytes);
-            if !saw_sse_data && raw_fallback.len() < 256 * 1024 {
-                raw_fallback.extend_from_slice(&bytes);
+            if let Some(bytes) = &next_chunk {
+                pending_bytes.extend_from_slice(bytes);
+                if !saw_sse_data && raw_fallback.len() < 256 * 1024 {
+                    raw_fallback.extend_from_slice(bytes);
+                }
+            } else if !pending_bytes.is_empty() {
+                // 末行没有换行符时，仍按正常 SSE 行处理。
+                pending_bytes.push(b'\n');
             }
 
             while let Some(pos) = pending_bytes.iter().position(|&b| b == b'\n') {
@@ -5837,11 +5839,14 @@ async fn call_chat_completions_streaming(
                 if trimmed.is_empty() || trimmed.starts_with(':') {
                     continue;
                 }
+                if line.strip_prefix("event:").is_some_and(|name| name.trim() == "error") {
+                    return Err("AI 接口返回错误，请检查接口配置或稍后重试".to_string());
+                }
                 if let Some(payload) = trimmed.strip_prefix("data:") {
                     saw_sse_data = true;
                     let payload = payload.trim();
                     if payload == "[DONE]" {
-                        break;
+                        break 'stream;
                     }
                     if let Ok(val) = serde_json::from_str::<Value>(payload) {
                         check_agent_payload(&val)?;
@@ -5855,30 +5860,12 @@ async fn call_chat_completions_streaming(
                     }
                 }
             }
-        }
-
-        // 处理末尾未带换行的残留行，或无 Content-Type 但实际返回纯 JSON 的网关
-        if !pending_bytes.is_empty() {
-            let line = String::from_utf8_lossy(&pending_bytes);
-            let trimmed = line.trim();
-            if let Some(payload) = trimmed.strip_prefix("data:") {
-                saw_sse_data = true;
-                let payload = payload.trim();
-                if !payload.is_empty() && payload != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                        check_agent_payload(&val)?;
-                        apply_sse_json_chunk(
-                            &val,
-                            &mut content_acc,
-                            &mut reasoning_acc,
-                            &mut tool_acc,
-                            &mut on_chunk,
-                        );
-                    }
-                }
+            if next_chunk.is_none() {
+                break;
             }
         }
 
+        // 兼容无 Content-Type 但实际返回纯 JSON 的网关。
         if !saw_sse_data && !raw_fallback.is_empty() {
             if let Ok(val) = serde_json::from_slice::<Value>(&raw_fallback) {
                 check_agent_payload(&val)?;
@@ -5927,14 +5914,18 @@ pub async fn test_agent_connection(
     let start = Instant::now();
     let messages = vec![json!({ "role": "user", "content": "请回复 OK" })];
     let resp = call_chat_completions(&client, cfg, &messages, false, Some(64)).await?;
+    // 仅测试连接要求实质文字，正常聊天的增量空白和工具调用仍按原样处理。
+    let has_text = |s: &str| !s.trim().is_empty();
     let valid_choice = resp.get("choices").and_then(Value::as_array).is_some_and(|choices| {
         choices.iter().any(|choice| {
-            let message = choice.get("message").or_else(|| choice.get("delta"));
-            message.is_some_and(|msg| {
-                extract_delta_content(msg).is_some()
-                    || extract_delta_reasoning(msg).is_some()
-                    || msg.get("tool_calls").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
-            }) || choice.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            choice.get("text").and_then(Value::as_str).is_some_and(has_text)
+                || ["message", "delta"].iter().any(|&field| {
+                    let Some(msg) = choice.get(field) else { return false };
+                    extract_delta_content(msg).as_deref().is_some_and(has_text)
+                        || ["reasoning_content", "reasoning", "thinking"].iter().any(|&key| {
+                            msg.get(key).and_then(Value::as_str).is_some_and(has_text)
+                        })
+                })
         })
     });
     if !valid_choice {
