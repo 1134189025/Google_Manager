@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import api from '../services/api';
 import {
     BrandLogo,
@@ -75,8 +75,10 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
     const [loading, setLoading] = useState(true);
     const selectedDays = useRef(withinDays);
     const requestId = useRef(0);
-    const [loadedDays, setLoadedDays] = useState(null);
-    const [advancingKey, setAdvancingKey] = useState('');
+    const [loaded, setLoaded] = useState(null);
+    const mounted = useRef(false);
+    const pending = useRef(new Set());
+    const [advancingKeys, setAdvancingKeys] = useState(() => new Set());
     const [modalOpen, setModalOpen] = useState(false);
     const [editingId, setEditingId] = useState(null);
     const [form, setForm] = useState(EMPTY_FORM);
@@ -112,12 +114,21 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         }
     };
 
+    useLayoutEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+            requestId.current += 1;
+        };
+    }, []);
+
     // 顺延和备忘操作完成时，按此刻选中的窗口刷新，不沿用点击时的范围。
     const loadData = useCallback(async () => {
+        if (!mounted.current) return;
         const days = selectedDays.current;
         const id = ++requestId.current;
         setLoading(true);
-        setLoadedDays(null);
+        setLoaded(null);
         try {
             const [renRes, remRes] = await Promise.all([
                 api.getRenewalsSummary(days),
@@ -132,7 +143,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
             }
             setSummary(renRes.data);
             setReminders(remRes.data);
-            setLoadedDays(days);
+            setLoaded({ days, id });
         } catch (err) {
             if (id === requestId.current) {
                 onNotify?.(err instanceof Error ? err.message : '加载续费与备忘失败', 'error');
@@ -144,7 +155,6 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
 
     useEffect(() => {
         loadData();
-        return () => { requestId.current += 1; };
     }, [loadData]);
 
     const changeRange = (days) => {
@@ -154,11 +164,15 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         loadData();
     };
 
-    const ready = !loading && loadedDays === withinDays;
+    const ready = !loading && loaded?.days === withinDays;
+    // 同步检查渲染快照，覆盖状态提交前的重入和保存对话框等待期间的刷新。
+    const isCurrent = () => mounted.current && ready
+        && loaded.id === requestId.current && loaded.days === selectedDays.current;
     const timeline = ready ? summary.timeline : [];
     const overdueCount = timeline.filter(item => item.days < 0).length;
     const dueCount = timeline.filter(item => item.days >= 0 && item.days <= withinDays).length;
-    const canExport = ready && !advancingKey;
+    const canExport = ready && advancingKeys.size === 0;
+    const isExportCurrent = () => isCurrent() && pending.current.size === 0;
 
     useEffect(() => {
         if (!externalFxInfo) {
@@ -173,23 +187,31 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
 
     const handleAdvanceRenewal = async (item) => {
         const key = `${item.kind}:${item.id}`;
-        setAdvancingKey(key);
+        if (!isCurrent() || pending.current.has(key)) return;
+        pending.current.add(key);
+        setAdvancingKeys(new Set(pending.current));
         try {
             const res = await api.advanceRenewal(item.kind, item.id);
+            if (!mounted.current) return;
             if (res.success) {
                 onNotify?.(`已顺延「${item.name}」至 ${res.data}`);
                 await loadData();
-                onOverviewChanged?.();
+                if (mounted.current) onOverviewChanged?.();
             } else {
                 onNotify?.(res.message || '顺延失败', 'error');
             }
+        } catch (err) {
+            if (mounted.current) {
+                onNotify?.(err instanceof Error ? err.message : '顺延失败', 'error');
+            }
         } finally {
-            setAdvancingKey('');
+            pending.current.delete(key);
+            if (mounted.current) setAdvancingKeys(new Set(pending.current));
         }
     };
 
     const handleExportIcs = async () => {
-        if (!canExport) return;
+        if (!canExport || !isExportCurrent()) return;
         const calendarItems = timeline.filter(item => item.days >= -30 && item.days <= withinDays);
         const ics = buildRenewalsIcs(calendarItems, reminders);
         const filename = `googlemanager-renewals-${localTodayDay()}.ics`;
@@ -197,19 +219,25 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
         if (isTauriRuntime()) {
             try {
                 const { save } = await import('@tauri-apps/plugin-dialog');
+                if (!mounted.current) return;
                 const path = await save({
                     defaultPath: filename,
                     filters: [{ name: 'iCalendar', extensions: ['ics'] }],
                 });
-                if (!path) return;
+                if (!path || !mounted.current) return;
+                if (!isExportCurrent()) {
+                    onNotify?.('续费数据或范围已变化，未写入日历。请刷新后重新导出。', 'error');
+                    return;
+                }
                 const res = await api.writeTextFile(path, ics);
+                if (!mounted.current) return;
                 if (res.success) {
                     onNotify?.(`日历已导出至 ${res.data}`);
                 } else {
                     onNotify?.(res.message || '导出日历失败', 'error');
                 }
             } catch (err) {
-                onNotify?.(err instanceof Error ? err.message : '导出日历失败', 'error');
+                if (mounted.current) onNotify?.(err instanceof Error ? err.message : '导出日历失败', 'error');
             }
             return;
         }
@@ -497,7 +525,7 @@ const RenewalsView = ({ fxInfo: externalFxInfo, onRefreshFxRate, onNotify, onNav
                                                         <button
                                                             type="button"
                                                             onClick={() => handleAdvanceRenewal(item)}
-                                                            disabled={advancingKey === key}
+                                                            disabled={advancingKeys.has(key)}
                                                             className="btn"
                                                             style={{ height: 30, padding: '0 12px' }}
                                                             title="按周期顺延一期"
