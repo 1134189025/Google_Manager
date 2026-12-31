@@ -12,11 +12,11 @@ import RenewalsView from './components/RenewalsView';
 import CardsView from './components/CardsView';
 import DomainsView from './components/DomainsView';
 import AiSubscriptionsView from './components/AiSubscriptionsView';
-import ServersView from './components/ServersView';
+import ServersView, { createProbeLocks } from './components/ServersView';
 import AgentView from './components/AgentView';
 import EditModal from './components/EditModal';
 import BrowserSettingsDialog from './components/BrowserSettingsDialog';
-import SystemSettingsDialog from './components/SystemSettingsDialog';
+import SystemSettingsDialog, { useMonitorSettings } from './components/SystemSettingsDialog';
 import CloseConfirmDialog from './components/CloseConfirmDialog';
 import UpdateDialog from './components/UpdateDialog';
 import { AutomationFloatingPill } from './components/AutomationCenterModal';
@@ -273,6 +273,9 @@ const AppShell = () => {
     const [browserSettingsDialog, setBrowserSettingsDialog] = useState({ isOpen: false, firstRun: false });
     const [browserStatusVersion, setBrowserStatusVersion] = useState(0);
     const [systemSettingsDialog, setSystemSettingsDialog] = useState({ isOpen: false, tab: 'ai' });
+    const monitor = useMonitorSettings(view === 'servers' || systemSettingsDialog.isOpen, isCurrent);
+    // 切页不释放已发出的探测占位，恢复数据库后不复用旧节点 ID。
+    const probeLocks = useMemo(createProbeLocks, [generation]);
     const [closeDialogOpen, setCloseDialogOpen] = useState(false);
     const browserSettingsResolveRef = useRef(null);
 
@@ -1528,6 +1531,8 @@ const AppShell = () => {
                             />
                         ) : view === 'servers' ? (
                             <ServersView
+                                schedule={monitor.schedule}
+                                probeLocks={probeLocks}
                                 fxRate={fxInfo.rate}
                                 onNotify={showNotification}
                                 onOverviewChanged={() => {
@@ -1733,6 +1738,8 @@ const AppShell = () => {
             />
 
             <SystemSettingsDialog
+                monitor={monitor}
+                generation={generation}
                 isOpen={systemSettingsDialog.isOpen}
                 initialTab={systemSettingsDialog.tab}
                 themeMode={themeMode}

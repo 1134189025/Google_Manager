@@ -751,9 +751,20 @@ export class TauriAdapter implements ApiAdapter {
 
   // ─── 服务器台账、SSH 终端与 SFTP ───────────────────────────────
 
+  // 原数组只作本次列表读取的来源凭据，不改行字段，也不授予账号操作权限。
+  private readonly serverSources = new WeakMap<ServerItem[], { generation: number; epoch: number }>();
+
   async getServers(search?: string): Promise<ServerItem[]> {
-    const list = await this.invokeCommand<any[]>('get_servers', { search: search || null });
-    return (Array.isArray(list) ? list : []).map(item => snakeToCamel<ServerItem>(item));
+    const epoch = this.restoreEpoch;
+    const { generation, data } = await this.invokeCommand<{ generation: number; data: Record<string, any>[] }>(
+      'get_servers', { search: search || null },
+    );
+    if (epoch !== this.restoreEpoch || !Number.isSafeInteger(generation) || generation < 1 || !Array.isArray(data)) {
+      throw new Error('服务器列表已失效，请重新加载');
+    }
+    const rows = data.map(item => snakeToCamel<ServerItem>(item));
+    this.serverSources.set(rows, { generation, epoch });
+    return rows;
   }
 
   async createServer(server: ServerInput): Promise<ServerItem> {
@@ -770,9 +781,16 @@ export class TauriAdapter implements ApiAdapter {
     await this.invokeCommand('delete_server', { id });
   }
 
-  async probeServer(id: number): Promise<ServerItem> {
-    const result = await this.invokeCommand<any>('probe_server', { id });
-    return snakeToCamel<ServerItem>(result);
+  async probeServer(id: number, source: ServerItem[], monitorMinutes: number | null): Promise<ServerItem | null> {
+    const stamp = this.serverSources.get(source);
+    if (!stamp || this.restoring || stamp.epoch !== this.restoreEpoch || !source.some(row => row.id === id)) {
+      throw new Error('服务器来源缺失或已失效，请重新打开服务器页');
+    }
+    const result = await this.invokeCommand<any>('probe_server', {
+      id, generation: stamp.generation, automatic: monitorMinutes !== null, monitorMinutes,
+    });
+    if (stamp.epoch !== this.restoreEpoch) throw new Error('已恢复备份，旧探测结果已丢弃');
+    return result === null ? null : snakeToCamel<ServerItem>(result);
   }
 
   async resetServerHostFingerprint(id: number): Promise<ServerItem> {

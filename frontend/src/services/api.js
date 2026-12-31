@@ -847,9 +847,9 @@ const api = {
         }
     },
 
-    async probeServer(id) {
+    async probeServer(id, source, monitorMinutes = null) {
         try {
-            const data = await adapter.probeServer(id);
+            const data = await adapter.probeServer(id, source, monitorMinutes);
             return { success: true, data };
         } catch (error) {
             console.error('Failed to probe server:', error);

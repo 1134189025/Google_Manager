@@ -1233,7 +1233,7 @@ export interface ApiAdapter {
   createServer(server: ServerInput): Promise<ServerItem>;
   updateServer(id: number, server: ServerInput): Promise<ServerItem>;
   deleteServer(id: number): Promise<void>;
-  probeServer(id: number): Promise<ServerItem>;
+  probeServer(id: number, source: ServerItem[], monitorMinutes: number | null): Promise<ServerItem | null>;
   resetServerHostFingerprint(id: number): Promise<ServerItem>;
   getAppMonitorSettings(): Promise<AppMonitorSettings>;
   saveAppMonitorSettings(serverMonitorMinutes: number): Promise<AppMonitorSettings>;

@@ -88,8 +88,79 @@ function clampInt(raw, min, max) {
     return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+const validMonitorMinutes = minutes => MONITOR_OPTIONS.some(option => option.value === minutes);
+
+// 弹窗与服务器页共享已确认的周期；定时器只在服务器页创建。
+export function useMonitorSettings(active, isCurrent) {
+    const [schedule, setSchedule] = useState(null);
+    const [saving, setSaving] = useState(false);
+    const current = useRef(null);
+    const pendingSave = useRef(null);
+
+    const apply = useCallback(minutes => {
+        // 同值保存也换代，立即阻止旧批次继续出队，不等待 React 提交。
+        const next = { minutes, isActive: () => isCurrent() && current.current === next };
+        current.current = next;
+        setSchedule(next);
+    }, [isCurrent]);
+
+    useLayoutEffect(() => {
+        let cancelled = false;
+        current.current = null;
+        setSchedule(null);
+        const load = async () => {
+            // 关闭后马上重开，先等已提交的写入结束。
+            if (pendingSave.current) await pendingSave.current;
+            if (cancelled || !isCurrent() || current.current) return;
+            let minutes = null;
+            try {
+                const res = await api.getAppMonitorSettings();
+                if (res?.success) minutes = res.data?.serverMonitorMinutes;
+            } catch {
+                // 未确认周期时保持手动模式，允许用户明确选择并保存。
+            }
+            if (!cancelled && isCurrent() && !current.current) {
+                apply(validMonitorMinutes(minutes) ? minutes : null);
+            }
+        };
+        if (active) void load();
+        return () => { cancelled = true; };
+    }, [active, apply, isCurrent]);
+
+    const save = async minutes => {
+        if (pendingSave.current || !isCurrent() || !validMonitorMinutes(minutes)) return false;
+        setSaving(true);
+        try {
+            pendingSave.current = api.saveAppMonitorSettings(minutes).catch(() => null);
+            const res = await pendingSave.current;
+            if (!isCurrent()) return false;
+            const saved = res?.data?.serverMonitorMinutes;
+            if (!res?.success || !validMonitorMinutes(saved)) {
+                if (res?.success) apply(null);
+                throw new Error(`${res?.message || '无法确认采集周期'}。请再次点击「保存采集设置」重试。`);
+            }
+            if (saved !== minutes) {
+                const actual = saved === 0 ? '已关闭' : `每 ${saved} 分钟`;
+                // 读回旧周期不重置计时；意外的非零周期不能开启或加快采集。
+                const pause = saved !== 0 && saved !== current.current?.minutes;
+                if (pause) apply(null);
+                else if (saved === 0) apply(0);
+                throw new Error(`采集设置未保存，实际读回：${actual}。${pause ? '本页已暂停自动采集。' : ''}请再次点击「保存采集设置」重试。`);
+            }
+            apply(saved);
+            return true;
+        } finally {
+            pendingSave.current = null;
+            setSaving(false);
+        }
+    };
+    return { schedule, saving, save };
+}
+
 const SystemSettingsDialog = ({
     isOpen,
+    monitor,
+    generation,
     initialTab = 'ai',
     themeMode = 'dark',
     onChangeThemeMode,
@@ -141,8 +212,10 @@ const SystemSettingsDialog = ({
     const [testResult, setTestResult] = useState(null);
 
     // 服务器采集周期
-    const [monitorMinutes, setMonitorMinutes] = useState(5);
-    const [savingMonitor, setSavingMonitor] = useState(false);
+    const [monitorDraft, setMonitorDraft] = useState(null);
+    const monitorMinutes = monitorDraft ?? monitor?.schedule?.minutes;
+    const savingMonitor = monitor?.saving;
+    useLayoutEffect(() => { setMonitorDraft(null); }, [isOpen, generation]);
 
     // 常规与系统托盘关闭行为
     const [closeBehavior, setCloseBehavior] = useState('ask');
@@ -271,16 +344,8 @@ const SystemSettingsDialog = ({
     const loadOtherSettings = useCallback(async () => {
         const reqId = ++loadRequestIdRef.current;
         try {
-            const [monRes, closeRes] = await Promise.all([
-                api.getAppMonitorSettings(),
-                typeof api?.getWindowCloseSettings === 'function'
-                    ? api.getWindowCloseSettings()
-                    : Promise.resolve(null),
-            ]);
+            const closeRes = await api.getWindowCloseSettings?.();
             if (!isOpenRef.current || reqId !== loadRequestIdRef.current) return;
-            if (monRes.success && monRes.data) {
-                setMonitorMinutes(monRes.data.serverMonitorMinutes ?? 5);
-            }
             if (closeRes?.success && closeRes.data?.closeBehavior) {
                 setCloseBehavior(closeRes.data.closeBehavior);
             }
@@ -459,17 +524,13 @@ const SystemSettingsDialog = ({
 
     const handleSaveMonitor = async (e) => {
         e.preventDefault();
-        setSavingMonitor(true);
+        if (savingMonitor || !validMonitorMinutes(monitorMinutes)) return;
         try {
-            const res = await api.saveAppMonitorSettings(Number(monitorMinutes));
-            if (!res.success || !res.data) {
-                onNotify?.(res.message || '保存采集周期失败', 'error');
-                return;
-            }
-            setMonitorMinutes(res.data.serverMonitorMinutes);
+            if (!await monitor.save(monitorMinutes)) return;
+            setMonitorDraft(null);
             onNotify?.('服务器采集周期已保存');
-        } finally {
-            setSavingMonitor(false);
+        } catch (err) {
+            onNotify?.(err?.message || '保存采集周期失败', 'error');
         }
     };
 
@@ -1092,9 +1153,13 @@ const SystemSettingsDialog = ({
                                 <span className="text-[var(--text-secondary)]">服务器自动采集周期</span>
                                 <select
                                     className="gm-input w-full"
-                                    value={monitorMinutes}
-                                    onChange={e => setMonitorMinutes(Number(e.target.value))}
+                                    value={monitorMinutes ?? ''}
+                                    disabled={savingMonitor}
+                                    onChange={e => setMonitorDraft(Number(e.target.value))}
                                 >
+                                    {monitorMinutes == null && (
+                                        <option value="" disabled>{monitor?.schedule ? '读取失败，请重新选择周期' : '正在读取采集周期…'}</option>
+                                    )}
                                     {MONITOR_OPTIONS.map(opt => (
                                         <option key={opt.value} value={opt.value}>
                                             {opt.label}
@@ -1103,7 +1168,7 @@ const SystemSettingsDialog = ({
                                 </select>
                             </label>
                             <div className="flex justify-end">
-                                <button type="submit" className="gm-btn gm-btn-primary" disabled={savingMonitor}>
+                                <button type="submit" className="gm-btn gm-btn-primary" disabled={savingMonitor || !validMonitorMinutes(monitorMinutes)}>
                                     <Check size={14} />
                                     {savingMonitor ? '保存中...' : '保存采集设置'}
                                 </button>
