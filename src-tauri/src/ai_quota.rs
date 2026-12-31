@@ -511,9 +511,25 @@ fn redact_request_tokens(text: &str, tokens: &StoredOAuthTokens, history: &Token
         .into_iter()
         .flatten()
         .chain(&history.0)
-        .map(|s| s.trim().chars().collect::<Vec<char>>())
-        .filter(|s| s.len() >= 4)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let trimmed = s.trim();
+            let value = if trimmed.is_empty() { s.as_str() } else { trimmed };
+            value.chars().collect::<Vec<char>>()
+        })
         .collect();
+    // 遮蔽符与令牌字符不相交，避免文案自身或它与前后正文拼出敏感值。
+    let mut buffer = [0; 4];
+    let marker: &str = if secrets.iter().flatten().any(|&ch| REDACTED_TOKEN.contains(ch)) {
+        let used: HashSet<char> = secrets.iter().flatten().copied().collect();
+        ('█'..=char::MAX)
+            .chain('!'..'█')
+            .find(|ch| !used.contains(ch))
+            .map(|ch| ch.encode_utf8(&mut buffer))
+            .unwrap_or_default()
+    } else {
+        REDACTED_TOKEN
+    };
     let (long, short): (Vec<_>, Vec<_>) =
         secrets.iter().partition(|s| s.len() >= REDACT_MIN_FRAGMENT);
     let fragments: HashSet<&[char]> = long
@@ -539,8 +555,8 @@ fn redact_request_tokens(text: &str, tokens: &StoredOAuthTokens, history: &Token
             matched = REDACT_MIN_FRAGMENT;
         }
         if matched > 0 {
-            if i >= hidden_until && !out.ends_with(REDACTED_TOKEN) {
-                out.push_str(REDACTED_TOKEN);
+            if i >= hidden_until && !out.ends_with(marker) {
+                out.push_str(marker);
             }
             hidden_until = hidden_until.max(i + matched);
         }
