@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     Globe,
     Cloud,
@@ -360,27 +360,56 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
 
     // DNS 记录管理
     const dnsSession = useRef(null);
-    const openDnsManager = async (dom) => {
-        if (dnsApplying) return;
-        const session = Symbol();
-        dnsSession.current = session;
-        setDnsDomain(dom);
+    const [dnsListError, setDnsListError] = useState('');
+    useLayoutEffect(() => () => { dnsSession.current = null; }, []);
+
+    const loadDnsRecords = async (session, write = null) => {
+        // 写后刷新同步取代首次读取，即使后者尚未结束。
+        const read = Symbol();
+        session.read = read;
+        const ownsRead = () => dnsSession.current === session && session.read === read
+            && (!write || session.write === write);
+        setDnsLoading(true);
+        setDnsListError('');
         setDnsRecords([]);
+        let res;
+        try {
+            res = await api.listDomainDnsRecords(session.domain.id);
+        } catch {
+            // 读取中断与接口返回失败共用提示，不能将刷新失败当成写入失败。
+            res = null;
+        } finally {
+            if (ownsRead()) setDnsLoading(false);
+        }
+        if (!ownsRead()) return;
+        if (res?.success && Array.isArray(res.data)) {
+            setDnsRecords(res.data);
+            if (write) onNotify?.('DNS 变更已应用');
+        } else {
+            const message = write
+                ? 'DNS 变更已写入，但列表未更新，请重新打开 DNS 管理核对，不要重复提交'
+                : '加载 DNS 记录失败，请重新打开 DNS 管理';
+            setDnsListError(message);
+            onNotify?.(write ? message : res?.message || message, 'error');
+        }
+    };
+
+    const openDnsManager = (dom) => {
+        if (dnsSession.current?.write) return;
+        const session = { domain: { ...dom }, read: null, write: null };
+        dnsSession.current = session;
+        setDnsDomain(session.domain);
         setDnsEditingId(null);
         setDnsForm({ ...EMPTY_DNS_FORM, name: dom.name });
         setDnsPreview(null);
-        setDnsLoading(true);
-        try {
-            const res = await api.listDomainDnsRecords(dom.id);
-            if (dnsSession.current !== session) return;
-            if (res.success && Array.isArray(res.data)) {
-                setDnsRecords(res.data);
-            } else {
-                onNotify?.(res.message || '加载 DNS 记录失败', 'error');
-            }
-        } finally {
-            if (dnsSession.current === session) setDnsLoading(false);
-        }
+        void loadDnsRecords(session);
+    };
+
+    const closeDnsManager = () => {
+        const session = dnsSession.current;
+        if (!session || session.domain !== dnsDomain || session.write) return;
+        dnsSession.current = null;
+        setDnsDomain(null);
     };
 
     const priority = Number(dnsForm.priority);
@@ -432,7 +461,12 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
 
     const previewCurrent = dnsPreview && dnsPreview.domainId === dnsDomain?.id && dnsPreview.form === dnsForm;
     const handleApplyDnsPreview = async () => {
-        if (!previewCurrent || dnsApplying) return;
+        const session = dnsSession.current;
+        if (!previewCurrent || !session || session.domain !== dnsDomain || session.write) return;
+        // React 更新禁用状态前，同步占用写入权，直到写后刷新结束。
+        const write = Symbol();
+        session.write = write;
+        const ownsWrite = () => dnsSession.current === session && session.write === write;
         setDnsApplying(true);
         try {
             const res = await api.applyDomainDnsRecord(
@@ -441,20 +475,22 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                 dnsPreview.recordId,
                 dnsPreview.after,
             );
-            if (res.success) {
-                onNotify?.('DNS 变更已应用');
-                setDnsPreview(null);
-                setDnsEditingId(null);
-                setDnsForm({ ...EMPTY_DNS_FORM, name: dnsDomain.name });
-                const listRes = await api.listDomainDnsRecords(dnsDomain.id);
-                if (listRes.success && Array.isArray(listRes.data)) {
-                    setDnsRecords(listRes.data);
-                }
-            } else {
-                onNotify?.(res.message || 'DNS 变更失败', 'error');
+            if (!ownsWrite()) return;
+            if (!res?.success) {
+                onNotify?.(res?.message || 'DNS 变更失败', 'error');
+                return;
             }
+            setDnsPreview(null);
+            setDnsEditingId(null);
+            setDnsForm({ ...EMPTY_DNS_FORM, name: dnsDomain.name });
+            await loadDnsRecords(session, write);
+        } catch {
+            if (ownsWrite()) onNotify?.('DNS 变更结果未确认，请重新加载记录核对', 'error');
         } finally {
-            setDnsApplying(false);
+            if (ownsWrite()) {
+                session.write = null;
+                setDnsApplying(false);
+            }
         }
     };
 
@@ -1006,7 +1042,7 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                             <h3 className="text-[15px] font-semibold gm-text-1 font-mono">
                                 DNS 管理 · {dnsDomain.name}
                             </h3>
-                            <button type="button" disabled={dnsApplying} onClick={() => { dnsSession.current = null; setDnsDomain(null); }} className="gm-btn gm-btn-ghost p-1" aria-label="关闭">
+                            <button type="button" disabled={dnsApplying} onClick={closeDnsManager} className="gm-btn gm-btn-ghost p-1" aria-label="关闭">
                                 <X size={16} />
                             </button>
                         </div>
@@ -1163,6 +1199,8 @@ const DomainsView = ({ servers = [], fxRate = DEFAULT_USD_CNY_RATE, onNotify, on
                         {/* 现有记录表 */}
                         {dnsLoading ? (
                             <div className="py-8 text-center text-[13px] gm-text-3">正在读取 Cloudflare DNS 记录…</div>
+                        ) : dnsListError ? (
+                            <div role="alert" className="py-8 text-center text-[13px] gm-text-2">{dnsListError}</div>
                         ) : dnsRecords.length === 0 ? (
                             <div className="py-8 text-center text-[13px] gm-text-3">暂无 DNS 记录</div>
                         ) : (
