@@ -147,11 +147,53 @@ pub fn build_antigravity_patch_from_outcome(
 const ERR_ACCOUNT_CHANGED_DURING_PROBE: &str =
     "检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果";
 
+/// 先于账号校验写回继承授权：即使账号改邮箱或删除，也不能丢掉订阅已轮换的令牌。
+/// inherited 保存补齐邮箱、发出请求之前的原始订阅授权，不能从当前数据库反推。
+pub(crate) fn persist_antigravity_probe(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    inherited: Option<(i64, ai_quota::StoredOAuthTokens)>,
+    updated_tokens: &ai_quota::StoredOAuthTokens,
+    outcome: &ai_quota::CloudCodeProbeOutcome,
+) -> Result<Option<String>, String> {
+    let inherited_sub_id = if let Some((sub_id, start)) = inherited {
+        let saved = assets_db::save_ai_usage_result_if_token_unchanged(
+            conn,
+            sub_id,
+            "gemini",
+            &start,
+            updated_tokens,
+            outcome.usage.as_ref().map_err(String::as_str),
+        )?;
+        if saved.is_none() {
+            if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
+                return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
+            }
+            return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
+        }
+        Some(sub_id)
+    } else {
+        None
+    };
+    persist_antigravity_probe_if_consistent(
+        conn,
+        account_id,
+        expected_email,
+        inherited_sub_id,
+        updated_tokens,
+        outcome,
+    )
+}
+
+const WARN_INHERITED_AUTH_CHANGED: &str =
+    "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果";
+
 /// 在写回 Antigravity 探测结果前执行状态一致性校验：
 /// 1) 账号未被删除且邮箱未变更（防跨账号串号污染）；
 /// 2) 自有 OAuth 令牌未被断开（防静默复活）；
 /// 3) 继承自 AI 订阅的令牌不落入 account_probes.gemini_oauth_json，仅在源订阅仍连接时更新结果与订阅配额。
-pub(crate) fn persist_antigravity_probe_if_consistent(
+fn persist_antigravity_probe_if_consistent(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
@@ -178,10 +220,7 @@ pub(crate) fn persist_antigravity_probe_if_consistent(
                 sub_id,
                 expected_email,
             ) {
-                return Ok(Some(
-                    "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果"
-                        .to_string(),
-                ));
+                return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
             }
             None
         }
@@ -542,6 +581,7 @@ pub async fn probe_single_account(
     // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
         if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(account_before.email.clone());
             }
@@ -554,11 +594,11 @@ pub async fn probe_single_account(
             .await;
 
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            if let Some(skip_warn) = persist_antigravity_probe_if_consistent(
+            if let Some(skip_warn) = persist_antigravity_probe(
                 &conn,
                 account_id,
                 &account_before.email,
-                inherited_sub_id,
+                inherited,
                 &updated_tokens,
                 &outcome,
             )? {

@@ -5,7 +5,7 @@ use rand::RngCore;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -482,6 +482,93 @@ pub struct StoredOAuthTokens {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_gcp_tos: Option<bool>,
+}
+
+/// 仅在一次请求内保留历次轮换前的令牌，错误脱敏后即释放，不随结果返回。
+#[derive(Default)]
+struct TokenHistory(Vec<String>);
+
+impl TokenHistory {
+    fn replace(&mut self, current: &mut StoredOAuthTokens, updated: StoredOAuthTokens) {
+        let old = std::mem::replace(current, updated);
+        self.0.push(old.access_token);
+        self.0.extend(old.refresh_token);
+        self.0.extend(old.id_token);
+    }
+}
+
+const REDACTED_TOKEN: &str = "[令牌已隐藏]";
+/// 错误正文可能截断令牌或改写其中的分隔符，与令牌连续相同达到这么多字符即隐去。
+const REDACT_MIN_FRAGMENT: usize = 12;
+
+/// 把本次请求用过的全部令牌从错误文本中隐去，保留下来的令牌连续片段必短于 REDACT_MIN_FRAGMENT 个字符。
+fn redact_request_tokens(text: &str, tokens: &StoredOAuthTokens, history: &TokenHistory) -> String {
+    let secrets: Vec<Vec<char>> = [
+        Some(&tokens.access_token),
+        tokens.refresh_token.as_ref(),
+        tokens.id_token.as_ref(),
+    ]
+        .into_iter()
+        .flatten()
+        .chain(&history.0)
+        .map(|s| s.trim().chars().collect::<Vec<char>>())
+        .filter(|s| s.len() >= 4)
+        .collect();
+    let (long, short): (Vec<_>, Vec<_>) =
+        secrets.iter().partition(|s| s.len() >= REDACT_MIN_FRAGMENT);
+    let fragments: HashSet<&[char]> = long
+        .iter()
+        .flat_map(|s| s.windows(REDACT_MIN_FRAGMENT))
+        .collect();
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut hidden_until = 0;
+    for (i, ch) in chars.iter().enumerate() {
+        let rest = &chars[i..];
+        let mut matched = short
+            .iter()
+            .filter(|s| rest.starts_with(s.as_slice()))
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0);
+        if rest
+            .get(..REDACT_MIN_FRAGMENT)
+            .is_some_and(|window| fragments.contains(window))
+        {
+            matched = REDACT_MIN_FRAGMENT;
+        }
+        if matched > 0 {
+            if i >= hidden_until && !out.ends_with(REDACTED_TOKEN) {
+                out.push_str(REDACTED_TOKEN);
+            }
+            hidden_until = hidden_until.max(i + matched);
+        }
+        if i >= hidden_until {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
+const MAX_TOKEN_LIFETIME_SECS: i64 = 365 * 24 * 3600;
+
+/// expires_in 由服务商给出，过大的值直接相加会 panic，故先限制上限。
+fn token_expires_at(expires_in: i64) -> String {
+    let now = Utc::now();
+    chrono::Duration::try_seconds(expires_in.min(MAX_TOKEN_LIFETIME_SECS))
+        .and_then(|lifetime| now.checked_add_signed(lifetime))
+        .unwrap_or(now)
+        .to_rfc3339()
+}
+
+/// 授权范围不足是令牌自身的问题；Google 可能只给出通用的 PERMISSION_DENIED，此时靠错误文案识别。
+pub(crate) fn is_scope_insufficient(reason_code: Option<&str>, message: Option<&str>) -> bool {
+    reason_code.is_some_and(|r| r.trim().eq_ignore_ascii_case("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+        || message.is_some_and(|m| {
+            m.to_ascii_lowercase()
+                .contains("insufficient authentication scopes")
+        })
 }
 
 fn scope_meta(provider: &str) -> (&'static str, &'static str, &'static str) {
@@ -1525,7 +1612,7 @@ async fn complete_code_exchange(
         access_token,
         refresh_token,
         id_token,
-        token_expires_at: (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339(),
+        token_expires_at: token_expires_at(expires_in),
         account_id,
         email,
         plan,
@@ -3977,6 +4064,7 @@ async fn probe_gemini_cloud_code_inner(
     client: &reqwest::Client,
     p: &AiOAuthProvider,
     current: &mut StoredOAuthTokens,
+    history: &mut TokenHistory,
     checked_at: &str,
     run_preflight: bool,
     did_refresh: &mut bool,
@@ -4034,7 +4122,7 @@ async fn probe_gemini_cloud_code_inner(
             *did_refresh = true;
             match refresh_oauth_tokens(client, "gemini", p, current).await {
                 Ok(updated) => {
-                    *current = updated;
+                    history.replace(current, updated);
                     continue;
                 }
                 Err(e) => {
@@ -4251,7 +4339,7 @@ async fn probe_gemini_cloud_code_inner(
             *did_refresh = true;
             match refresh_oauth_tokens(client, "gemini", p, current).await {
                 Ok(updated) => {
-                    *current = updated;
+                    history.replace(current, updated);
                     continue;
                 }
                 Err(e) => {
@@ -4376,7 +4464,7 @@ async fn probe_gemini_cloud_code_inner(
             *did_refresh = true;
             match refresh_oauth_tokens(client, "gemini", p, current).await {
                 Ok(updated) => {
-                    *current = updated;
+                    history.replace(current, updated);
                     continue;
                 }
                 Err(e) => {
@@ -4569,7 +4657,7 @@ async fn probe_gemini_cloud_code_inner(
             *did_refresh = true;
             match refresh_oauth_tokens(client, "gemini", p, current).await {
                 Ok(updated) => {
-                    *current = updated;
+                    history.replace(current, updated);
                     pf = run_antigravity_inference_preflight(
                         client,
                         &current.access_token,
@@ -4685,10 +4773,11 @@ async fn fetch_gemini_cloud_code_usage(
     client: &reqwest::Client,
     p: &AiOAuthProvider,
     current: &mut StoredOAuthTokens,
+    history: &mut TokenHistory,
     checked_at: &str,
 ) -> Result<NormalizedUsage, String> {
     let mut did_refresh = false;
-    probe_gemini_cloud_code_inner(client, p, current, checked_at, false, &mut did_refresh)
+    probe_gemini_cloud_code_inner(client, p, current, history, checked_at, false, &mut did_refresh)
         .await
         .usage
 }
@@ -4696,6 +4785,30 @@ async fn fetch_gemini_cloud_code_usage(
 /// 公开的 Gemini / Antigravity 完整探针（支持强刷 Token 与可选 1-Token 推理验封预检）
 pub async fn fetch_gemini_cloud_code_with_options(
     tokens: StoredOAuthTokens,
+    gemini_override: Option<&GeminiOAuthOverride>,
+    force_refresh: bool,
+    run_preflight: bool,
+) -> (StoredOAuthTokens, CloudCodeProbeOutcome) {
+    let mut history = TokenHistory::default();
+    let (updated, mut outcome) = run_gemini_cloud_code_probe(
+        tokens,
+        &mut history,
+        gemini_override,
+        force_refresh,
+        run_preflight,
+    )
+    .await;
+    let redact = |text: String| redact_request_tokens(&text, &updated, &history);
+    outcome.usage = outcome.usage.map_err(redact);
+    outcome.health.reason_code = outcome.health.reason_code.map(redact);
+    outcome.health.message = outcome.health.message.map(redact);
+    outcome.health.action_url = outcome.health.action_url.map(redact);
+    (updated, outcome)
+}
+
+async fn run_gemini_cloud_code_probe(
+    tokens: StoredOAuthTokens,
+    history: &mut TokenHistory,
     gemini_override: Option<&GeminiOAuthOverride>,
     force_refresh: bool,
     run_preflight: bool,
@@ -4769,7 +4882,7 @@ pub async fn fetch_gemini_cloud_code_with_options(
         did_refresh = true;
         match refresh_oauth_tokens(&client, "gemini", &p, &current).await {
             Ok(updated) => {
-                current = updated;
+                history.replace(&mut current, updated);
             }
             Err(e) => {
                 return (
@@ -4793,6 +4906,7 @@ pub async fn fetch_gemini_cloud_code_with_options(
         &client,
         &p,
         &mut current,
+        history,
         &checked_at,
         run_preflight,
         &mut did_refresh,
@@ -4811,11 +4925,12 @@ pub async fn fetch_gemini_cloud_code_with_options(
         did_refresh = true;
         match refresh_oauth_tokens(&client, "gemini", &p, &current).await {
             Ok(updated) => {
-                current = updated;
+                history.replace(&mut current, updated);
                 outcome = probe_gemini_cloud_code_inner(
                     &client,
                     &p,
                     &mut current,
+                    history,
                     &checked_at,
                     run_preflight,
                     &mut did_refresh,
@@ -4917,7 +5032,7 @@ pub(crate) async fn refresh_oauth_tokens(
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .or_else(|| current.id_token.clone()),
-        token_expires_at: (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339(),
+        token_expires_at: token_expires_at(expires_in),
         account_id: current.account_id.clone(),
         email: email.or_else(|| current.email.clone()),
         plan: plan.or_else(|| current.plan.clone()),
@@ -4931,6 +5046,19 @@ pub(crate) async fn refresh_oauth_tokens(
 pub async fn fetch_provider_usage(
     provider_id: &str,
     tokens: StoredOAuthTokens,
+    gemini_override: Option<&GeminiOAuthOverride>,
+) -> (StoredOAuthTokens, Result<NormalizedUsage, String>) {
+    let mut history = TokenHistory::default();
+    let (updated, usage_res) =
+        run_provider_usage(provider_id, tokens, &mut history, gemini_override).await;
+    let usage_res = usage_res.map_err(|text| redact_request_tokens(&text, &updated, &history));
+    (updated, usage_res)
+}
+
+async fn run_provider_usage(
+    provider_id: &str,
+    tokens: StoredOAuthTokens,
+    history: &mut TokenHistory,
     gemini_override: Option<&GeminiOAuthOverride>,
 ) -> (StoredOAuthTokens, Result<NormalizedUsage, String>) {
     let p = match get_provider_with_override(provider_id, gemini_override) {
@@ -4953,14 +5081,14 @@ pub async fn fetch_provider_usage(
 
     if needs_refresh && current.refresh_token.is_some() {
         match refresh_oauth_tokens(&client, provider_id, &p, &current).await {
-            Ok(updated) => current = updated,
+            Ok(updated) => history.replace(&mut current, updated),
             Err(e) => return (current, Err(e)),
         }
     }
 
     let checked_at = Utc::now().to_rfc3339();
     let res = if provider_id == "gemini" {
-        fetch_gemini_cloud_code_usage(&client, &p, &mut current, &checked_at).await
+        fetch_gemini_cloud_code_usage(&client, &p, &mut current, history, &checked_at).await
     } else if provider_id == "grok" && p.monthly_usage_url.is_some() {
         let mut all_windows: Vec<QuotaWindow> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
@@ -4979,7 +5107,7 @@ pub async fn fetch_provider_usage(
                 Err((401, _)) if current.refresh_token.is_some() => {
                     match refresh_oauth_tokens(&client, provider_id, &p, &current).await {
                         Ok(updated) => {
-                            current = updated;
+                            history.replace(&mut current, updated);
                             send_usage_request(
                                 &client,
                                 provider_id,
@@ -5032,7 +5160,7 @@ pub async fn fetch_provider_usage(
             Err((401, _)) if current.refresh_token.is_some() => {
                 match refresh_oauth_tokens(&client, provider_id, &p, &current).await {
                     Ok(updated) => {
-                        current = updated;
+                        history.replace(&mut current, updated);
                         send_usage_request(
                             &client,
                             provider_id,

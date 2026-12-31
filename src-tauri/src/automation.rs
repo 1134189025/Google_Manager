@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 
 use crate::account_probe::{
-    AccountProbeInFlight, membership_patch, persist_antigravity_probe_if_consistent,
+    AccountProbeInFlight, membership_patch, persist_antigravity_probe,
     persist_colab_probe_if_consistent,
 };
 use crate::ai_quota;
@@ -2201,6 +2201,7 @@ async fn execute_probe_fast_oauth(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -2236,11 +2237,11 @@ async fn execute_probe_fast_oauth(
             let persist_res = {
                 let conn = db.0.lock().map_err(|e| e.to_string());
                 match conn {
-                    Ok(conn) => persist_antigravity_probe_if_consistent(
+                    Ok(conn) => persist_antigravity_probe(
                         &conn,
                         account_id,
                         email,
-                        inherited_sub_id,
+                        inherited,
                         &updated_tokens,
                         &outcome,
                     ),
@@ -2995,6 +2996,7 @@ async fn execute_full_probe(
 
     // ─── Step C1：已有 OAuth 先尝试纯 HTTP 直连快检 ───────────────
     if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+        let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
         if tokens.email.is_none() {
             tokens.email = Some(email.to_string());
         }
@@ -3030,11 +3032,11 @@ async fn execute_full_probe(
         let persist_res = {
             let conn = db.0.lock().map_err(|e| e.to_string());
             match conn {
-                Ok(conn) => persist_antigravity_probe_if_consistent(
+                Ok(conn) => persist_antigravity_probe(
                     &conn,
                     account_id,
                     email,
-                    inherited_sub_id,
+                    inherited,
                     &updated_tokens,
                     &outcome,
                 ),
@@ -5363,6 +5365,7 @@ async fn execute_protocol_probe(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, inherited_sub_id)) = gemini_tokens_opt {
+            let inherited = inherited_sub_id.map(|id| (id, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -5398,11 +5401,11 @@ async fn execute_protocol_probe(
             let persist_res = {
                 let conn = db.0.lock().map_err(|e| e.to_string());
                 match conn {
-                    Ok(conn) => persist_antigravity_probe_if_consistent(
+                    Ok(conn) => persist_antigravity_probe(
                         &conn,
                         account_id,
                         email,
-                        inherited_sub_id,
+                        inherited,
                         &updated_tokens,
                         &outcome,
                     ),
