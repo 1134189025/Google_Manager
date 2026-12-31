@@ -990,56 +990,63 @@ fn remove_backup_files(path: &Path) {
     }
 }
 
-/// 清理旧备份：启动例行备份、迁移前备份、安全轮换自动备份与其余保护性备份分开计数，
-/// 频繁启动或高频轮换不会把删除 / 恢复前 / 更新前 / 手动备份挤掉。
+/// 备份所属的保留分组及该组最多保留份数
+fn backup_retention_group(path: &Path) -> (&'static str, usize) {
+    if is_startup_backup(path) {
+        ("startup", KEEP_STARTUP_BACKUPS)
+    } else if is_migration_backup(path) {
+        ("before_migration", KEEP_MIGRATION_BACKUPS)
+    } else if is_security_rotate_backup(path) {
+        ("before_security_rotate", KEEP_SECURITY_ROTATE_BACKUPS)
+    } else {
+        ("others", KEEP_OTHER_BACKUPS)
+    }
+}
+
+/// 创建备份后清理旧备份：只处理 `created` 所属的分组，其他分组即使超出份数也不动，
+/// 因此启动流程不会删除手动 / 删除前 / 恢复前 / 更新前 / 安全轮换备份。
 ///
-/// `protected_name` 指定的备份即使超出份数也不删除；按文件名忽略大小写比较，
-/// 因为 Windows 上同一文件可能以不同大小写传入。
-fn cleanup_old_backups(dir: &Path, protected_name: Option<&str>) -> Result<(), String> {
-    let mut startup = Vec::new();
-    let mut migration = Vec::new();
-    let mut security_rotate = Vec::new();
-    let mut others = Vec::new();
+/// `created` 与 `restore_source`（正在恢复的源备份文件名）始终保留，该组可因此暂时超出份数：
+/// 系统时钟回拨后，刚创建的备份可能反而排在最旧。
+/// 按文件名忽略大小写比较，因为 Windows 上同一文件可能以不同大小写传入。
+fn cleanup_old_backups(
+    dir: &Path,
+    created: &Path,
+    restore_source: Option<&str>,
+) -> Result<(), String> {
+    let (created_group, keep) = backup_retention_group(created);
+    let created_name = created.file_name().and_then(|name| name.to_str());
+    let mut backups = Vec::new();
     for entry in fs::read_dir(dir)
         .map_err(|e| format!("读取备份目录失败: {}", e))?
         .filter_map(|entry| entry.ok())
     {
         let path = entry.path();
-        if !path.extension().map(|ext| ext == "db").unwrap_or(false) {
+        if !path.extension().map(|ext| ext == "db").unwrap_or(false)
+            || backup_retention_group(&path).0 != created_group
+        {
             continue;
         }
         let modified = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if is_startup_backup(&path) {
-            startup.push((modified, path));
-        } else if is_migration_backup(&path) {
-            migration.push((modified, path));
-        } else if is_security_rotate_backup(&path) {
-            security_rotate.push((modified, path));
-        } else {
-            others.push((modified, path));
-        }
+        backups.push((modified, path));
     }
 
-    for (mut group, keep) in [
-        (startup, KEEP_STARTUP_BACKUPS),
-        (migration, KEEP_MIGRATION_BACKUPS),
-        (security_rotate, KEEP_SECURITY_ROTATE_BACKUPS),
-        (others, KEEP_OTHER_BACKUPS),
-    ] {
-        // 先按修改时间降序，时间相同时按文件名（含毫秒+纳秒时间戳）降序稳定排序
-        group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, path) in group.into_iter().skip(keep) {
-            let is_protected = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .zip(protected_name)
-                .is_some_and(|(name, protected)| name.eq_ignore_ascii_case(protected));
-            if is_protected {
-                continue;
-            }
+    // 先按修改时间降序，时间相同时按文件名（含毫秒+纳秒时间戳）降序稳定排序
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in backups.into_iter().skip(keep) {
+        let is_protected = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                [created_name, restore_source]
+                    .into_iter()
+                    .flatten()
+                    .any(|protected| name.eq_ignore_ascii_case(protected))
+            });
+        if !is_protected {
             remove_backup_files(&path);
         }
     }
@@ -1051,11 +1058,11 @@ pub fn create_backup(conn: &Connection, reason: Option<&str>) -> Result<PathBuf,
     create_backup_protecting(conn, reason, None)
 }
 
-/// 创建备份，并保证随后的清理不会删除名为 `protected_name` 的备份
+/// 创建备份，并保证随后的清理不会删除名为 `restore_source` 的备份
 fn create_backup_protecting(
     conn: &Connection,
     reason: Option<&str>,
-    protected_name: Option<&str>,
+    restore_source: Option<&str>,
 ) -> Result<PathBuf, String> {
     match conn.path() {
         None => return Ok(PathBuf::from(":memory:backup_skipped")),
@@ -1067,7 +1074,7 @@ fn create_backup_protecting(
 
     let dir = backups_dir()?;
     let backup_path = write_backup_in(conn, &dir, reason)?;
-    cleanup_old_backups(&dir, protected_name)?;
+    cleanup_old_backups(&dir, &backup_path, restore_source)?;
     Ok(backup_path)
 }
 
@@ -1078,7 +1085,7 @@ fn create_backup_in(
     reason: Option<&str>,
 ) -> Result<PathBuf, String> {
     let backup_path = write_backup_in(conn, dir, reason)?;
-    cleanup_old_backups(dir, None)?;
+    cleanup_old_backups(dir, &backup_path, None)?;
     Ok(backup_path)
 }
 
@@ -2867,7 +2874,8 @@ mod tests {
             touch(&format!("data_s{}_startup_{}.db", i, i), 100 + i as u64);
         }
 
-        cleanup_old_backups(tmp.path(), None).unwrap();
+        let newest = format!("data_s{0}_startup_{0}.db", KEEP_STARTUP_BACKUPS + 4);
+        cleanup_old_backups(tmp.path(), &tmp.path().join(newest), None).unwrap();
 
         assert!(tmp.path().join("data_1_before_delete_all_1.db").exists());
         assert!(tmp.path().join("data_2_before_migration_2.db").exists());
