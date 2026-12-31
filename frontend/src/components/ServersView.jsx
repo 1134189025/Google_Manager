@@ -37,7 +37,7 @@ import {
     PageToolbar,
     SegmentedControl,
 } from './glass';
-import { confirmDialog } from '../utils/dialogs';
+import { confirmDialog, messageDialog } from '../utils/dialogs';
 import { renderInBody } from '../utils/portal';
 import { formatDbTimestamp } from '../utils/timeUtils';
 import {
@@ -126,6 +126,10 @@ export function parseHostKeyMismatch(message) {
         actual: parts.slice(2).join(':') || '',
     };
 }
+
+const REMOTE_FILE_EXISTS_PREFIX = 'REMOTE_FILE_EXISTS:';
+// 与 ssh_client.rs 的上传错误文案对应：需要用户核实或手动处理远端文件
+const UPLOAD_ATTENTION_PATTERN = /结果未确认|残留|\.gm-(backup|upload)-/;
 
 function joinRemotePath(base, name) {
     const cleanBase = !base || base === '/' ? '' : base.replace(/\/+$/, '');
@@ -241,6 +245,14 @@ const ServersView = ({
     const [sftpBusy, setSftpBusy] = useState(false);
     const [mkdirName, setMkdirName] = useState('');
     const [showMkdirInput, setShowMkdirInput] = useState(false);
+
+    // 目录请求开始即使旧请求失效，不等新路径渲染；关闭后重开同一目录也视为新面板。
+    const sftpRevision = useRef(0);
+    useEffect(() => () => { sftpRevision.current += 1; }, []);
+    const closeSftpBrowser = () => {
+        sftpRevision.current += 1;
+        setSftpServer(null);
+    };
 
     const serversRef = useRef([]);
     const mounted = useRef(false);
@@ -615,11 +627,14 @@ const ServersView = ({
 
     // ─── SFTP 操作 ────────────────────────────────────────────────
     const loadSftpDir = useCallback(
-        async (server, path = '.') => {
+        async (server, path = '.', { silent = false } = {}) => {
+            const revision = ++sftpRevision.current;
             setSftpLoading(true);
             try {
                 const res = await api.sftpListDir(server.id, path);
+                if (revision !== sftpRevision.current) return false;
                 if (!res.success || !res.data) {
+                    if (silent) return false;
                     const mismatch = parseHostKeyMismatch(res.message);
                     if (mismatch) {
                         setFpResetTarget({
@@ -638,7 +653,7 @@ const ServersView = ({
                 setSftpTruncated(Boolean(res.data.truncated));
                 return true;
             } finally {
-                setSftpLoading(false);
+                if (revision === sftpRevision.current) setSftpLoading(false);
             }
         },
         [onNotify],
@@ -646,6 +661,8 @@ const ServersView = ({
 
     const openSftpBrowser = async (server) => {
         setSftpServer(server);
+        setSftpPath('.');
+        setSftpPathInput('.');
         setSftpEntries([]);
         setShowMkdirInput(false);
         setMkdirName('');
@@ -674,22 +691,57 @@ const ServersView = ({
     };
 
     const handleSftpUpload = async () => {
-        if (!sftpServer) return;
+        if (!sftpServer || sftpLoading || sftpBusy) return;
+        const revision = sftpRevision.current;
+        const sourceServer = `${sftpServer.host}:${sftpServer.port}`;
         try {
             const localPath = await openFileDialog({
                 title: '选择要上传的本地文件',
                 multiple: false,
             });
-            if (!localPath || Array.isArray(localPath)) return;
+            if (!localPath || Array.isArray(localPath) || revision !== sftpRevision.current) return;
             const fileName = localPath.split(/[\\/]/).pop() || 'upload.bin';
             const remote = joinRemotePath(sftpPath, fileName);
             setSftpBusy(true);
-            const res = await api.sftpUploadFile(sftpServer.id, localPath, remote);
+            let res = await api.sftpUploadFile(sftpServer.id, localPath, remote, false);
+            if (!res.success && res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)) {
+                if (revision !== sftpRevision.current) {
+                    onNotify?.(`上传已停止：${sftpServer.host} 已存在同名文件 ${remote}`, 'error');
+                    return;
+                }
+                const ok = await confirmDialog(
+                    `确定要覆盖远端同名文件吗？\n服务器：${sourceServer}\n目标路径：${remote}\n\n` +
+                    '服务器支持原子替换时，直接覆盖，不另存备份。\n' +
+                    '不支持时，原件会保留为备份，占用远端空间。请核对后手动清理备份。',
+                    { title: '覆盖远端文件', okLabel: '覆盖', cancelLabel: '取消', kind: 'warning' },
+                );
+                if (!ok || revision !== sftpRevision.current) return;
+                res = await api.sftpUploadFile(sftpServer.id, localPath, remote, true);
+            }
             if (res.success) {
-                onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
-                await loadSftpDir(sftpServer, sftpPath);
+                if (res.backupPath) {
+                    await messageDialog(
+                        `服务器：${sourceServer}\n目标路径：${remote}\n已上传：${res.data} 字节\n\n` +
+                        `远端原件备份路径：\n${res.backupPath}\n\n备份占用远端空间，请核对后手动清理备份。`,
+                        { title: '上传成功，已保留原件备份', kind: 'info' },
+                    );
+                } else {
+                    onNotify?.(`已上传 ${fileName} (${formatBytes(res.data)})`);
+                }
             } else {
-                onNotify?.(res.message || '上传失败', 'error');
+                const message = res.message?.startsWith(REMOTE_FILE_EXISTS_PREFIX)
+                    ? res.message.slice(REMOTE_FILE_EXISTS_PREFIX.length)
+                    : res.message;
+                if (UPLOAD_ATTENTION_PATTERN.test(message || '')) {
+                    await messageDialog(`服务器：${sftpServer.host}:${sftpServer.port}\n${message}`, {
+                        title: '上传未正常完成', kind: 'error',
+                    });
+                } else {
+                    onNotify?.(message || '上传失败', 'error');
+                }
+            }
+            if (revision === sftpRevision.current) {
+                await loadSftpDir(sftpServer, sftpPath, { silent: !res.success });
             }
         } finally {
             setSftpBusy(false);
@@ -1597,7 +1649,7 @@ const ServersView = ({
                                 <button
                                     type="button"
                                     className="gm-btn gm-btn-ghost p-1"
-                                    onClick={() => setSftpServer(null)}
+                                    onClick={closeSftpBrowser}
                                 >
                                     <X size={16} />
                                 </button>

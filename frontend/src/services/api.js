@@ -953,10 +953,20 @@ const api = {
         }
     },
 
-    async sftpUploadFile(serverId, localPath, remotePath) {
+    async sftpUploadFile(serverId, localPath, remotePath, overwrite = false) {
         try {
-            const bytes = await adapter.sftpUploadFile(serverId, localPath, remotePath);
-            return { success: true, data: bytes };
+            const result = await adapter.sftpUploadFile(serverId, localPath, remotePath, overwrite);
+            const { bytes, backupPath } = typeof result === 'number' ? { bytes: result, backupPath: null } : result ?? {};
+            if (!Number.isSafeInteger(bytes) || bytes < 0 ||
+                (backupPath !== null && (typeof backupPath !== 'string' || !backupPath.trim()))) {
+                const backupHint = typeof backupPath === 'string' && backupPath.trim()
+                    ? `\n待核对的备份路径：${backupPath}` : '';
+                return {
+                    success: false,
+                    message: `上传结果未确认：返回信息异常，请核对远端目标文件和备份。\n目标路径：${remotePath}${backupHint}\n确认前请勿重试上传或删除文件。`,
+                };
+            }
+            return { success: true, data: bytes, backupPath };
         } catch (error) {
             console.error('Failed to upload via SFTP:', error);
             return { success: false, message: getErrorMessage(error) };
