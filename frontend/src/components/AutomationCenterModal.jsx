@@ -502,6 +502,7 @@ const AutomationCenterModal = ({
     selectedIds = [],
     filteredIds = [],
     allIds = [],
+    allScopeReady = true, // 为 false 时 allIds 只含已加载账号，不能作为「全部账号」
     accountsById = {},
     probesById = {},
     smsCodes = {},
@@ -913,8 +914,8 @@ const AutomationCenterModal = ({
     const baseTargetIds = useMemo(() => {
         if (scope === 'selected') return selectedIds.length > 0 ? selectedIds : [];
         if (scope === 'filtered') return filteredIds;
-        return allIds;
-    }, [scope, selectedIds, filteredIds, allIds]);
+        return allScopeReady ? allIds : [];
+    }, [scope, selectedIds, filteredIds, allIds, allScopeReady]);
 
     const effectiveTargetIds = useMemo(() => {
         if (lockedSingleAccountId != null) {
@@ -1656,14 +1657,20 @@ const AutomationCenterModal = ({
                                                     name="autoScope"
                                                     value="all"
                                                     checked={scope === 'all'}
+                                                    disabled={!allScopeReady}
                                                     onChange={() => {
                                                         markConfigEdited();
                                                         setScope('all');
                                                     }}
                                                 />
-                                                <span>全部账号 ({allIds.length} 个)</span>
+                                                <span>{allScopeReady ? `全部账号 (${allIds.length} 个)` : '全部账号（不可用）'}</span>
                                             </label>
                                         </div>
+                                        {!allScopeReady && (
+                                            <div className="text-[11px] text-amber-500">
+                                                完整账号列表加载失败，暂不能选择「全部账号」。请关闭后清空或重新搜索，再打开任务中心。
+                                            </div>
+                                        )}
                                         {scope === 'selected' && selectedIds.length === 0 && (
                                             <div className="text-[11px] text-amber-500">
                                                 当前已勾选账号列表为空，请重新勾选账号或切换到「当前筛选 / 全部账号」后再启动。

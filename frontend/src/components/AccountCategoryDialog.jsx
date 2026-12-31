@@ -10,7 +10,7 @@ import { CATEGORY_COLORS, getCategoryColorMeta } from '../utils/multiValueField'
 const AccountCategoryDialog = ({
     isOpen,
     categories = [],
-    categoryCounts = {},
+    categoryCounts = {}, // null 表示完整账号列表不可用，数量未知
     adHocTags = [],
     onCreateCategory,
     onUpdateCategory,
@@ -136,10 +136,12 @@ const AccountCategoryDialog = ({
     };
 
     const handleDelete = async (cat) => {
-        const count = categoryCounts[cat.name] || 0;
-        const msg = count > 0
-            ? `确定删除分类「${cat.name}」吗？该分类下 ${count} 个谷歌账号不会被删除，仅从该分类移出。`
-            : `确定删除分类「${cat.name}」吗？`;
+        const count = categoryCounts?.[cat.name] || 0;
+        const msg = !categoryCounts
+            ? `确定删除分类「${cat.name}」吗？完整账号列表加载失败，暂时无法统计该分类下的账号数量；账号不会被删除，仅从该分类移出。`
+            : count > 0
+                ? `确定删除分类「${cat.name}」吗？该分类下 ${count} 个谷歌账号不会被删除，仅从该分类移出。`
+                : `确定删除分类「${cat.name}」吗？`;
         const ok = await confirmDialog(msg, {
             title: '删除分类',
             kind: 'warning',
@@ -263,7 +265,7 @@ const AccountCategoryDialog = ({
                             <div className="space-y-1.5">
                                 {categories.map((cat) => {
                                     const meta = getCategoryColorMeta(cat.color);
-                                    const count = categoryCounts[cat.name] || 0;
+                                    const count = categoryCounts ? categoryCounts[cat.name] || 0 : '—';
                                     const isEditing = editingId === cat.id;
 
                                     if (isEditing) {

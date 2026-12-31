@@ -40,11 +40,20 @@ const EditModal = ({
     onBrowserStateChanged,
     onOpenRotateSecurity,
     isAutomating = false,
+    isSaving = false,
 }) => {
+    // 仅在新表单挂载时记录非受控字段的实际初值，避免后台刷新改变比较基准。
+    const initialFieldsRef = useRef(null);
+    const captureInitialFields = React.useCallback(form => {
+        initialFieldsRef.current = form && Object.fromEntries(
+            ['recovery', 'phone', 'smsUrl', 'regYear', 'country', 'remark'].map(name => [name, form.elements[name].value]),
+        );
+    }, []);
     const phoneRef = useRef(null);
     const smsUrlRef = useRef(null);
     const passwordRef = useRef(null);
     const secretRef = useRef(null);
+    const statusRef = useRef(null);
     const currentAccountId = account?.id ?? null;
     const currentEmail = account?.email ?? '';
     const mountedRef = useRef(true);
@@ -56,6 +65,7 @@ const EditModal = ({
         accountId: currentAccountId,
         password: account?.password ?? '',
         secret: String(account?.secret ?? '').replace(/\s/g, ''),
+        status: normalizeAccountStatus(account?.status),
     });
     if (activeAccountIdRef.current !== currentAccountId) {
         modalSessionRef.current += 1;
@@ -64,6 +74,7 @@ const EditModal = ({
             accountId: currentAccountId,
             password: account?.password ?? '',
             secret: String(account?.secret ?? '').replace(/\s/g, ''),
+            status: normalizeAccountStatus(account?.status),
         };
         if (browserBusyRef.current && browserBusyRef.current.accountId !== currentAccountId) {
             browserBusyRef.current = null;
@@ -79,7 +90,14 @@ const EditModal = ({
         baseEmail: currentEmail,
         value: currentEmail,
     }));
-    const [groupText, setGroupText] = useState(account?.groupName || '');
+    const latestGroup = (account?.groupName ?? '').replace(/\r\n?/g, '\n');
+    const [groupDraft, setGroupDraft] = useState({ accountId: currentAccountId, base: latestGroup, text: latestGroup, conflicted: false });
+    const { base: groupBase, text: groupText, conflicted } = groupDraft;
+    // 冲突出现后，主动清空或改回旧值仍是本地选择，不能视为干净表单。
+    const groupConflict = groupBase !== latestGroup && groupText !== latestGroup
+        && (conflicted || groupText !== groupBase);
+    const setGroupText = text => setGroupDraft(prev => ({ ...prev, text }));
+    const quickInputVersion = useRef(0);
     const [quickCatName, setQuickCatName] = useState('');
     const [quickCatError, setQuickCatError] = useState('');
     const [addingQuickCat, setAddingQuickCat] = useState(false);
@@ -91,12 +109,13 @@ const EditModal = ({
     const [browserBusyState, setBrowserBusyState] = useState(null);
     const [externalCredNotice, setExternalCredNotice] = useState('');
 
-    // 外部（例如后台自动化改密/换 2FA）更新了账号密码或 2FA 时：
+    // 外部（例如后台自动化改密/换 2FA、检测同步等级）更新了账号密码、2FA 或等级时：
     // 若用户尚未在输入框内改动该字段，自动同步为最新值；若已改动则明确提示避免静默覆盖
     useEffect(() => {
         if (!account?.id || initialCredentialsRef.current.accountId !== account.id) return;
         const latestPassword = account.password ?? '';
         const latestSecret = String(account.secret ?? '').replace(/\s/g, '');
+        const latestStatus = normalizeAccountStatus(account.status);
         const prev = initialCredentialsRef.current;
         const notices = [];
 
@@ -122,10 +141,19 @@ const EditModal = ({
                 notices.push('2FA 密钥已在外部更新，请核对后再保存');
             }
         }
+        if (latestStatus !== prev.status) {
+            if (statusRef.current && statusRef.current.value === prev.status) {
+                statusRef.current.value = latestStatus;
+                notices.push('账号状态已由外部/检测同步更新');
+            } else {
+                notices.push('账号状态已在外部更新，请核对后再保存');
+            }
+            prev.status = latestStatus;
+        }
         if (notices.length > 0) {
             setExternalCredNotice(notices.join('；'));
         }
-    }, [account?.id, account?.password, account?.secret]);
+    }, [account?.id, account?.password, account?.secret, account?.status]);
 
     useEffect(() => {
         setExternalCredNotice('');
@@ -176,12 +204,21 @@ const EditModal = ({
         });
     }, [account?.id, account?.email]);
 
-    useEffect(() => {
-        setGroupText(account?.groupName || '');
+    React.useLayoutEffect(() => {
         setQuickCatName('');
         setQuickCatError('');
+        setAddingQuickCat(false);
         setSmsError('');
-    }, [account?.id, account?.groupName]);
+    }, [currentAccountId]);
+
+    // 未编辑时跟随刷新；双方改到相同值时也推进基准，避免下次刷新把旧值当成草稿。
+    React.useLayoutEffect(() => {
+        if (groupDraft.accountId !== currentAccountId || (groupBase !== latestGroup && !groupConflict)) {
+            setGroupDraft({ accountId: currentAccountId, base: latestGroup, text: latestGroup, conflicted: false });
+        } else if (conflicted !== groupConflict) {
+            setGroupDraft(prev => ({ ...prev, conflicted: groupConflict }));
+        }
+    }, [currentAccountId, groupDraft.accountId, groupBase, latestGroup, groupConflict, conflicted]);
 
     const activeTags = useMemo(
         () => splitDelimitedGroupNames(groupText),
@@ -345,26 +382,31 @@ const EditModal = ({
         if (!trimmed || addingQuickCat || typeof onCreateCategory !== 'function') return;
         const targetAccountId = account.id;
         const targetSession = modalSessionRef.current;
+        const inputVersion = quickInputVersion.current;
         setQuickCatError('');
         setAddingQuickCat(true);
         try {
             const res = await onCreateCategory({ name: trimmed, color: 'blue' });
             if (!isActiveTarget(targetAccountId, targetSession)) return;
             if (res?.success && res.data?.name) {
-                const nextTags = hasTag(res.data.name) ? activeTags : [...activeTags, res.data.name];
-                setGroupText(joinMultiValueLines(nextTags));
-                setQuickCatName('');
-            } else {
+                const name = res.data.name;
+                setGroupDraft(prev => {
+                    const tags = splitDelimitedGroupNames(prev.text);
+                    if (tags.some(tag => tag.toLowerCase() === name.toLowerCase())) return prev;
+                    return { ...prev, text: prev.text ? `${prev.text}\n${name}` : name };
+                });
+                if (quickInputVersion.current === inputVersion) setQuickCatName('');
+            } else if (quickInputVersion.current === inputVersion) {
                 setQuickCatError(res?.message || '添加分类失败');
             }
         } catch (err) {
-            if (isActiveTarget(targetAccountId, targetSession)) {
+            if (isActiveTarget(targetAccountId, targetSession) && quickInputVersion.current === inputVersion) {
                 const message = err?.message || '添加分类失败';
                 setQuickCatError(message);
                 onNotify?.(message, 'error');
             }
         } finally {
-            if (mountedRef.current) {
+            if (isActiveTarget(targetAccountId, targetSession)) {
                 setAddingQuickCat(false);
             }
         }
@@ -388,6 +430,10 @@ const EditModal = ({
     };
 
     const handleSubmit = (event) => {
+        if (isSaving || groupConflict || addingQuickCat) {
+            event.preventDefault();
+            return;
+        }
         if (isAutomating) {
             event.preventDefault();
             onNotify?.('该账号正在执行浏览器自动化任务（含排队中），暂不可保存编辑', 'warning');
@@ -398,31 +444,29 @@ const EditModal = ({
             return;
         }
         const rawSmsInput = smsUrlRef.current?.value ?? '';
-        const normalizedSmsUrl = normalizeSmsUrlInput(rawSmsInput);
-
-        const parsed = extractPhoneAndSmsUrl(rawSmsInput);
-        const finalSmsUrl = normalizedSmsUrl || parsed.smsUrl;
-
-        if (rawSmsInput.trim() && !finalSmsUrl) {
-            setSmsError('接码地址必须是 https 链接');
-            event.preventDefault();
-            return;
-        }
-
-        if (parsed.phone && phoneRef.current) {
-            const currentPhone = phoneRef.current.value.trim();
-            if (!currentPhone || currentPhone !== parsed.phone) {
+        if (rawSmsInput !== initialFieldsRef.current?.smsUrl) {
+            const parsed = extractPhoneAndSmsUrl(rawSmsInput);
+            const finalSmsUrl = normalizeSmsUrlInput(rawSmsInput) || parsed.smsUrl;
+            if (rawSmsInput.trim() && !finalSmsUrl) {
+                setSmsError('接码地址必须是 https 链接');
+                event.preventDefault();
+                return;
+            }
+            if (parsed.phone && phoneRef.current && phoneRef.current.value.trim() !== parsed.phone) {
                 phoneRef.current.value = normalizePhoneNumber(parsed.phone) || parsed.phone;
             }
-        }
-        if (finalSmsUrl && smsUrlRef.current) {
-            smsUrlRef.current.value = finalSmsUrl;
+            if (finalSmsUrl && smsUrlRef.current) {
+                smsUrlRef.current.value = finalSmsUrl;
+            }
         }
         const currentPwdVal = passwordRef.current?.value ?? '';
         const currentSecretNormalized = String(secretRef.current?.value ?? '').replace(/\s/g, '');
         const meta = {
+            initialFields: initialFieldsRef.current,
             passwordDirty: currentPwdVal !== initialCredentialsRef.current.password,
             secretDirty: currentSecretNormalized !== initialCredentialsRef.current.secret,
+            statusDirty: Boolean(statusRef.current)
+                && statusRef.current.value !== initialCredentialsRef.current.status,
         };
         setSmsError('');
         onSubmit(event, meta);
@@ -436,7 +480,7 @@ const EditModal = ({
                     <button
                         type="button"
                         onClick={() => { if (!browserBusyRef.current && !browserBusyAction) onClose(); }}
-                        disabled={Boolean(browserBusyAction)}
+                        disabled={Boolean(browserBusyAction) || isSaving}
                         className="gm-icon-btn"
                         style={{ width: 30, height: 30 }}
                         aria-label="关闭"
@@ -445,7 +489,7 @@ const EditModal = ({
                         <X size={16} />
                     </button>
                 </div>
-                <form key={account.id} onSubmit={handleSubmit}>
+                <form key={account.id} ref={captureInitialFields} onSubmit={handleSubmit}>
                     <div className="gm-modal-body space-y-4">
                         {isAutomating && (
                             <div
@@ -528,6 +572,7 @@ const EditModal = ({
                             <div className="sm:col-span-2">
                                 <label htmlFor="gm-edit-status" className="block text-xs font-medium gm-text-2 mb-1">账号状态</label>
                                 <select
+                                    ref={statusRef}
                                     id="gm-edit-status"
                                     name="status"
                                     defaultValue={normalizeAccountStatus(account.status)}
@@ -576,6 +621,7 @@ const EditModal = ({
                                                 maxLength={40}
                                                 value={quickCatName}
                                                 onChange={(e) => {
+                                                    quickInputVersion.current += 1;
                                                     setQuickCatName(e.target.value);
                                                     if (quickCatError) setQuickCatError('');
                                                 }}
@@ -612,6 +658,24 @@ const EditModal = ({
                                     placeholder="每行一个分类或标签，支持点击上方快捷勾选"
                                     className={textareaClassName}
                                 />
+                                {groupConflict && (
+                                    <div className="mt-2 space-y-1 text-xs">
+                                        <p role="alert" style={{ color: 'var(--danger)' }}>分类已在其他地方更新，请选择要保存的版本。</p>
+                                        <p className="gm-text-2 whitespace-pre-wrap break-all max-h-24 overflow-auto">最新分类：{latestGroup || '（无分类）'}</p>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            <button
+                                                type="button"
+                                                className="gm-btn gm-btn-secondary gm-btn-sm"
+                                                onClick={() => setGroupDraft({ ...groupDraft, base: latestGroup, text: latestGroup })}
+                                            >使用最新分类</button>
+                                            <button
+                                                type="button"
+                                                className="gm-btn gm-btn-secondary gm-btn-sm"
+                                                onClick={() => setGroupDraft(prev => ({ ...prev, base: latestGroup }))}
+                                            >保留我的编辑</button>
+                                        </div>
+                                    </div>
+                                )}
                                 <p className="mt-1 text-[11px] gm-text-3">每行一个分类/标签，保存时自动去空、去重。</p>
                             </div>
                             <div>
@@ -638,7 +702,7 @@ const EditModal = ({
                                 </div>
                                 <button
                                     type="button"
-                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating}
+                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating || isSaving}
                                     onClick={() => {
                                         if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction || isAutomating) return;
                                         onClose?.();
@@ -722,7 +786,7 @@ const EditModal = ({
                         <button
                             type="button"
                             onClick={() => { if (!browserBusyRef.current && !browserBusyAction) onClose(); }}
-                            disabled={Boolean(browserBusyAction)}
+                            disabled={Boolean(browserBusyAction) || isSaving}
                             className="gm-btn gm-btn-secondary flex-1"
                             title={browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined}
                         >
@@ -730,13 +794,13 @@ const EditModal = ({
                         </button>
                         <button
                             type="submit"
-                            disabled={Boolean(browserBusyAction) || isAutomating}
+                            disabled={Boolean(browserBusyAction) || isAutomating || isSaving || groupConflict || addingQuickCat}
                             className="gm-btn gm-btn-primary flex-1"
                             title={isAutomating
                                 ? '该账号正在自动化任务队列中，暂不可保存编辑'
                                 : (browserBusyAction ? '浏览器操作进行中，请等待完成' : undefined)}
                         >
-                            确认保存
+                            {isSaving ? '保存中…' : '确认保存'}
                         </button>
                     </div>
                 </form>

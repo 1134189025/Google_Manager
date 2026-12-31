@@ -15,8 +15,14 @@ const LEGACY_HIDDEN_FIELDS = ['sold_status'];
  * 历史记录抽屉组件（统一 MosMos 暗黑极简浮层质感）
  */
 const HistoryDrawer = ({ isOpen, onClose, account }) => {
-    const [history, setHistory] = useState([]);
-    const [loading, setLoading] = useState(false);
+    const accountId = account?.id ?? null;
+    const [result, setResult] = useState(null); // { accountId, history, error }
+    const [reloadSeq, setReloadSeq] = useState(0);
+    // 切换账号后的首帧 effect 尚未执行，须按账号核对，不能直接展示旧结果
+    const loaded = result?.accountId === accountId ? result : null;
+    const loading = !loaded;
+    const history = loaded?.history ?? [];
+    const error = loaded?.error ?? '';
     const [expandedFields, setExpandedFields] = useState({});
 
     const fieldNames = {
@@ -40,25 +46,27 @@ const HistoryDrawer = ({ isOpen, onClose, account }) => {
     };
 
     useEffect(() => {
-        if (isOpen && account) {
-            loadHistory();
-            setExpandedFields(Object.fromEntries(Object.keys(fieldNames).map(field => [field, true])));
-        }
-    }, [isOpen, account]);
-
-    const loadHistory = async () => {
-        setLoading(true);
-        try {
-            const result = await api.getAccountHistory(account.id);
-            if (result.success) {
-                setHistory(result.data);
+        if (!isOpen || accountId === null) return undefined;
+        let active = true;
+        setExpandedFields(Object.fromEntries(Object.keys(fieldNames).map(field => [field, true])));
+        (async () => {
+            let next;
+            try {
+                const res = await api.getAccountHistory(accountId);
+                next = res?.success && Array.isArray(res.data)
+                    ? { accountId, history: res.data, error: '' }
+                    : { accountId, history: [], error: res?.message || '加载历史记录失败' };
+            } catch (err) {
+                console.error('加载历史记录失败:', err);
+                next = { accountId, history: [], error: err?.message || '加载历史记录失败' };
             }
-        } catch (err) {
-            console.error('加载历史记录失败:', err);
-        } finally {
-            setLoading(false);
-        }
-    };
+            if (active) setResult(next);
+        })();
+        return () => {
+            active = false;
+            setResult(null);
+        };
+    }, [isOpen, accountId, reloadSeq]);
 
     const toggleField = (field) => {
         setExpandedFields(prev => ({ ...prev, [field]: !prev[field] }));
@@ -137,6 +145,18 @@ const HistoryDrawer = ({ isOpen, onClose, account }) => {
                         <div className="flex flex-col items-center justify-center gap-2 py-20 muted">
                             <Loader2 size={20} className="animate-spin" />
                             <span className="text-xs">正在加载记录...</span>
+                        </div>
+                    ) : error ? (
+                        <div className="gm-empty" role="alert">
+                            <p className="font-medium text-sm mb-1" style={{ color: 'var(--danger)' }}>修改历史加载失败</p>
+                            <p className="text-xs gm-text-3 leading-relaxed break-all mb-3">{error}</p>
+                            <button
+                                type="button"
+                                onClick={() => setReloadSeq(seq => seq + 1)}
+                                className="gm-btn gm-btn-secondary gm-btn-sm"
+                            >
+                                重试
+                            </button>
                         </div>
                     ) : visibleCount === 0 ? (
                         <div className="gm-empty">
@@ -234,7 +254,7 @@ const HistoryDrawer = ({ isOpen, onClose, account }) => {
                     style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-light)' }}
                 >
                     <p className="text-xs text-center font-mono gm-text-3">
-                        共 {visibleCount} 条修改记录
+                        {loading ? '正在加载…' : error ? '加载失败' : `共 ${visibleCount} 条修改记录`}
                     </p>
                 </div>
             </div>

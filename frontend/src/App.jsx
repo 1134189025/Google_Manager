@@ -114,6 +114,8 @@ const AppShell = () => {
 
     const [view, setView] = useState('home');
     const [accounts, setAccounts] = useState([]);
+    // 库中全部未删除账号，与 accounts 同批读取；null 表示本次未能取得，不得用搜索结果代替。
+    const [fullAccounts, setFullAccounts] = useState(null);
     const [allKnownAccountsById, setAllKnownAccountsById] = useState({});
     const [search, setSearch] = useState('');
     const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -147,6 +149,9 @@ const AppShell = () => {
 
     // Modals state
     const [editingAccount, setEditingAccount] = useState(null);
+    const [savingEdit, setSavingEdit] = useState(false);
+    const savingEditRef = useRef(null);
+    const importDraftRef = useRef(false);
 
     // Undo state
     const [deletedAccounts, setDeletedAccounts] = useState([]);
@@ -433,6 +438,10 @@ const AppShell = () => {
     const writesRef = useRef(null);
     if (!writesRef.current) writesRef.current = { depth: 0, patches: new Map() };
     const fullRequestPendingRef = useRef(false);
+    const patchAccountRows = useCallback((updater) => {
+        setAccounts(updater);
+        setFullAccounts(prev => (prev ? updater(prev) : prev));
+    }, []);
     const requestAccounts = useCallback(async (searchValue, silent = false) => {
         if (!isCurrent()) return;
         const queue = writesRef.current;
@@ -448,10 +457,17 @@ const AppShell = () => {
         fullRequestPendingRef.current = true;
         setAccountsFailed(false);
         try {
-            const data = await readAccountsWithTimeout(api.getAccounts(searchValue));
+            const [data, full] = await Promise.all([
+                readAccountsWithTimeout(api.getAccounts(searchValue)),
+                searchValue ? readAccountsWithTimeout(api.getAccounts('')).catch(error => {
+                    console.error('加载完整账号列表失败:', error);
+                    return null;
+                }) : null,
+            ]);
             if (requestId !== latestLoadRequestIdRef.current) return;
             if (!Array.isArray(data)) throw new Error('账号列表格式错误');
             setAccounts(data);
+            setFullAccounts(searchValue ? (Array.isArray(full) ? full : null) : data);
             const byId = {};
             for (const acc of data) {
                 if (acc?.id != null) byId[acc.id] = acc;
@@ -531,7 +547,7 @@ const AppShell = () => {
             const patches = queue.patches;
             queue.patches = new Map();
             // 任务补丁可能仅携带部分字段，保留原行的读取来源。
-            setAccounts(prev => prev.map(acc => patches.has(acc.id) ? { ...acc, ...patches.get(acc.id) } : acc));
+            patchAccountRows(prev => prev.map(acc => patches.has(acc.id) ? { ...acc, ...patches.get(acc.id) } : acc));
             setAllKnownAccountsById(prev => {
                 const next = { ...prev };
                 for (const [id, patch] of patches) next[id] = { ...prev[id], ...patch };
@@ -544,7 +560,7 @@ const AppShell = () => {
         }
         refreshHomeSummary();
         if (queue.reload) requestAccounts(targetRef.current.targetSearch, true);
-    }, [isCurrent, bumpProbeVersion, refreshHomeSummary, requestAccounts]);
+    }, [isCurrent, bumpProbeVersion, refreshHomeSummary, requestAccounts, patchAccountRows]);
 
     const beginAccountBatch = useCallback(() => {
         if (!isCurrent()) return () => {};
@@ -588,7 +604,7 @@ const AppShell = () => {
             return;
         }
         const targetId = updatedAccount.id;
-        setAccounts((prev) => {
+        patchAccountRows((prev) => {
             if (!Array.isArray(prev)) return prev;
             const idx = prev.findIndex(acc => acc && acc.id === targetId);
             if (idx < 0) return prev;
@@ -605,7 +621,7 @@ const AppShell = () => {
         setEditingAccount((prev) => (
             prev && prev.id === targetId ? { ...prev, ...updatedAccount } : prev
         ));
-    }, [afterAccountWrite, isCurrent]);
+    }, [afterAccountWrite, isCurrent, patchAccountRows]);
 
     // 首页轮询运行中的浏览器，支撑「活跃浏览器」卡片与统计
     const { browserStatuses: homeBrowserStatuses, refresh: refreshHomeBrowserStatus } = useBrowserStatus({
@@ -844,6 +860,10 @@ const AppShell = () => {
             const key = String(event.key || '').toLowerCase();
             if ((event.ctrlKey || event.metaKey) && key === 'k') {
                 event.preventDefault();
+                if (importDraftRef.current) {
+                    showNotification('导入页还有未导入的内容，请先导入或清空后再搜索', 'warning');
+                    return;
+                }
                 triggerSearchAction();
                 return;
             }
@@ -858,7 +878,11 @@ const AppShell = () => {
         };
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [triggerSearchAction, triggerImportAction, triggerExportAction]);
+    }, [triggerSearchAction, triggerImportAction, triggerExportAction, showNotification]);
+
+    const handleImportDraftChange = useCallback((hasDraft) => {
+        importDraftRef.current = hasDraft;
+    }, []);
 
     // 首页点击活跃浏览器条目切回/打开浏览器
     const handleHomeOpenBrowser = useCallback(async (acc) => {
@@ -1135,7 +1159,7 @@ const AppShell = () => {
             if (!isCurrent()) return false;
             if (result.success) {
                 afterAccountWrite();
-                setAccounts(prev => prev.map(acc =>
+                patchAccountRows(prev => prev.map(acc =>
                     acc.id === id ? result.data : acc
                 ));
                 if (result.data && result.data.id != null) {
@@ -1165,7 +1189,7 @@ const AppShell = () => {
                     setDeletedAccounts([accountToDelete]);
                 }
                 afterAccountWrite();
-                setAccounts(prevAccounts => prevAccounts.filter(acc => acc.id !== id));
+                patchAccountRows(prevAccounts => prevAccounts.filter(acc => acc.id !== id));
                 setAllKnownAccountsById(prev => {
                     if (!(id in prev)) return prev;
                     const next = { ...prev };
@@ -1185,35 +1209,43 @@ const AppShell = () => {
 
     const handleUpdate = async (e, submitMeta = null) => {
         e.preventDefault();
-        if (!isCurrent() || !editingAccount) return;
+        if (!isCurrent() || !editingAccount || savingEditRef.current) return;
         if (globalAutomatingAccountIds.has(editingAccount.id)) {
             showNotification('该账号正在执行浏览器自动化任务，已阻止覆盖保存', 'warning');
             return;
         }
         const formData = new FormData(e.target);
-        const statusValue = formData.get('status');
+        const statusDirty = submitMeta ? Boolean(submitMeta.statusDirty) : true;
+        const statusValue = statusDirty ? formData.get('status') : null;
         const latestAccount = accounts.find(acc => acc.id === editingAccount.id)
             || allKnownAccountsById[editingAccount.id]
             || editingAccount;
         const passwordDirty = submitMeta ? Boolean(submitMeta.passwordDirty) : true;
         const secretDirty = submitMeta ? Boolean(submitMeta.secretDirty) : true;
         const updated = {
-            email: formData.get('email'),
             ...(passwordDirty ? { password: formData.get('password') } : {}),
-            recovery: formData.get('recovery'),
-            phone: normalizePhoneNumber(formData.get('phone') || '') || '',
             ...(secretDirty ? { secret: (formData.get('secret') || '').replace(/\s/g, '') } : {}),
-            smsUrl: normalizeSmsUrlInput(formData.get('smsUrl') || ''),
-            regYear: formData.get('regYear'),
-            country: formData.get('country'),
-            groupName: joinMultiValueLines(splitDelimitedGroupNames(formData.get('groupName') ?? latestAccount.groupName ?? '')),
-            remark: normalizeMultiValueValue('remark', formData.get('remark') ?? ''),
             ...(statusValue ? { status: statusValue } : {}),
         };
+        // 先比较表单原值，再规范化改动项。省略表示保留数据库现值，空串表示主动清空。
+        const patchField = (name, normalize) => {
+            const value = formData.get(name);
+            const original = submitMeta?.initialFields?.[name] ?? editingAccount[name] ?? '';
+            if (value === null || value === String(original).replace(/\r\n?/g, '\n')) return;
+            updated[name] = normalize ? normalize(value) : value;
+        };
+        for (const name of ['email', 'recovery', 'regYear', 'country']) patchField(name);
+        patchField('phone', value => normalizePhoneNumber(value) || '');
+        patchField('smsUrl', normalizeSmsUrlInput);
+        patchField('groupName', value => joinMultiValueLines(splitDelimitedGroupNames(value)));
+        patchField('remark', value => normalizeMultiValueValue('remark', value));
 
+        const saveToken = {};
+        savingEditRef.current = saveToken;
+        setSavingEdit(true);
         try {
             const prevEmail = String(latestAccount.email || '').trim().toLowerCase();
-            const nextEmail = String(updated.email || '').trim().toLowerCase();
+            const nextEmail = String(updated.email ?? prevEmail).trim().toLowerCase();
             const statusChanged = Boolean(updated.status && updated.status !== latestAccount.status);
             const result = await api.updateAccount(editingAccount.id, updated, editingAccount);
             if (!isCurrent()) return false;
@@ -1223,6 +1255,7 @@ const AppShell = () => {
                     bumpProbeVersion();
                 }
                 showNotification('账号信息已更新');
+                setEditingAccount(prev => (prev?.id === editingAccount.id ? null : prev));
             } else {
                 showNotification(result.message || '更新失败', 'error');
             }
@@ -1230,8 +1263,12 @@ const AppShell = () => {
             if (!isCurrent()) return false;
             console.error('更新失败:', error);
             showNotification('更新失败', 'error');
+        } finally {
+            if (savingEditRef.current === saveToken) {
+                savingEditRef.current = null;
+                setSavingEdit(false);
+            }
         }
-        setEditingAccount(null);
     };
 
     const handleImport = async (importedList) => {
@@ -1280,7 +1317,7 @@ const AppShell = () => {
             queue.patches.set(account.id, updated);
             if ('email' in patch) queue.probes = true;
         } else {
-            setAccounts(prev => prev.map(acc => acc.id === account.id ? updated : acc));
+            patchAccountRows(prev => prev.map(acc => acc.id === account.id ? updated : acc));
             setAllKnownAccountsById(prev => ({ ...prev, [account.id]: updated }));
             if ('email' in patch) bumpProbeVersion();
             showNotification(message);
@@ -1388,13 +1425,16 @@ const AppShell = () => {
         const successfulIds = results
             .filter(r => r.status === 'fulfilled' && r.value.success)
             .map(r => r.value.id);
+        const failedCount = results.length - successfulIds.length;
+        let canUndo = false;
 
         if (successfulIds.length > 0) {
             afterAccountWrite();
             const removed = new Set(successfulIds);
             const deletedItems = accountsToDelete.filter(acc => removed.has(acc.id));
+            canUndo = deletedItems.length > 0;
             setDeletedAccounts(deletedItems);
-            setAccounts(prevAccounts =>
+            patchAccountRows(prevAccounts =>
                 prevAccounts.filter(acc => !removed.has(acc.id))
             );
             setAllKnownAccountsById(prev => {
@@ -1404,12 +1444,18 @@ const AppShell = () => {
                 }
                 return next;
             });
-            setTimeout(() => isCurrent() && showNotification(`已删除 ${successfulIds.length} 个账号`, 'success', { allowUndo: deletedItems.length > 0 }), 0);
         }
 
-        const failedCount = results.length - successfulIds.length;
-        if (failedCount > 0) {
-            showNotification(`${failedCount} 个账号删除失败`, 'error');
+        if (failedCount === 0) {
+            showNotification(`已删除 ${successfulIds.length} 个账号`, 'success', { allowUndo: canUndo });
+        } else if (successfulIds.length > 0) {
+            showNotification(
+                `已删除 ${successfulIds.length} 个账号，${failedCount} 个删除失败，失败的账号仍保持选中`,
+                'warning',
+                { allowUndo: canUndo },
+            );
+        } else {
+            showNotification(`${failedCount} 个账号删除失败，仍保持选中`, 'error');
         }
 
         return { successfulIds, failedCount };
@@ -1557,7 +1603,7 @@ const AppShell = () => {
                         ) : view === 'terminal' ? null : view === 'list' ? (
                             <AccountListView
                                 accounts={filteredAccounts}
-                                allAccounts={accounts}
+                                allAccounts={fullAccounts}
                                 knownAccountsById={allKnownAccountsById}
                                 accountCategories={accountCategories}
                                 onCreateCategory={handleCreateAccountCategory}
@@ -1613,6 +1659,7 @@ const AppShell = () => {
                             <ImportView
                                 onImport={handleImport}
                                 onCancel={() => navigateToView('list')}
+                                onDraftChange={handleImportDraftChange}
                                 importing={importing}
                                 accountCategories={accountCategories}
                                 onCreateCategory={handleCreateAccountCategory}
@@ -1689,7 +1736,7 @@ const AppShell = () => {
                         style={notification.type === 'info' ? { color: 'var(--accent)' } : undefined}
                     />
                     <span className="text-[13px] font-medium">{notification.msg}</span>
-                    {notification.allowUndo && deletedAccounts.length > 0 && notification.type === 'success' && (
+                    {notification.allowUndo && deletedAccounts.length > 0 && (
                         <button type="button" onClick={undoDelete} className="gm-toast-action">
                             撤回
                         </button>
@@ -1705,6 +1752,7 @@ const AppShell = () => {
                 onCreateCategory={handleCreateAccountCategory}
                 onClose={() => setEditingAccount(null)}
                 onSubmit={handleUpdate}
+                isSaving={savingEdit}
                 onNotify={showNotification}
                 onBrowserStateChanged={handleBrowserStateChanged}
                 isAutomating={Boolean(editingAccount && globalAutomatingAccountIds.has(editingAccount.id))}
@@ -1781,9 +1829,12 @@ const AppShell = () => {
                     setHomeSummary(null);
                     setLoadedSearch(null);
                     setAccounts([]);
+                    setFullAccounts(null);
                     setAllKnownAccountsById({});
                     setDeletedAccounts([]);
                     setEditingAccount(null);
+                    savingEditRef.current = null;
+                    setSavingEdit(false);
                     setHomeAccountProbes({});
                     setProbeVersion(v => v + 1);
                     setAgentReloadVersion(v => v + 1);
