@@ -4491,9 +4491,28 @@ pub fn save_account_antigravity_result(
     get_probe_snapshot(conn, account_id, false)
 }
 
+fn stored_probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    // 仅旧库的 SQLite CURRENT_TIMESTAMP（可带小数秒）按 UTC 补时区，不改原文。
+    if value.as_bytes().get(10) == Some(&b' ') && value.get(19..).is_some_and(|tail| {
+        tail.is_empty() || tail.strip_prefix('.').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    }) {
+        return probe_instant(&format!("{}T{}Z", &value[..10], &value[11..]));
+    }
+    probe_instant(value)
+}
+
 fn probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    if !matches!(value.as_bytes().get(10), Some(b'T' | b't')) || !value.is_ascii() {
+        return Err("检测时间无效，已中止写入".into());
+    }
     let time = chrono::DateTime::parse_from_rfc3339(value)
         .map_err(|_| "检测时间无效，已中止写入")?;
+    // chrono 用第 59 秒加超额纳秒表示闰秒，SQLite 不支持这种秒值。
+    if time.timestamp_subsec_nanos() >= 1_000_000_000 {
+        return Err("检测时间秒值无效，已中止写入".into());
+    }
     // chrono 只保留纳秒；不能把被截断的不同时间当作同刻。
     if let Some((_, fraction)) = value.split_once('.') {
         if fraction.bytes().take_while(u8::is_ascii_digit).skip(9).any(|b| b != b'0') {
@@ -4520,7 +4539,7 @@ pub fn save_account_browser_login_status(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|_| "无法确认原登录状态")?;
     if let Some(at) = old_at.as_deref().filter(|s| !s.trim().is_empty()) {
-        let old = probe_instant(at)?;
+        let old = stored_probe_instant(at)?;
         if incoming < old || (incoming == old && old_status.as_deref() != Some(status)) {
             return Err("登录状态已过期或同刻冲突，已保留原记录".into());
         }
@@ -4751,7 +4770,7 @@ pub fn save_account_appeal_result(
     let incoming = probe_instant(&patch.appeal_checked_at)?;
     let mut latest = (incoming, patch.appeal_checked_at.as_str());
     if let Some(at) = previous.appeal_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
-        let old = probe_instant(at)?;
+        let old = stored_probe_instant(at)?;
         if old_rank == new_rank {
             let same = previous.appeal_outcome == patch.appeal_outcome
                 && previous.appeal_mode == patch.appeal_mode
@@ -4769,7 +4788,7 @@ pub fn save_account_appeal_result(
         return Err("原回执缺少检测时间，已保留原记录".into());
     }
     if let Some(at) = previous.last_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
-        let global = probe_instant(at)?;
+        let global = stored_probe_instant(at)?;
         if global >= latest.0 {
             latest = (global, at);
         }
