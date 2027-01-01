@@ -23,6 +23,7 @@ const PROBE_AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 /// 终端与 SFTP 由用户发起，登录可能要等手机确认
 const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_CHANNEL_TIMEOUT: Duration = Duration::from_secs(20);
+const INTERACTIVE_CHANNEL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 关闭通道与断开都要向会话任务的有界队列投递，任务卡住时投递本身也会一直等待
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -274,10 +275,46 @@ async fn disconnect_bounded(session: &Handle<TofuClientHandler>) {
     .await;
 }
 
+// russh 可能已把流交给后台任务；仅取消等待并不能保证它退出。
+// 只持有本次新连接的副本，初始化失败或被取消时同步中断底层读写。
+struct PendingSocket(Option<std::net::TcpStream>);
+
+impl PendingSocket {
+    fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for PendingSocket {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.0 {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+async fn open_channel_bounded<T>(
+    session: &Handle<TofuClientHandler>,
+    name: &str,
+    open: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let error = match tokio::time::timeout(INTERACTIVE_CHANNEL_TIMEOUT, open).await {
+        Ok(Ok(channel)) => return Ok(channel),
+        Ok(Err(error)) => error,
+        Err(_) => format!(
+            "打开{}通道超时：服务器已登录，但 {} 秒内未完成通道初始化",
+            name,
+            INTERACTIVE_CHANNEL_TIMEOUT.as_secs()
+        ),
+    };
+    disconnect_bounded(session).await;
+    Err(error)
+}
+
 async fn connect_and_authenticate(
     server: &ServerItem,
     auth_timeout: Duration,
-) -> Result<(Handle<TofuClientHandler>, Option<String>), String> {
+) -> Result<(Handle<TofuClientHandler>, Option<String>, PendingSocket), String> {
     let host_key_state = Arc::new(Mutex::new(HostKeyState {
         expected: server.host_fingerprint.clone(),
         newly_pinned: None,
@@ -301,13 +338,19 @@ async fn connect_and_authenticate(
         .map_err(|_| "无效的 SSH 端口".to_string())?;
     let addr = (server.host.as_str(), port);
 
-    let connect_res = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client::connect(Arc::new(config), addr, handler),
-    )
+    let connect_res = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let socket = tokio::net::TcpStream::connect(addr).await?.into_std()?;
+        if config.nodelay {
+            let _ = socket.set_nodelay(true);
+        }
+        let pending = PendingSocket(Some(socket.try_clone()?));
+        let stream = tokio::net::TcpStream::from_std(socket)?;
+        let handle = client::connect_stream(Arc::new(config), stream, handler).await?;
+        Ok::<_, russh::Error>((handle, pending))
+    })
     .await;
 
-    let mut session = match connect_res {
+    let (mut session, pending) = match connect_res {
         Ok(Ok(handle)) => handle,
         Ok(Err(err)) => {
             if let Some(mismatch) = host_key_state
@@ -381,7 +424,7 @@ async fn connect_and_authenticate(
         .unwrap_or_else(|e| e.into_inner())
         .newly_pinned
         .take();
-    Ok((session, pinned))
+    Ok((session, pinned, pending))
 }
 
 async fn exec_remote_script(
@@ -919,7 +962,8 @@ pub fn parse_services_output(raw: &str) -> ServerServicesSnapshot {
 pub async fn probe_server_remote(
     server: &ServerItem,
 ) -> Result<(ServerProbeUpdate, Option<String>), String> {
-    let (session, newly_pinned) = connect_and_authenticate(server, PROBE_AUTH_TIMEOUT).await?;
+    // 探测连接不复用，保留守卫直至两次采集和有界断开结束。
+    let (session, newly_pinned, _pending) = connect_and_authenticate(server, PROBE_AUTH_TIMEOUT).await?;
     let probe_res = exec_remote_script(&session, PROBE_SCRIPT).await;
     let metrics = match probe_res {
         Ok(raw) => parse_probe_output(&raw),
@@ -1005,22 +1049,27 @@ impl SshSessionManager {
         rows: u32,
     ) -> Result<(SshSessionInfo, Option<String>), String> {
         let lifetime = Arc::clone(&self.terminal_lifetime);
-        let (handle, newly_pinned) = connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("打开终端通道失败: {}", e))?;
+        let (handle, newly_pinned, pending) =
+            connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
+        let mut channel = open_channel_bounded(&handle, "终端", async {
+            let channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("打开终端通道失败: {}", e))?;
 
-        let cols = cols.clamp(20, 500);
-        let rows = rows.clamp(5, 200);
-        channel
-            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
-            .await
-            .map_err(|e| format!("请求 PTY 失败: {}", e))?;
-        channel
-            .request_shell(false)
-            .await
-            .map_err(|e| format!("启动远程 Shell 失败: {}", e))?;
+            let cols = cols.clamp(20, 500);
+            let rows = rows.clamp(5, 200);
+            channel
+                .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+                .await
+                .map_err(|e| format!("请求 PTY 失败: {}", e))?;
+            channel
+                .request_shell(false)
+                .await
+                .map_err(|e| format!("启动远程 Shell 失败: {}", e))?;
+            Ok(channel)
+        })
+        .await?;
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let info = SshSessionInfo {
@@ -1040,6 +1089,7 @@ impl SshSessionManager {
             },
         );
 
+        pending.disarm();
         let sessions_ref = Arc::clone(&self.sessions);
         let sid = session_id.clone();
         tauri::async_runtime::spawn(async move {
@@ -1215,18 +1265,22 @@ pub fn validate_remote_path(path: &str) -> Result<String, String> {
 async fn open_sftp(
     server: &ServerItem,
 ) -> Result<(Handle<TofuClientHandler>, SftpSession, Option<String>), String> {
-    let (handle, pinned) = connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开 SFTP 通道失败: {}", e))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| format!("请求 SFTP 子系统失败: {}", e))?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| format!("初始化 SFTP 会话失败: {}", e))?;
+    let (handle, pinned, pending) = connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
+    let sftp = open_channel_bounded(&handle, " SFTP ", async {
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开 SFTP 通道失败: {}", e))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("请求 SFTP 子系统失败: {}", e))?;
+        SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| format!("初始化 SFTP 会话失败: {}", e))
+    })
+    .await?;
+    pending.disarm();
     Ok((handle, sftp, pinned))
 }
 
