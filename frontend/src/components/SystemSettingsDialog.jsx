@@ -90,32 +90,43 @@ function clampInt(raw, min, max) {
 
 const validMonitorMinutes = minutes => MONITOR_OPTIONS.some(option => option.value === minutes);
 
-// 弹窗、服务器页与后台采集共享已确认的周期；active 变为真时重试失败的读取。
-export function useMonitorSettings(active, isCurrent) {
+const MONITOR_RETRY_SECONDS = [5, 15, 30, 60];
+
+// 弹窗、服务器页与后台采集共享已确认的周期；active 变为真时立即重读未确认的周期。
+export function useMonitorSettings(active, isCurrent, onReadFailed) {
     const [schedule, setSchedule] = useState(null);
     const [saving, setSaving] = useState(false);
     const current = useRef(null);
     const pendingSave = useRef(null);
+    const reread = useRef(null);
+    const readFailedRef = useRef(onReadFailed);
+    readFailedRef.current = onReadFailed;
 
-    const apply = useCallback(minutes => {
+    // readFailed 区分读取失败与保存后读回不符的主动暂停，后者不能被自动重试恢复。
+    const apply = useCallback((minutes, readFailed = false) => {
         // 同值保存也换代，立即阻止旧批次继续出队，不等待 React 提交。
-        const next = { minutes, isActive: () => isCurrent() && current.current === next };
+        const next = { minutes, readFailed, isActive: () => isCurrent() && current.current === next };
         current.current = next;
         setSchedule(next);
     }, [isCurrent]);
 
     useLayoutEffect(() => {
+        let cancelled = false;
+        let readId = 0;
+        let failures = 0;
+        let timer;
         current.current = null;
         setSchedule(null);
-    }, [isCurrent]);
-
-    useLayoutEffect(() => {
-        let cancelled = false;
-        const before = current.current;
-        const load = async () => {
+        const load = async (manual = false) => {
+            clearTimeout(timer);
+            const id = ++readId;
+            const before = current.current;
+            const stale = () => cancelled || id !== readId || !isCurrent() || current.current !== before;
             // 关闭后马上重开，先等已提交的写入结束。
             if (pendingSave.current) await pendingSave.current;
-            if (cancelled || !isCurrent() || current.current !== before) return;
+            if (stale()) return;
+            const paused = before && !before.readFailed;
+            if (paused && !(manual && before.minutes === null)) return;
             let minutes = null;
             try {
                 const res = await api.getAppMonitorSettings();
@@ -123,13 +134,28 @@ export function useMonitorSettings(active, isCurrent) {
             } catch {
                 // 未确认周期时保持手动模式，允许用户明确选择并保存。
             }
-            if (!cancelled && isCurrent() && current.current === before) {
-                apply(validMonitorMinutes(minutes) ? minutes : null);
+            if (stale()) return;
+            if (validMonitorMinutes(minutes)) {
+                failures = 0;
+                apply(minutes);
+                return;
             }
+            if (paused) return;
+            if (!before) apply(null, true);
+            timer = setTimeout(load, MONITOR_RETRY_SECONDS[Math.min(failures, MONITOR_RETRY_SECONDS.length - 1)] * 1000);
+            if (failures++ === 0) readFailedRef.current?.();
         };
-        if (!before || (active && before.minutes === null)) void load();
-        return () => { cancelled = true; };
-    }, [active, apply, isCurrent]);
+        reread.current = () => load(true);
+        void load();
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [apply, isCurrent]);
+
+    useEffect(() => {
+        if (active && current.current?.minutes === null) void reread.current();
+    }, [active]);
 
     const save = async minutes => {
         if (pendingSave.current || !isCurrent() || !validMonitorMinutes(minutes)) return false;

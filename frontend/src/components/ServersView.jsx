@@ -184,8 +184,9 @@ const looksLikePublicSshKey = (text) => {
     return /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-|sk-ssh-)/i.test(trimmed);
 };
 
+// autoQueue 是本轮自动采集的待补名单，跨暂停保留；manualDone 仅在手动「全部探测」期间存在。
 export const createProbeLocks = () => ({
-    running: new Set(), editing: new Set(), batch: false, autoQueue: null,
+    running: new Set(), editing: new Set(), batch: false, autoQueue: null, manualDone: null,
 });
 
 // 只合并探测输出，不用整个返回快照覆盖编辑、暂停或指纹设置。
@@ -338,6 +339,7 @@ const ServersView = ({
         async (server, { batch = null } = {}) => {
             if (!mounted.current || probeLocks.running.has(server.id)) return;
             probeLocks.autoQueue?.delete(server.id);
+            probeLocks.manualDone?.add(server.id);
             probeLocks.running.add(server.id);
             probeLocks.publish?.();
             try {
@@ -388,6 +390,7 @@ const ServersView = ({
             const targets = serversRef.current;
             if (!targets.length) return;
             probeLocks.batch = true;
+            probeLocks.manualDone = new Set();
             probeLocks.publish?.();
             try {
                 // 两个工作协程共享游标。
@@ -408,7 +411,9 @@ const ServersView = ({
                 }
             } finally {
                 probeLocks.batch = false;
+                probeLocks.manualDone = null;
                 probeLocks.publish?.();
+                probeLocks.onIdle?.();
                 onOverviewChanged?.();
             }
         },

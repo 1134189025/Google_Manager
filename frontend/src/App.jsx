@@ -279,7 +279,11 @@ const AppShell = () => {
     const [browserSettingsDialog, setBrowserSettingsDialog] = useState({ isOpen: false, firstRun: false });
     const [browserStatusVersion, setBrowserStatusVersion] = useState(0);
     const [systemSettingsDialog, setSystemSettingsDialog] = useState({ isOpen: false, tab: 'ai' });
-    const monitor = useMonitorSettings(view === 'servers' || systemSettingsDialog.isOpen, isCurrent);
+    const monitor = useMonitorSettings(
+        view === 'servers' || systemSettingsDialog.isOpen,
+        isCurrent,
+        () => showNotification('读取服务器采集周期失败，自动采集暂未运行，稍后会自动重试', 'warning'),
+    );
     // 切页不释放已发出的探测占位，恢复数据库后不复用旧节点 ID。
     const probeLocks = useMemo(createProbeLocks, [generation]);
     const serversRequestRef = useRef(0);

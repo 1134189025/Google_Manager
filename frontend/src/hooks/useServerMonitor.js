@@ -2,9 +2,10 @@ import { useEffect, useRef } from 'react';
 import api from '../services/api';
 import { isWindowVisible, subscribeVisibility } from './windowVisibility';
 
-// 返回 false 表示本轮一台都没采到，窗口恢复可见时可以立即补采。
-async function runBatch({ minutes, probeLocks, canContinue, onSettled }) {
-    if (probeLocks.batch) return true;
+const REFUSED_RETRY_MS = 5000;
+
+// 返回 true 表示本轮待补名单已清空；false 表示中断，未探测的仍留在 probeLocks.autoQueue。
+async function runBatch({ minutes, probeLocks, skip, canContinue, onSettled }) {
     probeLocks.batch = true;
     probeLocks.publish?.();
     let probed = false;
@@ -14,37 +15,38 @@ async function runBatch({ minutes, probeLocks, canContinue, onSettled }) {
         const list = await api.getServers();
         if (!list.success || !canContinue()) return false;
         const source = list.data;
-        const targets = source.filter(row => row.collectEnabled);
-        if (!targets.length) return true;
-        // 本批次的候选只减不增；暂停后即使马上恢复，也等下个周期。
+        const enabled = source.filter(row => row.collectEnabled);
+        // 名单在一轮内只减不增；停用后即使马上恢复，也等下个周期。
+        const previous = probeLocks.autoQueue;
+        const targets = enabled.filter(row => (previous ? previous.has(row.id) : !skip?.has(row.id)));
         const queue = new Set(targets.map(row => row.id));
         probeLocks.autoQueue = queue;
 
         const probe = async target => {
+            let res;
             probeLocks.running.add(target.id);
             probeLocks.publish?.();
             try {
-                const res = await api.probeServer(target.id, source, minutes);
+                res = await api.probeServer(target.id, source, minutes);
                 if (res.success && res.data) {
                     probed = true;
                     probeLocks.applyProbe?.(res.data);
-                    return;
-                }
-                if (res.message?.startsWith('HOST_KEY_CHANGED:')) {
+                } else if (res.message?.startsWith('HOST_KEY_CHANGED:')) {
                     // 指纹失配已写入节点状态，但按协议不返回快照；整批只补读一次。
                     probed = reload = true;
-                    return;
                 }
             } finally {
                 probeLocks.running.delete(target.id);
                 probeLocks.publish?.();
             }
-            if (!canContinue()) return;
-            // 单台被删除、停用或更换主机时只跳过它；其余拒绝原因丢弃剩余队列。
-            const latest = await api.getServers();
-            const row = latest.success && latest.data.find(item => item.id === target.id);
-            if (!latest.success || (row && row.collectEnabled
-                && row.host === target.host && row.port === target.port)) stopped = true;
+            // 报错只影响这一台；空结果才是后端拒绝自动采集。
+            if (!res.success || res.data) return;
+            if (canContinue()) {
+                const latest = await api.getServers();
+                if (latest.success && !latest.data.some(row => row.id === target.id && row.collectEnabled)) return;
+            }
+            queue.add(target.id);
+            stopped = true;
         };
 
         let cursor = 0;
@@ -58,9 +60,8 @@ async function runBatch({ minutes, probeLocks, canContinue, onSettled }) {
         };
         await Promise.allSettled([worker(), worker()]);
         if (reload) await probeLocks.reload?.();
-        return probed;
+        return queue.size === 0;
     } finally {
-        probeLocks.autoQueue = null;
         probeLocks.batch = false;
         probeLocks.publish?.();
         if (probed) onSettled();
@@ -79,39 +80,57 @@ export default function useServerMonitor({ schedule, probeLocks, onSettled }) {
         let visibility = 0;
         let timer;
         let dueAt = Date.now() + period;
-        const arm = () => {
+        let unfinished = false;
+        let skip = null;
+
+        const arm = (delay = period) => {
             clearTimeout(timer);
-            // 系统时钟回拨时，等待也不超过一个周期。
-            timer = setTimeout(tick, Math.min(period, Math.max(0, dueAt - Date.now())));
+            const now = Date.now();
+            // 系统时钟回拨时，到期时间不能被推远。
+            dueAt = Math.min(dueAt, now + period);
+            timer = setTimeout(tick, Math.max(0, Math.min(delay, dueAt - now)));
         };
-        const tick = async () => {
-            // 隐藏期间保留到期时间且不再续排，恢复可见时只补一次。
-            if (!isWindowVisible()) return;
-            dueAt = Date.now() + period;
-            arm();
+        const run = async () => {
             const startedAt = visibility;
             const canContinue = () => active && schedule.isActive()
                 && startedAt === visibility && isWindowVisible();
-            if (!canContinue()) return;
-            const done = await runBatch({
+            unfinished = !await runBatch({
                 minutes: schedule.minutes,
                 probeLocks,
+                skip,
                 canContinue,
                 onSettled: () => settledRef.current?.(),
             }).catch(() => false);
-            if (done || !active) return;
-            dueAt = Date.now();
-            // 等待期间窗口可能已经隐藏又恢复，不会再有可见通知。
-            if (startedAt !== visibility && isWindowVisible()) arm();
+            // 条件未变却没做完，是读取失败或后端拒绝，须隔一会儿再试以免空转。
+            if (unfinished && canContinue()) arm(REFUSED_RETRY_MS);
+            else probeLocks.onIdle?.();
         };
+        const tick = () => {
+            // 隐藏期间不续排，恢复可见时再判断是续采还是整轮重来。
+            if (!active || !schedule.isActive() || !isWindowVisible()) return;
+            const manual = probeLocks.manualDone;
+            // 自动批次未结束时不能换名单，由 onIdle 再次进入。
+            if (probeLocks.batch && !manual) return;
+            if (Date.now() >= dueAt) {
+                dueAt = Date.now() + period;
+                unfinished = true;
+                probeLocks.autoQueue = null;
+                // 手动批次会继续往同一集合里添加，等它结束后只补剩下的。
+                skip = manual;
+            }
+            arm();
+            if (unfinished && !manual) void run();
+        };
+        probeLocks.onIdle = tick;
         // WebView2 在最小化、隐藏到托盘后仍可能报告文档可见。
         const unsubscribe = subscribeVisibility(visible => {
             visibility++;
-            if (visible) arm();
+            if (visible) arm(0);
         });
         arm();
         return () => {
             active = false;
+            probeLocks.onIdle = null;
             clearTimeout(timer);
             unsubscribe();
         };
