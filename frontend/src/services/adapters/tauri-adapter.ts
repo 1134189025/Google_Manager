@@ -120,6 +120,7 @@ const accountCommands = new Set([
   'open_browser_profile_dir', 'clear_browser_cache', 'reset_browser_profiles', 'delete_browser_profiles',
   'probe_account', 'probe_account_flow', 'submit_antigravity_appeal',
   'import_account_cookies', 'sync_firefox_profile_cookies', 'verify_account_cookie_session', 'clear_account_cookies',
+  'apply_agent_proposal', 'reject_agent_proposal',
 ]);
 
 export class TauriAdapter implements ApiAdapter {

@@ -167,6 +167,7 @@ const AppShell = () => {
     const [paymentCardsCache, setPaymentCardsCache] = useState([]);
     const [serversCache, setServersCache] = useState([]);
     const [terminalMounted, setTerminalMounted] = useState(false);
+    const [agentMounted, setAgentMounted] = useState(false);
     const [pendingTerminalTarget, setPendingTerminalTarget] = useState(null);
     const terminalTargetSeqRef = useRef(0);
     const [agentSettingsVersion, setAgentSettingsVersion] = useState(0);
@@ -429,6 +430,9 @@ const AppShell = () => {
         if (view === 'domains' || view === 'servers' || view === 'terminal') refreshServersCache();
         if (view === 'terminal') {
             setTerminalMounted(true);
+        }
+        if (view === 'agent') {
+            setAgentMounted(true);
         }
     }, [view, isCurrent, refreshServersCache]);
 
@@ -1598,15 +1602,7 @@ const AppShell = () => {
                                 onOpenTerminal={handleOpenTerminalForServer}
                                 onOpenSystemSettings={(tab = 'monitor') => setSystemSettingsDialog({ isOpen: true, tab })}
                             />
-                        ) : view === 'agent' ? (
-                            <AgentView
-                                onNotify={showNotification}
-                                onOpenSystemSettings={(tab = 'ai') => setSystemSettingsDialog({ isOpen: true, tab })}
-                                onOverviewChanged={handleAgentDataChanged}
-                                settingsVersion={agentSettingsVersion}
-                                reloadVersion={agentReloadVersion}
-                            />
-                        ) : view === 'terminal' ? null : view === 'list' ? (
+                        ) : view === 'agent' || view === 'terminal' ? null : view === 'list' ? (
                             <AccountListView
                                 accounts={filteredAccounts}
                                 allAccounts={fullAccounts}
@@ -1679,6 +1675,20 @@ const AppShell = () => {
                         )}
 
                         </React.Fragment>
+                        {/* 持久挂载助手，切换左侧视图不中断生成；contents 保持工具栏相对滚动容器吸顶 */}
+                        {(agentMounted || view === 'agent') && (
+                            <div style={{ display: view === 'agent' ? 'contents' : 'none' }}>
+                                <AgentView
+                                    key={generation}
+                                    isActiveView={view === 'agent'}
+                                    onNotify={showNotification}
+                                    onOpenSystemSettings={(tab = 'ai') => setSystemSettingsDialog({ isOpen: true, tab })}
+                                    onOverviewChanged={handleAgentDataChanged}
+                                    settingsVersion={agentSettingsVersion}
+                                    reloadVersion={agentReloadVersion}
+                                />
+                            </div>
+                        )}
                         {/* 持久挂载懒加载终端，切换左侧视图不中断已连会话 */}
                         {terminalMounted && (
                             <div style={{ display: view === 'terminal' ? 'block' : 'none', height: '100%' }}>

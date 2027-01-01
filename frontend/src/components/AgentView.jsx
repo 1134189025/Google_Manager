@@ -73,6 +73,11 @@ const PROPOSAL_STATUS_STYLE = {
         background: 'var(--bg-elevated)',
         color: 'var(--text-secondary)',
     },
+    stale: {
+        label: '已失效，请重新生成',
+        background: 'var(--bg-elevated)',
+        color: 'var(--text-secondary)',
+    },
 };
 
 function formatDiffValue(val) {
@@ -510,6 +515,7 @@ const AgentView = ({
     onOverviewChanged,
     settingsVersion = 0,
     reloadVersion = 0,
+    isActiveView = true,
 }) => {
     const [settings, setSettings] = useState(null);
     const [messages, setMessages] = useState([]);
@@ -552,6 +558,10 @@ const AgentView = ({
     const onNotifyRef = useRef(onNotify);
     const prevSettingsVersionRef = useRef(settingsVersion);
     const scrollBottomRef = useRef(null);
+    const activeViewRef = useRef(isActiveView);
+    const prevActiveViewRef = useRef(isActiveView);
+    const messagesRef = useRef(messages);
+    messagesRef.current = messages;
 
     const retireStreamId = useCallback((id) => {
         const normalized = typeof id === 'string' ? id.trim() : '';
@@ -705,6 +715,33 @@ const AgentView = ({
         }
     }, [settingsVersion, refreshSettingsSilently]);
 
+    const refreshMessagesSilently = useCallback(async () => {
+        const epoch = sessionEpochRef.current;
+        const before = messagesRef.current;
+        try {
+            const res = await api.getAgentMessages();
+            if (sessionEpochRef.current !== epoch || !res?.success || !Array.isArray(res.data)) return;
+            // 读取期间若已发送消息或处理提案，迟到的快照不能覆盖新列表。
+            setMessages(prev => (prev === before ? res.data : prev));
+        } catch {
+            // 静默跳过，保留当前消息
+        }
+    }, []);
+
+    // 持久挂载后切回不再触发首次加载，需自行补刷；生成中的列表含未落库内容，不能重读。
+    useEffect(() => {
+        activeViewRef.current = isActiveView;
+        const entered = isActiveView && !prevActiveViewRef.current;
+        prevActiveViewRef.current = isActiveView;
+        if (!isActiveView) {
+            setMemoryDialogOpen(false);
+            return;
+        }
+        if (!entered || loadingRef.current) return;
+        refreshSettingsSilently();
+        if (!sendingRef.current) refreshMessagesSilently();
+    }, [isActiveView, refreshSettingsSilently, refreshMessagesSilently]);
+
     // 监听 Tauri 后端发出的实时流式事件
     useEffect(() => {
         if (!isTauriRuntime()) return undefined;
@@ -839,16 +876,18 @@ const AgentView = ({
             setElapsedMs(0);
             return undefined;
         }
+        if (!isActiveView) return undefined;
         const timer = setInterval(() => {
             setElapsedMs(Date.now() - liveStream.startedAt);
         }, 120);
         return () => clearInterval(timer);
-    }, [sending, liveStream?.startedAt]);
+    }, [sending, liveStream?.startedAt, isActiveView]);
 
     // 消息增加或流式更新时自动滚到底部
     useEffect(() => {
+        if (!isActiveView) return;
         scrollBottomRef.current?.scrollIntoView?.({ behavior: 'smooth' });
-    }, [messages.length, liveStream?.content, liveStream?.reasoning, liveStream?.tools?.length]);
+    }, [isActiveView, messages.length, liveStream?.content, liveStream?.reasoning, liveStream?.tools?.length]);
 
     const isConfigured = Boolean(settings?.baseUrl && settings?.model);
     const isAnyProposalBusy = Boolean(actingProposalKey);
@@ -984,6 +1023,9 @@ const AgentView = ({
         const stopSeq = ++stopSeqRef.current;
         stoppingRef.current = true;
         setStopping(true);
+        if (liveStreamRef.current) {
+            liveStreamRef.current = { ...liveStreamRef.current, stopRequested: true };
+        }
         try {
             if (typeof api?.cancelAgentStream === 'function') {
                 const res = await api.cancelAgentStream(liveStreamRef.current?.streamId || null);
@@ -1028,6 +1070,7 @@ const AgentView = ({
             if (
                 sessionEpochRef.current !== epoch ||
                 unmountedRef.current ||
+                !activeViewRef.current ||
                 proposalBusyRef.current ||
                 clearingRef.current ||
                 sendingRef.current ||
@@ -1051,6 +1094,7 @@ const AgentView = ({
     const handleSend = async (customText = null) => {
         let text = String(customText ?? input).trim();
         if (!text) return;
+        const originalText = text;
         if (isAnyRefBusy()) {
             if (
                 proposalBusyRef.current ||
@@ -1156,6 +1200,11 @@ const AgentView = ({
             }
         };
 
+        const restoreUnsentInput = () => {
+            setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
+            setInput(prev => (prev.trim() ? prev : originalText));
+        };
+
         try {
             const res = await api.sendAgentMessage(text);
             if (sessionEpochRef.current !== epoch) return;
@@ -1181,18 +1230,16 @@ const AgentView = ({
                 }
                 await refreshContextAndMemory(epoch);
             } else {
-                // 请求前参数校验失败时撤回乐观气泡并恢复输入，防止消息丢失
-                setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
-                if (customText === null) setInput(text);
+                // 提问未落库（校验失败或压缩阶段被停止）时撤回乐观气泡并恢复输入，防止消息丢失
+                restoreUnsentInput();
                 await refreshContextAndMemory(epoch);
                 if (sessionEpochRef.current !== epoch) return;
-                onNotify?.(res?.message || '发送消息失败', 'error');
+                onNotify?.(res?.message || '发送消息失败', finalTrace?.stopRequested ? 'info' : 'error');
             }
         } catch (err) {
             if (sessionEpochRef.current !== epoch) return;
             finishLiveStreamIfCurrent();
-            setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
-            if (customText === null) setInput(text);
+            restoreUnsentInput();
             onNotify?.(getErrorText(err) || '发送消息失败', 'error');
         } finally {
             if (sessionEpochRef.current === epoch) {
@@ -1237,6 +1284,9 @@ const AgentView = ({
                 return;
             }
             if (!res?.success || !res.data) {
+                if (res?.data) {
+                    setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
+                }
                 onNotify?.(res?.message || '处理提案失败', 'error');
                 return;
             }
@@ -1284,12 +1334,20 @@ const AgentView = ({
         const epoch = sessionEpochRef.current;
         let successCount = 0;
         let failedCount = 0;
+        let staleCount = 0;
         let firstError = '';
         try {
             for (const propId of initialPendingIds) {
                 if (sessionEpochRef.current !== epoch) break;
                 const currentProp = latestProposals.find(p => p.id === propId && isActionablePending(p));
-                if (!currentProp) continue;
+                if (!currentProp) {
+                    // 已被本批前面的提案连带失效，不再发送
+                    if (latestProposals.some(p => p.id === propId && p.status === 'stale')) {
+                        staleCount += 1;
+                        firstError = firstError || '与已执行的提案矛盾或目标已不存在，请让助手重新生成';
+                    }
+                    continue;
+                }
 
                 setActingProposalKey(`${messageId}:${propId}`);
                 let res;
@@ -1318,9 +1376,17 @@ const AgentView = ({
                     setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
                 } else {
                     if (sessionEpochRef.current !== epoch) break;
-                    failedCount += 1;
+                    // 失败但带回消息，表示提案已被后端判为失效
+                    if (res?.data) {
+                        staleCount += 1;
+                    } else {
+                        failedCount += 1;
+                    }
                     if (!firstError && res?.message) {
                         firstError = toDisplayText(res.message);
+                    }
+                    if (res?.data) {
+                        setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
                     }
                 }
             }
@@ -1347,11 +1413,16 @@ const AgentView = ({
                 if (sessionEpochRef.current !== epoch) return;
             }
 
-            if (failedCount > 0) {
+            if (failedCount > 0 || staleCount > 0) {
                 const detail = firstError ? `（${firstError}）` : '';
                 const refreshSuffix = refreshFailed ? '；且部分页面数据刷新失败' : '';
+                const counts = [
+                    `成功 ${successCount} 项`,
+                    staleCount > 0 && `已失效未执行 ${staleCount} 项`,
+                    failedCount > 0 && `失败 ${failedCount} 项`,
+                ].filter(Boolean).join('，');
                 onNotify?.(
-                    `${action === 'apply' ? '应用' : '跳过'}完成：成功 ${successCount} 项，失败 ${failedCount} 项${detail}${refreshSuffix}`,
+                    `${action === 'apply' ? '应用' : '跳过'}完成：${counts}${detail}${refreshSuffix}`,
                     'error',
                 );
             } else if (successCount > 0 && refreshFailed) {
@@ -1999,7 +2070,7 @@ const AgentView = ({
 
             <AgentMemoryDialog
                 key={memoryDialogEpoch}
-                isOpen={memoryDialogOpen}
+                isOpen={memoryDialogOpen && isActiveView}
                 snapshot={memorySnapshot}
                 sessionEpoch={memoryDialogEpoch}
                 isSessionValid={() =>

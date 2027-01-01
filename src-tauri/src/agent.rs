@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 
@@ -106,11 +107,15 @@ impl AgentStreamManager {
         }
     }
 
-    pub fn register(&self, stream_id: &str) -> Arc<AtomicBool> {
+    /// 同一时间只允许一轮生成，检查与登记必须在同一次加锁内完成。
+    pub fn register(&self, stream_id: &str) -> Result<Arc<AtomicBool>, String> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            return Err("上一轮回答仍在生成，请等待完成或先停止".to_string());
+        }
         guard.insert(stream_id.to_string(), flag.clone());
-        flag
+        Ok(flag)
     }
 
     pub fn remove(&self, stream_id: &str) {
@@ -215,9 +220,29 @@ pub struct AgentProposal {
     pub kind: String, // "create_reminder" | "update_asset"
     pub target_label: String,
     pub reason: String,
-    pub status: String, // "pending" | "applied" | "rejected"
+    pub status: String, // "pending" | "applied" | "rejected" | "stale"
     pub payload: Value,
     pub diffs: Vec<AgentProposalDiffRow>,
+    /// diffs 为展示做过格式化和截断，不能用于写入前比对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<AgentProposalBaseline>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProposalBaseline {
+    pub digest: String,
+    /// 改名或删除分组时允许同步的活动账号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_ids: Vec<i64>,
+}
+
+impl AgentProposal {
+    fn with_baseline(mut self, conn: &Connection) -> Result<Self, String> {
+        let baseline = capture_proposal_baseline(conn, &self.kind, &self.payload)?
+            .ok_or_else(|| "提案目标已不存在".to_string())?;
+        self.baseline = Some(baseline);
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1763,6 +1788,7 @@ pub fn build_manage_account_category_proposal(
                 target_label: format!("新建账号分组：{}", name),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: json!({
                     "name": name,
                     "color": color,
@@ -1841,13 +1867,7 @@ pub fn build_manage_account_category_proposal(
                     before: json!(existing.name),
                     after: json!(new_name),
                 });
-                let affected_count = count_active_accounts_in_category(conn, &existing.name, &known_lower)?;
-                diffs.push(AgentProposalDiffRow {
-                    field: "affected_accounts".to_string(),
-                    label: "同步更新账号数".to_string(),
-                    before: json!(format!("{} 个（{}）", affected_count, existing.name)),
-                    after: json!(format!("{} 个（{}）", affected_count, new_name)),
-                });
+                // 人数由下方采集的同一份成员依据生成，不再单独扫描。
             }
             if new_color != existing.color {
                 payload.insert(
@@ -1882,15 +1902,22 @@ pub fn build_manage_account_category_proposal(
                 .unwrap_or("AI 助手建议更新账号分组")
                 .to_string();
 
-            Ok(AgentProposal {
+            let mut proposal = AgentProposal {
                 id: uuid::Uuid::new_v4().to_string(),
                 kind: "update_account_category".to_string(),
                 target_label: format!("更新账号分组：{}", existing.name),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: Value::Object(payload),
                 diffs,
-            })
+            }
+            .with_baseline(conn)?;
+            if new_name != existing.name {
+                let count = proposal.baseline.as_ref().map_or(0, |b| b.member_ids.len());
+                proposal.diffs.insert(1, rename_scope_diff(&existing.name, &new_name, count));
+            }
+            Ok(proposal)
         }
         "delete" => {
             let category_id = match args.get("category_id") {
@@ -1924,12 +1951,13 @@ pub fn build_manage_account_category_proposal(
                 .unwrap_or("AI 助手建议删除账号分组（保留账号本身）")
                 .to_string();
 
-            Ok(AgentProposal {
+            AgentProposal {
                 id: uuid::Uuid::new_v4().to_string(),
                 kind: "delete_account_category".to_string(),
                 target_label: format!("删除账号分组：{}", existing.name),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: json!({
                     "category_id": existing.id,
                     "name": existing.name,
@@ -1948,7 +1976,8 @@ pub fn build_manage_account_category_proposal(
                         after: json!("移除该分组标签（账号保留）"),
                     },
                 ],
-            })
+            }
+            .with_baseline(conn)
         }
         other => Err(format!("不支持的分组操作：{}，仅允许 create / update / delete", other)),
     }
@@ -2179,12 +2208,13 @@ fn build_move_accounts_to_group_proposal_with_pending(
         .unwrap_or("AI 助手建议调整账号分组")
         .to_string();
 
-    Ok(AgentProposal {
+    AgentProposal {
         id: uuid::Uuid::new_v4().to_string(),
         kind: "move_accounts_group".to_string(),
         target_label,
         reason,
         status: "pending".to_string(),
+        baseline: None,
         payload: json!({
             "account_ids": changed_ids,
             "mode": mode,
@@ -2193,7 +2223,8 @@ fn build_move_accounts_to_group_proposal_with_pending(
             "auto_create_categories": auto_create_categories,
         }),
         diffs,
-    })
+    }
+    .with_baseline(conn)
 }
 
 #[allow(dead_code)]
@@ -2221,7 +2252,7 @@ pub fn build_manage_reminder_proposal(
     let existing = assets_db::get_reminder_by_id(conn, reminder_id)
         .map_err(|_| format!("未找到提醒 ID：{}", reminder_id))?;
 
-    match action.as_str() {
+    let proposal: Result<AgentProposal, String> = match action.as_str() {
         "update" => {
             let next_title = match args.get("title") {
                 None | Some(Value::Null) => existing.title.clone(),
@@ -2355,6 +2386,7 @@ pub fn build_manage_reminder_proposal(
                 target_label: format!("更新提醒：{}", existing.title),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: Value::Object(payload),
                 diffs,
             })
@@ -2378,6 +2410,7 @@ pub fn build_manage_reminder_proposal(
                 target_label: format!("完成提醒：{}", existing.title),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: json!({ "reminder_id": reminder_id }),
                 diffs: vec![AgentProposalDiffRow {
                     field: "done".to_string(),
@@ -2401,6 +2434,7 @@ pub fn build_manage_reminder_proposal(
                 target_label: format!("重开提醒：{}", existing.title),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: json!({ "reminder_id": reminder_id }),
                 diffs: vec![AgentProposalDiffRow {
                     field: "done".to_string(),
@@ -2424,6 +2458,7 @@ pub fn build_manage_reminder_proposal(
                 target_label: format!("删除提醒：{}", existing.title),
                 reason,
                 status: "pending".to_string(),
+                baseline: None,
                 payload: json!({ "reminder_id": reminder_id }),
                 diffs: vec![AgentProposalDiffRow {
                     field: "delete_reminder".to_string(),
@@ -2437,7 +2472,8 @@ pub fn build_manage_reminder_proposal(
             "不支持的提醒操作：{}，仅允许 update / complete / reopen / delete",
             other
         )),
-    }
+    };
+    proposal?.with_baseline(conn)
 }
 
 pub fn build_google_accounts_lifecycle_proposal(
@@ -2520,15 +2556,17 @@ pub fn build_google_accounts_lifecycle_proposal(
         .unwrap_or(default_reason)
         .to_string();
 
-    Ok(AgentProposal {
+    AgentProposal {
         id: uuid::Uuid::new_v4().to_string(),
         kind: kind.to_string(),
         target_label: format!("{}：{} 个谷歌账号", title_prefix, ids.len()),
         reason,
         status: "pending".to_string(),
+        baseline: None,
         payload: json!({ "account_ids": ids }),
         diffs,
-    })
+    }
+    .with_baseline(conn)
 }
 
 pub fn build_create_reminder_proposal(args: &Value) -> Result<AgentProposal, String> {
@@ -2614,6 +2652,7 @@ pub fn build_create_reminder_proposal(args: &Value) -> Result<AgentProposal, Str
         target_label: format!("备忘提醒：{}", title),
         reason,
         status: "pending".to_string(),
+        baseline: None,
         payload,
         diffs,
     })
@@ -2963,19 +3002,21 @@ pub fn build_update_asset_proposal(
         .unwrap_or("AI 助手建议更新资产元数据")
         .to_string();
 
-    Ok(AgentProposal {
+    AgentProposal {
         id: uuid::Uuid::new_v4().to_string(),
         kind: "update_asset".to_string(),
         target_label,
         reason,
         status: "pending".to_string(),
+        baseline: None,
         payload: json!({
             "asset_kind": asset_kind,
             "asset_id": asset_id,
             "patch": clean_patch,
         }),
         diffs,
-    })
+    }
+    .with_baseline(conn)
 }
 
 pub fn query_agent_messages(conn: &Connection) -> Result<Vec<AgentMessageItem>, String> {
@@ -4572,6 +4613,404 @@ fn execute_allowed_patch_in_tx(
     Ok(())
 }
 
+fn read_baseline_row(
+    conn: &Connection,
+    table: &str,
+    columns: &[&str],
+    id: i64,
+    in_recycle_bin: bool,
+) -> Result<Option<Vec<Value>>, String> {
+    let scope = match (table, in_recycle_bin) {
+        ("accounts", true) => " AND deleted_at IS NOT NULL",
+        ("accounts", false) => " AND deleted_at IS NULL",
+        _ => "",
+    };
+    let sql = format!("SELECT {} FROM {} WHERE id = ?1{}", columns.join(", "), table, scope);
+    conn.query_row(&sql, [id], |row| {
+        (0..columns.len())
+            .map(|i| {
+                Ok(match row.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => json!(n),
+                    ValueRef::Real(n) => json!(n.to_string()),
+                    ValueRef::Text(raw) | ValueRef::Blob(raw) => json!(String::from_utf8_lossy(raw)),
+                })
+            })
+            .collect()
+    })
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn rename_scope_diff(before: &str, after: &str, count: usize) -> AgentProposalDiffRow {
+    AgentProposalDiffRow {
+        field: "affected_accounts".to_string(),
+        label: "同步更新账号数".to_string(),
+        before: json!(format!("{} 个（{}）", count, before)),
+        after: json!(format!("{} 个（{}）", count, after)),
+    }
+}
+
+/// 与分类改名、删除同步标签的范围一致，只考虑正常列表，并保留含空格的正式名称。
+fn active_category_members(conn: &Connection, name: &str) -> Result<Vec<i64>, String> {
+    let name = name.to_lowercase();
+    let known_lower = assets_db::load_known_category_names_lower(conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id, group_name FROM accounts WHERE deleted_at IS NULL AND group_name IS NOT NULL")
+        .map_err(|e| e.to_string())?;
+    let accounts = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut members = Vec::new();
+    for account in accounts {
+        let (id, raw) = account.map_err(|e| e.to_string())?;
+        if assets_db::split_group_name_values(&raw, &known_lower)
+            .iter()
+            .any(|g| g.to_lowercase() == name)
+        {
+            members.push(id);
+        }
+    }
+    Ok(members)
+}
+
+/// 目标已不存在，或不在提案要求的正常列表 / 回收站中时返回 None。只取归属字段和提案要改的字段，无关字段变化不影响执行。
+fn capture_proposal_baseline(
+    conn: &Connection,
+    kind: &str,
+    payload: &Value,
+) -> Result<Option<AgentProposalBaseline>, String> {
+    let read_id = |key: &str| {
+        payload
+            .get(key)
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| format!("提案缺少 {}", key))
+    };
+    let mut member_ids = Vec::new();
+    let mut rows = Vec::new();
+    match kind {
+        "update_asset" => {
+            let (table, owner) = match payload.get("asset_kind").and_then(|v| v.as_str()) {
+                Some("google") => ("accounts", "email"),
+                Some("server") => ("servers", "name"),
+                Some("domain") => ("domains", "name"),
+                Some("ai") => ("ai_subscriptions", "name"),
+                Some("card") => ("payment_cards", "name"),
+                _ => return Err("提案资产类型不合法".to_string()),
+            };
+            let patch = payload
+                .get("patch")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| "提案缺少 patch".to_string())?;
+            let mut columns = vec![owner, "created_at"];
+            for key in patch.keys() {
+                if !ALLOWED_PATCH_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("拒绝写入未授权字段：{}", key));
+                }
+                columns.push(key);
+            }
+            let Some(row) = read_baseline_row(conn, table, &columns, read_id("asset_id")?, false)? else {
+                return Ok(None);
+            };
+            rows.push(row);
+        }
+        "update_account_category" | "delete_account_category" => {
+            let mut columns = vec!["name", "created_at"];
+            if kind == "update_account_category" {
+                columns.extend(["color", "sort_order"].into_iter().filter(|key| payload.get(*key).is_some()));
+            }
+            let category_id = read_id("category_id")?;
+            let Some(row) = read_baseline_row(conn, "account_categories", &columns, category_id, false)? else {
+                return Ok(None);
+            };
+            let Some(name) = row.first().and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let target = payload.get("name").and_then(Value::as_str);
+            if kind == "delete_account_category" {
+                // 旧版可能已把删除依据刷新成改名后的对象，仍须核对卡片原名。
+                if target != Some(name) {
+                    return Ok(None);
+                }
+                member_ids = active_category_members(conn, name)?;
+            } else if target.is_some() {
+                // 改名绑定完整成员集合，包括只改大小写。空集合也入摘要，区别于无依据的旧卡。
+                member_ids = active_category_members(conn, name)?;
+                member_ids.sort_unstable();
+                rows.push(vec![json!("rename_members"), json!(member_ids)]);
+            }
+            rows.push(row);
+        }
+        "move_accounts_group" => {
+            let account_ids = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?;
+            let strict = payload.get("mode").and_then(|v| v.as_str()) == Some("replace");
+            let targets: Vec<String> = payload
+                .get("groups")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 groups".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_lowercase))
+                .collect();
+            // 同批的新建分组提案可能先执行，含空格的目标分组在登记前后须得到相同的拆分结果。
+            let mut known_lower = assets_db::load_known_category_names_lower(conn)?;
+            known_lower.extend(targets.iter().cloned());
+            for id in account_ids.iter().filter_map(|v| v.as_i64()) {
+                let Some(mut row) =
+                    read_baseline_row(conn, "accounts", &["email", "created_at", "group_name"], id, false)?
+                else {
+                    return Ok(None);
+                };
+                if !strict {
+                    let current: HashSet<String> = row
+                        .pop()
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .map(|raw| assets_db::split_group_name_values(raw, &known_lower))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|g| g.to_lowercase())
+                        .collect();
+                    row.extend(targets.iter().map(|g| json!(current.contains(g))));
+                }
+                rows.push(row);
+            }
+        }
+        "update_reminder" | "complete_reminder" | "reopen_reminder" | "delete_reminder" => {
+            let mut columns = vec!["title", "created_at"];
+            match kind {
+                "update_reminder" => columns.extend(
+                    ["due_at", "repeat", "lead_days", "note"]
+                        .into_iter()
+                        .filter(|key| payload.get(*key).is_some()),
+                ),
+                "delete_reminder" => columns.extend(["note", "due_at", "repeat", "lead_days", "done"]),
+                "complete_reminder" => columns.extend(["done", "repeat", "due_at"]),
+                _ => columns.push("done"),
+            }
+            let Some(mut row) = read_baseline_row(conn, "reminders", &columns, read_id("reminder_id")?, false)? else {
+                return Ok(None);
+            };
+            // 单次提醒完成时只置完成状态，到期日仅在重复提醒顺延时参与计算。
+            if kind == "complete_reminder" && row.get(3).and_then(|v| v.as_str()) == Some("none") {
+                row.pop();
+            }
+            rows.push(row);
+        }
+        "soft_delete_accounts" | "restore_accounts" => {
+            let restoring = kind == "restore_accounts";
+            let account_ids = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?;
+            for id in account_ids.iter().filter_map(|v| v.as_i64()) {
+                let Some(row) =
+                    read_baseline_row(conn, "accounts", &["email", "created_at", "deleted_at"], id, restoring)?
+                else {
+                    return Ok(None);
+                };
+                rows.push(row);
+            }
+        }
+        other => return Err(format!("未知提案类型：{}", other)),
+    }
+
+    // 目标名绑定正式分类 ID；不存在也是依据，不能把外部新建当成同批建组。
+    // 仅在本地摘要追加稳定排序的行，旧版缺少目标依据的卡片自然失效。
+    if let Some((_, _, targets)) = proposal_group_change(kind, payload) {
+        if !targets.is_empty() {
+            let mut names: Vec<_> = targets.into_iter().collect();
+            names.sort_unstable();
+            let mut categories = HashMap::new();
+            for category in assets_db::query_account_categories(conn)? {
+                let key = category.name.to_lowercase();
+                if names.binary_search(&key).is_ok() && categories.insert(key, category.id).is_some() {
+                    return Ok(None); // 大小写折叠后不唯一，无法确认对象
+                }
+            }
+            for name in names {
+                rows.push(vec![json!("category"), json!(name), json!(categories.get(&name))]);
+            }
+        }
+    }
+    let raw = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
+    let digest = Sha256::digest(&raw).iter().map(|byte| format!("{:02x}", byte)).collect();
+    Ok(Some(AgentProposalBaseline { digest, member_ids }))
+}
+
+fn is_proposal_stale(conn: &Connection, proposal: &AgentProposal) -> Result<bool, String> {
+    if matches!(proposal.kind.as_str(), "create_reminder" | "create_account_category") {
+        return Ok(false);
+    }
+    // 先取当前值再看有无基线：未知类型须在此报错，不能因缺少基线被标成已失效。
+    let current = capture_proposal_baseline(conn, &proposal.kind, &proposal.payload)?;
+    let (Some(saved), Some(current)) = (&proposal.baseline, current) else {
+        return Ok(true);
+    };
+    if current.digest != saved.digest {
+        return Ok(true);
+    }
+    // 删除只允许范围收缩；改名需集合完全一致，后续冲突判断可直接复用已核对的成员。
+    if proposal.kind == "delete_account_category" {
+        let allowed: HashSet<_> = saved.member_ids.iter().copied().collect();
+        return Ok(current.member_ids.iter().any(|id| !allowed.contains(id)));
+    }
+    Ok(current.member_ids != saved.member_ids)
+}
+
+/// 本条执行后，其余未失效且不矛盾的提案能否按新数据重新记录依据。
+/// 完成、重开、删除提醒后不刷新，避免同一重复提醒被多次顺延。
+fn can_rebase(executed_kind: &str, other_kind: &str) -> bool {
+    let is_asset_kind = |kind: &str| {
+        matches!(
+            kind,
+            "update_asset" | "update_account_category" | "delete_account_category" | "move_accounts_group"
+        )
+    };
+    (is_asset_kind(executed_kind) && is_asset_kind(other_kind))
+        || (executed_kind == "create_account_category" && matches!(other_kind, "move_accounts_group" | "update_asset"))
+        || (executed_kind == "update_reminder"
+            && matches!(
+                other_kind,
+                "update_reminder" | "complete_reminder" | "reopen_reminder" | "delete_reminder"
+            ))
+}
+
+/// 提案直接改写的目标与字段取值。
+fn proposal_field_changes(proposal: &AgentProposal) -> Option<(String, &Map<String, Value>)> {
+    let payload = &proposal.payload;
+    match proposal.kind.as_str() {
+        "update_asset" => Some((
+            format!("{}:{}", payload.get("asset_kind")?.as_str()?, payload.get("asset_id")?.as_i64()?),
+            payload.get("patch")?.as_object()?,
+        )),
+        "update_account_category" => Some((
+            format!("category:{}", payload.get("category_id")?.as_i64()?),
+            payload.as_object()?,
+        )),
+        "update_reminder" => Some((
+            format!("reminder:{}", payload.get("reminder_id")?.as_i64()?),
+            payload.as_object()?,
+        )),
+        _ => None,
+    }
+}
+
+/// 提案对账号分组的改动：账号、模式、小写分组名。
+fn proposal_group_change<'a>(kind: &str, payload: &'a Value) -> Option<(HashSet<i64>, &'a str, HashSet<String>)> {
+    match kind {
+        "move_accounts_group" => Some((
+            payload.get("account_ids")?.as_array()?.iter().filter_map(|v| v.as_i64()).collect(),
+            payload.get("mode")?.as_str()?,
+            payload
+                .get("groups")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_lowercase))
+                .collect(),
+        )),
+        "update_asset" if payload.get("asset_kind")?.as_str()? == "google" => Some((
+            HashSet::from([payload.get("asset_id")?.as_i64()?]),
+            "replace",
+            payload
+                .pointer("/patch/group_name")?
+                .as_str()
+                .unwrap_or("")
+                .split('\n')
+                .map(|g| g.trim().to_lowercase())
+                .filter(|g| !g.is_empty())
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
+/// 后执行的 other 是否会撤销或否定 executed 的结果。判断区分先后：先整体设置再追加其他分组不算矛盾。
+fn proposals_conflict(
+    executed: &AgentProposal,
+    category_before: Option<&str>,
+    other: &AgentProposal,
+) -> bool {
+    // 改名（包括仅改大小写）与删除同一分类互斥，不以改名后的文字替换删除授权。
+    if matches!(
+        (executed.kind.as_str(), other.kind.as_str()),
+        ("update_account_category", "delete_account_category") | ("delete_account_category", "update_account_category")
+    ) && executed.payload.get("category_id") == other.payload.get("category_id")
+        && executed.payload.get("name").is_some()
+        && other.payload.get("name").is_some()
+    {
+        return true;
+    }
+    if let (Some((done_target, done)), Some((target, next))) =
+        (proposal_field_changes(executed), proposal_field_changes(other))
+    {
+        // group_name 由下方按分组集合比较，不受顺序和大小写影响。
+        if done_target == target
+            && done
+                .iter()
+                .any(|(k, v)| k != "group_name" && next.get(k).is_some_and(|n| n != v))
+        {
+            return true;
+        }
+    }
+
+    let done_change = proposal_group_change(&executed.kind, &executed.payload);
+    if other.kind == "delete_account_category" {
+        let Some(name) = other.payload.get("name").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        return done_change
+            .is_some_and(|(_, mode, groups)| mode != "remove" && groups.contains(&name.to_lowercase()));
+    }
+
+    let Some((ids, mode, groups)) = proposal_group_change(&other.kind, &other.payload) else {
+        return false;
+    };
+    if let Some((done_ids, done_mode, done_groups)) = done_change {
+        return !ids.is_disjoint(&done_ids)
+            && match (done_mode, mode) {
+                ("replace", "replace") => groups != done_groups,
+                ("add", "replace") => !done_groups.is_subset(&groups),
+                ("replace" | "add", "remove") | ("remove", "add" | "replace") => {
+                    !groups.is_disjoint(&done_groups)
+                }
+                _ => false,
+            };
+    }
+
+    let Some(before) = category_before.filter(|name| groups.contains(*name)) else {
+        return false;
+    };
+    let renamed = executed
+        .payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .is_some_and(|name| name.to_lowercase() != before);
+    // 旧名失去原身份；即使稍后同名重建，也不再是这张卡片的目标。
+    executed.kind == "delete_account_category" || renamed
+}
+
+fn commit_proposal_status(
+    conn: &Connection,
+    tx: rusqlite::Transaction<'_>,
+    mut msg: AgentMessageItem,
+    idx: usize,
+    status: &str,
+) -> Result<AgentMessageItem, String> {
+    msg.proposals[idx].status = status.to_string();
+    let next_json = serde_json::to_string(&msg.proposals).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE agent_messages SET proposals_json = ?1 WHERE id = ?2",
+        params![next_json, msg.id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    load_message_with_proposals(conn, msg.id)
+}
+
+/// 数据已变时不写入业务数据，返回的提案状态为 stale，调用方须据此区分是否执行。
 pub fn apply_agent_proposal(
     conn: &Connection,
     message_id: i64,
@@ -4587,9 +5026,57 @@ pub fn apply_agent_proposal(
     if msg.proposals[idx].status != "pending" {
         return Err("该提案已被处理，不能重复执行".to_string());
     }
+    if is_proposal_stale(&tx, &msg.proposals[idx])? {
+        return commit_proposal_status(conn, tx, msg, idx, "stale");
+    }
 
     let proposal_kind = msg.proposals[idx].kind.clone();
     let payload = msg.proposals[idx].payload.clone();
+
+    // 必须在写入前筛选：此刻已失效的提案是被外部改动的，执行后不得重新记录依据。
+    let category_before = match payload.get("category_id").and_then(|v| v.as_i64()) {
+        Some(id) => Some(assets_db::get_account_category_by_id(&tx, id)?.name.to_lowercase()),
+        None => None,
+    };
+    // 改名把当前全部成员带到新名（含同批此前加入、历次改名带来的成员）。
+    // 移除卡不能因此扩大范围；反序时也不能借改名恢复已确认移除的标签。
+    let rename = match (category_before.as_deref(), payload.get("name").and_then(Value::as_str)) {
+        (Some(before), Some(after)) if proposal_kind == "update_account_category" && before != after.to_lowercase() => {
+            msg.proposals[idx].baseline.as_ref().map(|b| (after.to_lowercase(), &b.member_ids))
+        }
+        _ => None,
+    };
+    let undoes_removal = |other: &AgentProposal| {
+        let Some((after, members)) = &rename else { return false };
+        let Some((ids, "remove", groups)) = proposal_group_change(&other.kind, &other.payload) else {
+            return false;
+        };
+        groups.contains(after) && members.iter().any(|id| ids.contains(id))
+    };
+    if msg.proposals.iter().any(|p| p.status == "applied" && undoes_removal(p)) {
+        return commit_proposal_status(conn, tx, msg, idx, "stale");
+    }
+    let group_change = proposal_group_change(&proposal_kind, &payload);
+    let mut conflicting = Vec::new();
+    let mut rebase = Vec::new();
+    for (i, other) in msg.proposals.iter().enumerate() {
+        if i == idx || other.status != "pending" {
+            continue;
+        }
+        if undoes_removal(other) || proposals_conflict(&msg.proposals[idx], category_before.as_deref(), other) {
+            conflicting.push(i);
+        } else if can_rebase(&proposal_kind, &other.kind) {
+            // 备注等无关写入不刷新改名范围，也不为它们扫描全表。
+            if other.kind == "update_account_category" && other.payload.get("name").is_some()
+                && group_change.is_none() && payload.get("category_id") != other.payload.get("category_id")
+            {
+                continue;
+            }
+            if !is_proposal_stale(&tx, other).unwrap_or(true) {
+                rebase.push(i);
+            }
+        }
+    }
 
     match proposal_kind.as_str() {
         "create_reminder" => {
@@ -4903,15 +5390,57 @@ pub fn apply_agent_proposal(
         other => return Err(format!("未知提案类型：{}", other)),
     }
 
-    msg.proposals[idx].status = "applied".to_string();
-    let next_json = serde_json::to_string(&msg.proposals).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE agent_messages SET proposals_json = ?1 WHERE id = ?2",
-        params![next_json, message_id],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    load_message_with_proposals(conn, message_id)
+    for i in conflicting {
+        msg.proposals[i].status = "stale".to_string();
+    }
+    for i in rebase {
+        let other = &mut msg.proposals[i];
+        let Some(mut current) = capture_proposal_baseline(&tx, &other.kind, &other.payload)? else {
+            // 目标已被本条删除
+            other.status = "stale".to_string();
+            continue;
+        };
+        // 删除分组的账号范围只减不增，本条新移入的账号不能被顺带移除标签。
+        if let Some(saved) = &other.baseline {
+            if other.kind == "delete_account_category" {
+                let allowed: HashSet<_> = saved.member_ids.iter().copied().collect();
+                current.member_ids.retain(|id| allowed.contains(id));
+            } else if other.kind == "update_account_category" && current.member_ids != saved.member_ids {
+                // 写入前已核对完整集合。只接纳本次明确调整的账号，防止建组改变空格拆分等副作用扩权。
+                let before: HashSet<_> = saved.member_ids.iter().copied().collect();
+                let after: HashSet<_> = current.member_ids.iter().copied().collect();
+                let (Some(category_id), Some(name)) = (
+                    other.payload.get("category_id").and_then(Value::as_i64),
+                    other.payload.get("name").and_then(Value::as_str),
+                ) else {
+                    other.status = "stale".to_string();
+                    continue;
+                };
+                let category = assets_db::get_account_category_by_id(&tx, category_id)?;
+                let authorized = group_change.as_ref().is_some_and(|(ids, mode, groups)| {
+                    let included = groups.contains(&category.name.to_lowercase());
+                    before.symmetric_difference(&after).all(|id| {
+                        ids.contains(id) && match *mode {
+                            "add" => included && after.contains(id),
+                            "remove" => included && before.contains(id),
+                            "replace" => included == after.contains(id),
+                            _ => false,
+                        }
+                    })
+                });
+                if !authorized {
+                    other.status = "stale".to_string();
+                    continue;
+                }
+                if let Some(diff) = other.diffs.iter_mut().find(|d| d.field == "affected_accounts") {
+                    *diff = rename_scope_diff(&category.name, name, after.len());
+                }
+            }
+        }
+        other.baseline = Some(current);
+    }
+
+    commit_proposal_status(conn, tx, msg, idx, "applied")
 }
 
 pub fn reject_agent_proposal(
@@ -5845,7 +6374,16 @@ async fn call_chat_completions_streaming(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let mut resp = send_agent_request(req).await?;
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+    let mut tool_acc: BTreeMap<usize, StreamToolCallAcc> = BTreeMap::new();
+
+    let mut resp = match await_with_cancel(send_agent_request(req), Some(cancel_flag)).await {
+        Err(_) if cancel_flag.load(Ordering::SeqCst) => {
+            return Ok(StreamedTurnOutcome { cancelled: true, ..Default::default() });
+        }
+        result => result?,
+    };
 
     let content_type = resp
         .headers()
@@ -5854,13 +6392,14 @@ async fn call_chat_completions_streaming(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut content_acc = String::new();
-    let mut reasoning_acc = String::new();
-    let mut tool_acc: BTreeMap<usize, StreamToolCallAcc> = BTreeMap::new();
-
     // 兼容服务端忽略 stream:true 返回 application/json 的场景
     if content_type.contains("application/json") {
-        let val = read_agent_json(resp).await?;
+        let val = match await_with_cancel(read_agent_json(resp), Some(cancel_flag)).await {
+            Err(_) if cancel_flag.load(Ordering::SeqCst) => {
+                return Ok(StreamedTurnOutcome { cancelled: true, ..Default::default() });
+            }
+            result => result?,
+        };
         apply_sse_json_chunk(
             &val,
             &mut content_acc,
@@ -5883,10 +6422,16 @@ async fn call_chat_completions_streaming(
                     cancelled: true,
                 });
             }
-            let next_chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
-                .await
-                .map_err(|_| "模型流式响应超时".to_string())?
-                .map_err(|_| "读取流式响应失败".to_string())?;
+            let read_chunk = async {
+                tokio::time::timeout(Duration::from_secs(90), resp.chunk())
+                    .await
+                    .map_err(|_| "模型流式响应超时".to_string())?
+                    .map_err(|_| "读取流式响应失败".to_string())
+            };
+            let next_chunk = match await_with_cancel(read_chunk, Some(cancel_flag)).await {
+                Err(_) if cancel_flag.load(Ordering::SeqCst) => continue,
+                result => result?,
+            };
             if let Some(bytes) = &next_chunk {
                 // CR 立即结束当前行；只跳过紧跟它的 LF，即使两者跨网络块。
                 for &byte in bytes.iter() {

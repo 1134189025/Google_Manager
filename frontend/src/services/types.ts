@@ -816,9 +816,10 @@ export interface AgentProposal {
     | string;
   targetLabel: string;
   reason: string;
-  status: 'pending' | 'applied' | 'rejected' | string;
+  status: 'pending' | 'applied' | 'rejected' | 'stale' | string;
   payload: Record<string, any>;
   diffs: AgentProposalDiffRow[];
+  baseline?: { digest: string; memberIds?: number[] };
 }
 
 export interface AgentMessageItem {

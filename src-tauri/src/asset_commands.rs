@@ -1199,7 +1199,8 @@ pub async fn send_agent_message(
     };
 
     let stream_id = uuid::Uuid::new_v4().to_string();
-    let cancel_flag = streams.register(&stream_id);
+    let cancel_flag = streams.register(&stream_id)?;
+    // 持有到命令返回：失败说明也要先落库，才能放行下一轮。
     let _stream_guard = StreamRegistrationGuard::new(&streams, stream_id.clone());
 
     // Pi-Agent 自动上下文压缩检查：estimated_tokens + 本次提问 > context_window - reserve_tokens
@@ -1243,9 +1244,9 @@ pub async fn send_agent_message(
         }
     }
 
-    // 若用户在自动压缩期间点击停止生成，不再写入用户消息或空助手回复，直接结束本轮
+    // 提问尚未落库，按失败返回，由界面撤回气泡并还原输入
     if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-        let conn = crate::commands::account_connection(&db, generation)?;
+        drop(crate::commands::account_operation(generation)?);
         let _ = app.emit(
             "agent-stream",
             serde_json::json!({
@@ -1254,7 +1255,7 @@ pub async fn send_agent_message(
                 "cancelled": true,
             }),
         );
-        return agent::query_agent_messages(&conn);
+        return Err("已停止生成，提问未发送".to_string());
     }
 
     let (compaction_summary, history) = {
@@ -1284,7 +1285,6 @@ pub async fn send_agent_message(
         &cancel_flag,
     )
     .await;
-    drop(_stream_guard);
 
     let conn = crate::commands::account_connection(&db, generation)?;
     if let Err(err) = turn_res {
@@ -1317,20 +1317,22 @@ pub fn cancel_agent_stream(
 #[tauri::command]
 pub fn apply_agent_proposal(
     db: State<Database>,
+    generation: u64,
     message_id: i64,
     proposal_id: String,
 ) -> Result<AgentMessageItem, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     agent::apply_agent_proposal(&conn, message_id, &proposal_id)
 }
 
 #[tauri::command]
 pub fn reject_agent_proposal(
     db: State<Database>,
+    generation: u64,
     message_id: i64,
     proposal_id: String,
 ) -> Result<AgentMessageItem, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     agent::reject_agent_proposal(&conn, message_id, &proposal_id)
 }
 
