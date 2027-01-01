@@ -199,10 +199,10 @@ pub(crate) fn persist_antigravity_probe(
         updated_tokens,
         outcome.usage.as_ref().map_err(String::as_str),
     )?;
-    let warning = match saved {
-        assets_db::AiUsageWrite::AuthorizationChanged => Some(WARN_INHERITED_AUTH_CHANGED),
-        assets_db::AiUsageWrite::Stale => Some("已跳过过期或重复的订阅检测结果"),
-        assets_db::AiUsageWrite::Applied(_) => None,
+    let (warning, recovered) = match saved {
+        assets_db::AiUsageWrite::AuthorizationChanged => (Some(WARN_INHERITED_AUTH_CHANGED), false),
+        assets_db::AiUsageWrite::Stale => (Some("已跳过过期或重复的订阅检测结果"), false),
+        assets_db::AiUsageWrite::Applied { recovered, .. } => (None, recovered),
     };
     if let Some(warning) = warning {
         tx.commit().map_err(|e| e.to_string())?;
@@ -219,6 +219,7 @@ pub(crate) fn persist_antigravity_probe(
             origin.subscription_id,
             updated_tokens,
             outcome,
+            recovered,
         )
     });
     // 即使账号已删除或改名导致联动失败，也应保留已验证归属的订阅轮换。
@@ -277,6 +278,7 @@ fn persist_antigravity_probe_if_consistent(
     inherited_sub_id: i64,
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
+    recovered: bool,
 ) -> Result<Option<String>, String> {
     if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
@@ -289,10 +291,14 @@ fn persist_antigravity_probe_if_consistent(
         return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
     }
 
-    let patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
-    if !assets_db::newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)? {
+    let mut patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
+    let Some(write_time) = assets_db::inherited_probe_write_time(
+        conn, account_id, &patch.antigravity_checked_at, recovered,
+    )?
+    else {
         return Ok(Some("已跳过过期或重复的账号检测结果".to_string()));
-    }
+    };
+    patch.antigravity_checked_at = write_time;
     let err_opt = outcome.usage.as_ref().err().map(String::as_str);
     let _ = assets_db::save_account_antigravity_result(conn, account_id, None, &patch, err_opt)?;
     let usage_res_ref = match &outcome.usage {
@@ -649,10 +655,14 @@ pub async fn probe_single_account(
             )? {
                 warnings.push(skip_warn);
             } else if outcome.detected_status.is_some() {
-                saved_entitlement = Some(build_antigravity_patch_from_outcome(
-                    &outcome,
-                    "cloud_code_oauth",
-                ));
+                let mut saved = build_antigravity_patch_from_outcome(&outcome, "cloud_code_oauth");
+                // 实际写入的时间可能沿用库中较晚的失败记录。
+                if let Some(at) = assets_db::get_probe_snapshot(&conn, account_id, false)?
+                    .antigravity_checked_at
+                {
+                    saved.antigravity_checked_at = at;
+                }
+                saved_entitlement = Some(saved);
             } else if entitlement_only {
                 warnings.push("本次未取得有效的 Cloud Code 权益等级，请检查反重力 OAuth 授权；历史等级未更新".to_string());
             }
@@ -1375,6 +1385,7 @@ mod tests {
             sub.id,
             &tok,
             &sample_outcome("pro"),
+            false,
         )
         .unwrap();
         assert!(warn_inh.is_none());

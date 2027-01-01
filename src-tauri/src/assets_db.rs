@@ -3012,7 +3012,11 @@ pub(crate) enum AiUsageWrite {
     AuthorizationChanged,
     // 可能已保存合法轮换：调用方仍须提交事务，但不再联动业务结果。
     Stale,
-    Applied(AiSubscription),
+    Applied {
+        subscription: AiSubscription,
+        /// 本次成功并换到新 refresh token，同时清掉了较晚登记的请求用旧令牌留下的失败。
+        recovered: bool,
+    },
 }
 
 /// 先判断授权归属，再独立判断凭据轮换和业务结果的新旧。
@@ -3028,16 +3032,16 @@ pub fn save_ai_usage_result_if_token_unchanged(
     let subscription_id = origin.subscription_id;
     let current = conn
         .query_row(
-            "SELECT s.oauth_token_json, s.oauth_account_id, o.digest, o.applied_seq
+            "SELECT s.oauth_token_json, s.oauth_account_id, o.digest, o.applied_seq, s.usage_error IS NOT NULL
              FROM ai_subscriptions s JOIN temp.ai_oauth_origin o ON o.subscription_id = s.id
              WHERE s.id = ?1 AND o.generation = ?2 AND trim(s.oauth_provider) = ?3 COLLATE NOCASE",
             params![subscription_id, origin.generation, oauth_provider.trim()],
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
-                      row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?)),
+                      row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?, row.get::<_, bool>(4)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((Some(current_raw), account_id, digest, applied_seq)) = current else {
+    let Some((Some(current_raw), account_id, digest, applied_seq, had_error)) = current else {
         return Ok(AiUsageWrite::AuthorizationChanged);
     };
     let Ok(stored) = serde_json::from_str::<crate::ai_quota::StoredOAuthTokens>(&current_raw) else {
@@ -3064,6 +3068,10 @@ pub fn save_ai_usage_result_if_token_unchanged(
     };
     let changed = merged.access_token != stored.access_token
         || merged.refresh_token != stored.refresh_token;
+    let recovered = usage_res.is_ok()
+        && had_error
+        && origin.seq < applied_seq
+        && non_blank(merged.refresh_token.as_deref()) != non_blank(stored.refresh_token.as_deref());
     // 失败结果没有检测时间，只能按请求登记的先后判断。
     let late = match usage_res {
         Ok(usage) => !newer_usage(conn, subscription_id, &usage.checked_at)?,
@@ -3096,10 +3104,13 @@ pub fn save_ai_usage_result_if_token_unchanged(
             if usage_res.is_err() && !changed {
                 merged = stored;
             }
-            AiUsageWrite::Applied(save_ai_usage_result(conn, subscription_id, &merged, usage_res)?)
+            AiUsageWrite::Applied {
+                subscription: save_ai_usage_result(conn, subscription_id, &merged, usage_res)?,
+                recovered,
+            }
         }
     };
-    let applied_seq = if matches!(result, AiUsageWrite::Applied(_)) {
+    let applied_seq = if matches!(result, AiUsageWrite::Applied { .. }) {
         applied_seq.max(origin.seq)
     } else {
         applied_seq
@@ -5777,12 +5788,34 @@ pub fn sync_ai_subscriptions_from_account_probe(
     Ok(())
 }
 
-pub(crate) fn newer_antigravity_probe(
+/// 返回借用订阅授权的检测结果应记录的时间；None 表示库中已有更新的结果，不应写入。
+/// recovered 见 AiUsageWrite::Applied：只放行被旧令牌的授权失效挡住的成功结果。
+pub(crate) fn inherited_probe_write_time(
     conn: &Connection,
     account_id: i64,
     checked_at: &str,
-) -> Result<bool, String> {
-    newer_probe(conn, account_id, "antigravity_checked_at", checked_at)
+    recovered: bool,
+) -> Result<Option<String>, String> {
+    if newer_probe(conn, account_id, "antigravity_checked_at", checked_at)? {
+        return Ok(Some(checked_at.to_string()));
+    }
+    // 账号有自有授权时，库里的失效结论可能来自那份授权，不能由订阅的结果清掉。
+    if !recovered
+        || checked_instant(checked_at).is_none()
+        || matches!(resolve_account_gemini_tokens(conn, account_id)?, Some((_, None)))
+    {
+        return Ok(None);
+    }
+    // 沿用失败记录的时间：检测时间回退会让界面把恢复后的结果当成旧数据丢弃。
+    conn.query_row(
+        "SELECT antigravity_checked_at FROM account_probes
+         WHERE account_id = ?1 AND antigravity_status = 'token_revoked'",
+        [account_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| e.to_string())
 }
 
 fn newer_probe(
@@ -5813,15 +5846,18 @@ pub fn sync_account_probe_from_ai_subscription(
     updated_tokens: &crate::ai_quota::StoredOAuthTokens,
     patch: &AccountAntigravityPatch,
     err_msg: Option<&str>,
+    recovered: bool,
 ) -> Result<Option<i64>, String> {
     let Some(account_id) =
         find_linked_google_account_for_ai_sub(conn, subscription_id, updated_tokens.email.as_deref())?
     else {
         return Ok(None);
     };
-    if !newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)? {
+    let Some(write_time) =
+        inherited_probe_write_time(conn, account_id, &patch.antigravity_checked_at, recovered)?
+    else {
         return Ok(None);
-    }
+    };
     // 账号有自己的授权时，订阅令牌失效、授权范围不足或请求出错不代表账号授权出错；
     // 封禁、待验证、地区或资格不符属于账号本身，仍需同步。自有授权已损坏的账号实际借用订阅授权，不在此列。
     let has_usable_own_oauth = matches!(
@@ -5848,6 +5884,7 @@ pub fn sync_account_probe_from_ai_subscription(
     // 防止后续断开 AI 订阅 OAuth 时在账号侧残留旧令牌。
     // 本次权益来自已匹配账号的 Gemini OAuth 额度刷新，不沿用账号上次的来源。
     let mut synced = patch.clone();
+    synced.antigravity_checked_at = write_time;
     if synced.detected_status.is_some() && synced.entitlement_source.is_none() {
         synced.entitlement_source = Some("ai_subscription_sync".to_string());
     }
@@ -6666,6 +6703,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            false,
         )
         .unwrap();
         assert_eq!(synced_id, Some(acc.id));
@@ -6744,6 +6782,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            false,
         )
         .unwrap();
         assert_eq!(synced, None);
@@ -6896,7 +6935,7 @@ mod tests {
             is_gcp_tos: None,
         };
         save_ai_oauth_tokens(&conn, sub.id, "gemini", &sub_tok).unwrap();
-        let synced = sync_account_probe_from_ai_subscription(&conn, sub.id, &sub_tok, &ultra_patch, None).unwrap();
+        let synced = sync_account_probe_from_ai_subscription(&conn, sub.id, &sub_tok, &ultra_patch, None, false).unwrap();
         assert_eq!(synced, Some(acc.id));
         assert!(!has_own_account_oauth_token(&conn, acc.id, "gemini"));
         let p_sync = get_account_probe_by_id(&conn, acc.id).unwrap();

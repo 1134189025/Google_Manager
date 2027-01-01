@@ -578,7 +578,7 @@ pub async fn refresh_ai_subscription_quota(
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let updated_sub = match assets_db::save_ai_usage_result_if_token_unchanged(
+        let (updated_sub, recovered) = match assets_db::save_ai_usage_result_if_token_unchanged(
             &tx,
             &origin,
             &provider,
@@ -586,7 +586,7 @@ pub async fn refresh_ai_subscription_quota(
             &updated_tokens,
             outcome.usage.as_ref().map_err(String::as_str),
         )? {
-            assets_db::AiUsageWrite::Applied(sub) => sub,
+            assets_db::AiUsageWrite::Applied { subscription, recovered } => (subscription, recovered),
             assets_db::AiUsageWrite::Stale => {
                 tx.commit().map_err(|e| e.to_string())?;
                 return assets_db::get_ai_subscription_by_id(&conn, id);
@@ -604,6 +604,7 @@ pub async fn refresh_ai_subscription_quota(
                 &updated_tokens,
                 &patch,
                 err_opt,
+                recovered,
             )
         }) {
             log::warn!("AI 订阅刷新同步谷歌账号探针失败 (sub_id={}): {}", id, e);
@@ -626,7 +627,7 @@ pub async fn refresh_ai_subscription_quota(
         usage_res.as_ref().map_err(String::as_str),
     )?;
     match saved {
-        assets_db::AiUsageWrite::Applied(updated_sub) => {
+        assets_db::AiUsageWrite::Applied { subscription: updated_sub, .. } => {
             tx.commit().map_err(|e| e.to_string())?;
             Ok(updated_sub)
         }
