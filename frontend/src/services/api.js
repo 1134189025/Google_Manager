@@ -1158,6 +1158,16 @@ const api = {
     async applyAgentProposal(messageId, proposalId) {
         try {
             const data = await adapter.applyAgentProposal(messageId, proposalId);
+            const proposal = data?.proposals?.find(item => item?.id === proposalId);
+            if (proposal?.status === 'stale') {
+                return {
+                    success: false,
+                    data,
+                    message: proposal.baseline
+                        ? '数据在提案生成后已有变化，请让助手重新生成'
+                        : '该提案由旧版本生成，无法核对数据是否变化，请让助手重新生成',
+                };
+            }
             return { success: true, data };
         } catch (error) {
             console.error('Failed to apply agent proposal:', error);

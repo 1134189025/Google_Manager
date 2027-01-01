@@ -1316,20 +1316,22 @@ pub fn cancel_agent_stream(
 #[tauri::command]
 pub fn apply_agent_proposal(
     db: State<Database>,
+    generation: u64,
     message_id: i64,
     proposal_id: String,
 ) -> Result<AgentMessageItem, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     agent::apply_agent_proposal(&conn, message_id, &proposal_id)
 }
 
 #[tauri::command]
 pub fn reject_agent_proposal(
     db: State<Database>,
+    generation: u64,
     message_id: i64,
     proposal_id: String,
 ) -> Result<AgentMessageItem, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = crate::commands::account_connection(&db, generation)?;
     agent::reject_agent_proposal(&conn, message_id, &proposal_id)
 }
 

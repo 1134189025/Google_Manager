@@ -73,6 +73,11 @@ const PROPOSAL_STATUS_STYLE = {
         background: 'var(--bg-elevated)',
         color: 'var(--text-secondary)',
     },
+    stale: {
+        label: '已失效，请重新生成',
+        background: 'var(--bg-elevated)',
+        color: 'var(--text-secondary)',
+    },
 };
 
 function formatDiffValue(val) {
@@ -1272,6 +1277,9 @@ const AgentView = ({
                 return;
             }
             if (!res?.success || !res.data) {
+                if (res?.data) {
+                    setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
+                }
                 onNotify?.(res?.message || '处理提案失败', 'error');
                 return;
             }
@@ -1356,6 +1364,9 @@ const AgentView = ({
                     failedCount += 1;
                     if (!firstError && res?.message) {
                         firstError = toDisplayText(res.message);
+                    }
+                    if (res?.data) {
+                        setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
                     }
                 }
             }
