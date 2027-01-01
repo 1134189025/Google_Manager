@@ -1334,12 +1334,20 @@ const AgentView = ({
         const epoch = sessionEpochRef.current;
         let successCount = 0;
         let failedCount = 0;
+        let staleCount = 0;
         let firstError = '';
         try {
             for (const propId of initialPendingIds) {
                 if (sessionEpochRef.current !== epoch) break;
                 const currentProp = latestProposals.find(p => p.id === propId && isActionablePending(p));
-                if (!currentProp) continue;
+                if (!currentProp) {
+                    // 已被本批前面的提案连带失效，不再发送
+                    if (latestProposals.some(p => p.id === propId && p.status === 'stale')) {
+                        staleCount += 1;
+                        firstError = firstError || '与已执行的提案矛盾或目标已不存在，请让助手重新生成';
+                    }
+                    continue;
+                }
 
                 setActingProposalKey(`${messageId}:${propId}`);
                 let res;
@@ -1368,7 +1376,12 @@ const AgentView = ({
                     setMessages(prev => prev.map(m => (m && m.id === messageId ? res.data : m)));
                 } else {
                     if (sessionEpochRef.current !== epoch) break;
-                    failedCount += 1;
+                    // 失败但带回消息，表示提案已被后端判为失效
+                    if (res?.data) {
+                        staleCount += 1;
+                    } else {
+                        failedCount += 1;
+                    }
                     if (!firstError && res?.message) {
                         firstError = toDisplayText(res.message);
                     }
@@ -1400,11 +1413,16 @@ const AgentView = ({
                 if (sessionEpochRef.current !== epoch) return;
             }
 
-            if (failedCount > 0) {
+            if (failedCount > 0 || staleCount > 0) {
                 const detail = firstError ? `（${firstError}）` : '';
                 const refreshSuffix = refreshFailed ? '；且部分页面数据刷新失败' : '';
+                const counts = [
+                    `成功 ${successCount} 项`,
+                    staleCount > 0 && `已失效未执行 ${staleCount} 项`,
+                    failedCount > 0 && `失败 ${failedCount} 项`,
+                ].filter(Boolean).join('，');
                 onNotify?.(
-                    `${action === 'apply' ? '应用' : '跳过'}完成：成功 ${successCount} 项，失败 ${failedCount} 项${detail}${refreshSuffix}`,
+                    `${action === 'apply' ? '应用' : '跳过'}完成：${counts}${detail}${refreshSuffix}`,
                     'error',
                 );
             } else if (successCount > 0 && refreshFailed) {
