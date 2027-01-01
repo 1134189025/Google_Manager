@@ -3433,7 +3433,7 @@ async fn execute_full_probe(
                             Ok(flow) => {
                                 let note_str = match flow.credits {
                                     Some(cr) => format!("Flow {:.0} 积分", cr),
-                                    None => "Flow 已探测".to_string(),
+                                    None => "Flow 未返回积分，已保留原有数值".to_string(),
                                 };
                                 notes.push(note_str);
                                 let patch = AccountFlowPatch {
@@ -5842,7 +5842,7 @@ async fn execute_protocol_probe(
                                 Ok(flow) => {
                                     notes.push(match flow.credits {
                                         Some(cr) => format!("Flow {:.0} 积分", cr),
-                                        None => "Flow 已探测".to_string(),
+                                        None => "Flow 未返回积分，已保留原有数值".to_string(),
                                     });
                                     let patch = AccountFlowPatch {
                                         flow_credits: flow.credits,

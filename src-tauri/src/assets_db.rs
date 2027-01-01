@@ -5317,6 +5317,10 @@ pub fn save_account_flow_result(
                  flow_error = ?2,
                  flow_checked_at = ?3,
                  last_checked_at = ?3,
+                 flow_paygate_tier = COALESCE(?5, flow_paygate_tier),
+                 flow_sku = COALESCE(?6, flow_sku),
+                 flow_service_tier = COALESCE(?7, flow_service_tier),
+                 flow_refresh_time = COALESCE(?8, flow_refresh_time),
                  updated_at = CURRENT_TIMESTAMP
              WHERE account_id = ?4",
             params![
@@ -5324,6 +5328,10 @@ pub fn save_account_flow_result(
                 patch.flow_error,
                 patch.flow_checked_at,
                 account_id,
+                patch.flow_paygate_tier,
+                patch.flow_sku,
+                patch.flow_service_tier,
+                patch.flow_refresh_time,
             ],
         )
         .map_err(|e| e.to_string())?;

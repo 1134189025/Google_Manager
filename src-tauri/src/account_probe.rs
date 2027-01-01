@@ -976,19 +976,22 @@ pub async fn probe_single_account(
                 let flow_res =
                     google_protocol::flow::probe_flow_credits(session.jar(), &proto_config).await;
                 let patch = match flow_res {
-                    Ok(r) => AccountFlowPatch {
-                        flow_credits: r.credits,
-                        flow_subscription_credits: r.subscription_credits,
-                        flow_topup_credits: r.top_up_credits,
-                        flow_paygate_tier: r.user_paygate_tier,
-                        flow_sku: r.sku,
-                        flow_service_tier: r.service_tier,
-                        flow_refresh_time: r.refresh_time,
-                        flow_status: Some(r.state),
-                        flow_error: r.error,
-                        flow_checked_at: r.checked_at,
-                        clear_credits_on_error: false,
-                    },
+                    Ok(r) => {
+                        warnings.extend(r.error.clone());
+                        AccountFlowPatch {
+                            flow_credits: r.credits,
+                            flow_subscription_credits: r.subscription_credits,
+                            flow_topup_credits: r.top_up_credits,
+                            flow_paygate_tier: r.user_paygate_tier,
+                            flow_sku: r.sku,
+                            flow_service_tier: r.service_tier,
+                            flow_refresh_time: r.refresh_time,
+                            flow_status: Some(r.state),
+                            flow_error: r.error,
+                            flow_checked_at: r.checked_at,
+                            clear_credits_on_error: false,
+                        }
+                    }
                     Err(err) => {
                         let is_unauth = matches!(
                             err,
