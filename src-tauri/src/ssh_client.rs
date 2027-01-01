@@ -19,7 +19,9 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use crate::assets_db::{ServerItem, ServerProbeUpdate};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+/// 终端与 SFTP 由用户发起，登录可能要等手机确认
+const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_CHANNEL_TIMEOUT: Duration = Duration::from_secs(20);
 /// 关闭通道与断开都要向会话任务的有界队列投递，任务卡住时投递本身也会一直等待
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -274,6 +276,7 @@ async fn disconnect_bounded(session: &Handle<TofuClientHandler>) {
 
 async fn connect_and_authenticate(
     server: &ServerItem,
+    auth_timeout: Duration,
 ) -> Result<(Handle<TofuClientHandler>, Option<String>), String> {
     let host_key_state = Arc::new(Mutex::new(HostKeyState {
         expected: server.host_fingerprint.clone(),
@@ -328,7 +331,7 @@ async fn connect_and_authenticate(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "服务器尚未填写登录密码或私钥".to_string())?;
 
-    let auth_res = tokio::time::timeout(AUTH_TIMEOUT, async {
+    let auth_res = tokio::time::timeout(auth_timeout, async {
         if server.auth_kind == "key" {
             let passphrase = server.passphrase.as_deref().filter(|s| !s.is_empty());
             let key = decode_secret_key(cred, passphrase)
@@ -363,7 +366,7 @@ async fn connect_and_authenticate(
             disconnect_bounded(&session).await;
             return Err(format!(
                 "认证超时：服务器在 {} 秒内没有完成登录验证",
-                AUTH_TIMEOUT.as_secs()
+                auth_timeout.as_secs()
             ));
         }
     };
@@ -916,7 +919,7 @@ pub fn parse_services_output(raw: &str) -> ServerServicesSnapshot {
 pub async fn probe_server_remote(
     server: &ServerItem,
 ) -> Result<(ServerProbeUpdate, Option<String>), String> {
-    let (session, newly_pinned) = connect_and_authenticate(server).await?;
+    let (session, newly_pinned) = connect_and_authenticate(server, PROBE_AUTH_TIMEOUT).await?;
     let probe_res = exec_remote_script(&session, PROBE_SCRIPT).await;
     let metrics = match probe_res {
         Ok(raw) => parse_probe_output(&raw),
@@ -1002,7 +1005,7 @@ impl SshSessionManager {
         rows: u32,
     ) -> Result<(SshSessionInfo, Option<String>), String> {
         let lifetime = Arc::clone(&self.terminal_lifetime);
-        let (handle, newly_pinned) = connect_and_authenticate(server).await?;
+        let (handle, newly_pinned) = connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
         let mut channel = handle
             .channel_open_session()
             .await
@@ -1212,7 +1215,7 @@ pub fn validate_remote_path(path: &str) -> Result<String, String> {
 async fn open_sftp(
     server: &ServerItem,
 ) -> Result<(Handle<TofuClientHandler>, SftpSession, Option<String>), String> {
-    let (handle, pinned) = connect_and_authenticate(server).await?;
+    let (handle, pinned) = connect_and_authenticate(server, INTERACTIVE_AUTH_TIMEOUT).await?;
     let channel = handle
         .channel_open_session()
         .await
