@@ -6967,7 +6967,11 @@ mod tests {
             is_gcp_tos: None,
         };
         save_ai_oauth_tokens(&conn, sub.id, "gemini", &sub_tok).unwrap();
-        let synced = sync_account_probe_from_ai_subscription(&conn, sub.id, &sub_tok, &ultra_patch, None, false).unwrap();
+        let later_patch = AccountAntigravityPatch {
+            antigravity_checked_at: "2026-12-12T02:00:00Z".to_string(),
+            ..ultra_patch.clone()
+        };
+        let synced = sync_account_probe_from_ai_subscription(&conn, sub.id, &sub_tok, &later_patch, None, false).unwrap();
         assert_eq!(synced, Some(acc.id));
         assert!(!has_own_account_oauth_token(&conn, acc.id, "gemini"));
         let p_sync = get_account_probe_by_id(&conn, acc.id).unwrap();

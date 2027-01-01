@@ -7259,7 +7259,7 @@ mod tests {
         limited_cfg.max_tokens = 16_384;
         assert_eq!(compaction_max_tokens_override(&limited_cfg), Some(4_096));
 
-        // build_compaction_prompt 总字符上限守卫：海量待压缩消息自动截断最早条目
+        // build_compaction_prompt 总字符上限守卫：从最早的消息开始只归档放得下的完整轮次，其余留待后续压缩
         let huge_msgs: Vec<AgentMessageItem> = (1..=40)
             .map(|idx| AgentMessageItem {
                 id: idx,
@@ -7273,8 +7273,8 @@ mod tests {
         let prompt = build_compaction_prompt(None, &huge_msgs, None);
         let user_content = prompt[1].get("content").and_then(|v| v.as_str()).unwrap();
         assert!(user_content.chars().count() <= COMPACTION_TRANSCRIPT_MAX_CHARS + 500);
-        assert!(user_content.contains("早期"));
-        assert!(user_content.contains("第 40 条长日志"));
+        assert!(user_content.contains("第 1 条长日志"));
+        assert!(!user_content.contains("第 40 条长日志"));
 
         // 事务校验：正常落库、并发冲突拒绝、清空后拒绝幽灵摘要复活
         let u1 = insert_agent_message(&conn, "user", "第一轮问题", &[]).unwrap();
