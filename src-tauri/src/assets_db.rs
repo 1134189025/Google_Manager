@@ -2974,6 +2974,17 @@ fn checked_instant(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     (instant.timestamp_subsec_nanos() < 1_000_000_000).then_some(instant)
 }
 
+const CLOCK_TOLERANCE_MINUTES: i64 = 2;
+
+/// 系统时钟曾偏快时会留下未来的检测时间，不能据此拒绝之后的新结果。
+fn is_ahead_of_clock<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> bool {
+    *time > chrono::Utc::now() + chrono::Duration::minutes(CLOCK_TOLERANCE_MINUTES)
+}
+
+fn stored_checked_instant(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    checked_instant(raw).filter(|time| !is_ahead_of_clock(time))
+}
+
 // 两处时间不一致时以较新的有效值为准。坏值不能永久挡住修复，但无效新时间不能覆盖已有结果。
 fn newer_usage(
     conn: &Connection,
@@ -2992,8 +3003,8 @@ fn newer_usage(
         .map_err(|e| e.to_string())?;
     let embedded = raw.as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .and_then(|json| checked_instant(json.get("checked_at")?.as_str()?));
-    let latest = column.as_deref().and_then(checked_instant).max(embedded);
+        .and_then(|json| stored_checked_instant(json.get("checked_at")?.as_str()?));
+    let latest = column.as_deref().and_then(stored_checked_instant).max(embedded);
     Ok(latest.is_none_or(|previous| incoming > previous))
 }
 
@@ -5141,7 +5152,9 @@ pub fn save_account_browser_login_status(
     ).map_err(|_| "无法确认原登录状态")?;
     if let Some(at) = old_at.as_deref().filter(|s| !s.trim().is_empty()) {
         let old = stored_probe_instant(at)?;
-        if incoming < old || (incoming == old && old_status.as_deref() != Some(status)) {
+        if !is_ahead_of_clock(&old)
+            && (incoming < old || (incoming == old && old_status.as_deref() != Some(status)))
+        {
             return Err("登录状态已过期或同刻冲突，已保留原记录".into());
         }
     } else if old_status.is_some() {
@@ -5367,7 +5380,8 @@ pub fn save_account_appeal_result(
     let mut latest = (incoming, patch.appeal_checked_at.as_str());
     if let Some(at) = previous.appeal_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
         let old = stored_probe_instant(at)?;
-        if old_rank == new_rank {
+        let trusted = !is_ahead_of_clock(&old);
+        if trusted && old_rank == new_rank {
             let same = previous.appeal_outcome == patch.appeal_outcome
                 && previous.appeal_mode == patch.appeal_mode
                 && previous.appeal_message == patch.appeal_message;
@@ -5376,7 +5390,7 @@ pub fn save_account_appeal_result(
             }
         }
         // 更强的回执可以迟到，但不能使全局检测时间回退。
-        if old > incoming {
+        if trusted && old > incoming {
             latest = (old, at);
         }
     } else if old_rank == new_rank && (previous.appeal_outcome.is_some()
@@ -5385,7 +5399,7 @@ pub fn save_account_appeal_result(
     }
     if let Some(at) = previous.last_checked_at.as_deref().filter(|s| !s.trim().is_empty()) {
         let global = stored_probe_instant(at)?;
-        if global >= latest.0 {
+        if !is_ahead_of_clock(&global) && global >= latest.0 {
             latest = (global, at);
         }
     }
@@ -5789,7 +5803,7 @@ fn newer_probe(
         .optional()
         .map_err(|e| e.to_string())?
         .flatten();
-    Ok(previous.as_deref().and_then(checked_instant).is_none_or(|dt| incoming > dt))
+    Ok(previous.as_deref().and_then(stored_checked_instant).is_none_or(|dt| incoming > dt))
 }
 
 /// 双向联动：AI 订阅页刷新 Gemini 额度后，同步回写关联谷歌账号的探针状态与四档权益

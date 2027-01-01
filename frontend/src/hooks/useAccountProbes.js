@@ -44,6 +44,11 @@ function membershipChanged(next, prev) {
     return MEMBERSHIP_FIELDS.some(key => (next?.[key] ?? null) !== (prev?.[key] ?? null));
 }
 
+// 与后端一致：系统时钟曾偏快时留下的未来时间不可信，不能挡住之后的新结果。
+function isAheadOfClock(ms) {
+    return ms > Date.now() + 2 * 60 * 1000;
+}
+
 // Date.parse 统一时区，但只精确到毫秒；Rust RFC3339 还可能携带微秒、纳秒。
 function compareProbeTime(next, prev, field = 'membershipCheckedAt') {
     const a = next?.[field];
@@ -53,6 +58,7 @@ function compareProbeTime(next, prev, field = 'membershipCheckedAt') {
     const msB = Date.parse(b);
     if (!Number.isFinite(msA)) return Number.isFinite(msB) ? -1 : 0;
     if (!Number.isFinite(msB)) return 1;
+    if (isAheadOfClock(msA) !== isAheadOfClock(msB)) return isAheadOfClock(msA) ? -1 : 1;
     const fraction = value => Number((value.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0'));
     return msA - msB || fraction(a) - fraction(b);
 }
@@ -581,7 +587,7 @@ export default function useAccountProbes({
                 const p = probesRef.current[acc.id];
                 if (!p || (!p.hasGeminiOauth && !p.hasColabOauth)) continue;
                 const lastTs = p.lastCheckedAt ? Date.parse(p.lastCheckedAt) : NaN;
-                if (Number.isNaN(lastTs) || now - lastTs >= thresholdMs) {
+                if (Number.isNaN(lastTs) || isAheadOfClock(lastTs) || now - lastTs >= thresholdMs) {
                     dueIds.push(acc.id);
                 }
             }
