@@ -22,6 +22,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -136,10 +138,36 @@ pub struct BrowserSettingsView {
     pub platform: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize)]
 pub struct OpenBrowserResult {
     pub action: String,
     pub first_launch: bool,
+    /// 新启动的浏览器进程；经 macOS `open` 启动时无法跟踪，为 None
+    #[serde(skip)]
+    pub process: Option<LaunchedProcess>,
+}
+
+/// 已启动的浏览器进程，只用来判断是否退出；丢弃时不影响浏览器
+#[derive(Debug)]
+pub struct LaunchedProcess {
+    /// Unix 上由回收线程 wait 之后置位
+    #[cfg(unix)]
+    exited: Arc<AtomicBool>,
+    #[cfg(not(unix))]
+    child: std::process::Child,
+}
+
+impl LaunchedProcess {
+    pub fn has_exited(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            self.exited.load(Ordering::SeqCst)
+        }
+        #[cfg(not(unix))]
+        {
+            matches!(self.child.try_wait(), Ok(Some(_)))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -194,7 +222,7 @@ pub enum ProfileOwnership {
     Ours,
     Foreign,
     Unmarked,
-    /// 标记读取失败或内容异常
+    /// 标记读取失败、超长或内容异常
     Unverified,
 }
 
@@ -219,7 +247,13 @@ impl<T> WithSkips<T> {
         push_reset_error(&mut self.skip_reasons, format!("{} {}", label, holder.describe()));
     }
 
-    pub fn skip_unowned(&mut self, profile_key: &str, ownership: ProfileOwnership) {
+    /// `account` 为目录对应的账号邮箱，没有对应账号时为 None
+    pub fn skip_unowned(
+        &mut self,
+        profile_key: &str,
+        account: Option<&str>,
+        ownership: ProfileOwnership,
+    ) {
         let (count, reason) = match ownership {
             ProfileOwnership::Ours => return,
             ProfileOwnership::Foreign => (&mut self.skipped_foreign, "属于另一套数据"),
@@ -227,7 +261,11 @@ impl<T> WithSkips<T> {
             ProfileOwnership::Unverified => (&mut self.skipped_unverified, "归属标记无法读取"),
         };
         *count += 1;
-        push_reset_error(&mut self.unowned_dirs, format!("{}（{}）", profile_key, reason));
+        let detail = match account {
+            Some(email) => format!("{}（{}，{}）", profile_key, email, reason),
+            None => format!("{}（{}）", profile_key, reason),
+        };
+        push_reset_error(&mut self.unowned_dirs, detail);
     }
 }
 
@@ -958,7 +996,7 @@ pub fn set_owner_id(id: String) {
 fn read_owner_marker(dir: &Path) -> ProfileOwnership {
     let path = dir.join(OWNER_MARKER_FILE);
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() && meta.len() <= OWNER_MARKER_MAX_BYTES => {}
         Ok(_) => return ProfileOwnership::Unverified,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProfileOwnership::Unmarked,
         Err(_) => return ProfileOwnership::Unverified,
@@ -1015,15 +1053,30 @@ pub fn mark_profile_owner(profile_dir: &Path) {
     }
 }
 
-/// 配置目录（含 macOS 缓存镜像）的归属；镜像明确不属于本套数据时不认作自己的
-pub fn profile_ownership(profile_dir: &Path) -> ProfileOwnership {
+/// 删除判定：本套数据的目录可删；没有标记的旧目录仅在有账号对应时可删；属于另一套或标记异常的一律保留。
+/// 用户明确选中账号重置时不经过此判定
+pub fn check_removable(profile_dir: &Path, has_account: bool) -> Result<(), ProfileOwnership> {
+    let absent = fs::symlink_metadata(profile_dir)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if absent && cache_mirror(profile_dir).is_none() {
+        return Ok(());
+    }
+    match profile_ownership(profile_dir) {
+        ProfileOwnership::Ours => Ok(()),
+        ProfileOwnership::Unmarked if has_account => Ok(()),
+        other => Err(other),
+    }
+}
+
+/// 配置目录（含 macOS 缓存镜像）的归属；镜像属于另一套或标记异常时以镜像为准
+fn profile_ownership(profile_dir: &Path) -> ProfileOwnership {
     let mirror = cache_mirror(profile_dir).map(|dir| read_owner_marker(&dir));
     if !is_real_dir(profile_dir) {
         return mirror.unwrap_or(ProfileOwnership::Unverified);
     }
     match (read_owner_marker(profile_dir), mirror) {
         (
-            ProfileOwnership::Ours,
+            ProfileOwnership::Ours | ProfileOwnership::Unmarked,
             Some(other @ (ProfileOwnership::Foreign | ProfileOwnership::Unverified)),
         ) => other,
         (own, _) => own,
@@ -1403,7 +1456,7 @@ fn next_staging_path(root: &Path, dir_name: &str) -> PathBuf {
     ))
 }
 
-/// 尽力清扫历史异常中断遗留的 `.gm-resetting-*` 暂存目录（跳过其他并发线程正在使用的活暂存目录，且不跟随符号链接）
+/// 尽力清扫历史异常中断遗留的 `.gm-resetting-*` 暂存目录（跳过其他并发线程正在使用的活暂存目录与另一套数据的暂存目录，且不跟随符号链接）
 pub fn cleanup_stale_staging_dirs(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -1415,6 +1468,10 @@ pub fn cleanup_stale_staging_dirs(root: &Path) {
             || !is_real_dir(&path)
             || is_active_staging_dir(&path)
         {
+            continue;
+        }
+        if read_owner_marker(&path) == ProfileOwnership::Foreign {
+            log::info!("保留属于另一套数据的重置暂存目录 {}", path.display());
             continue;
         }
         if let Err(e) = remove_dir_all_force(&path) {
@@ -1520,6 +1577,10 @@ fn remove_profile_dir_completely(
         if moved_dir {
             // 原目录已原子移入暂存目录并由 ActiveStagingGuard 保护，此时统计体积既精准又避免重命名前自持读句柄
             dir_before_bytes = dir_size(&staging);
+            // 已决定删除的目录若带着另一套的标记，删除中断后会被清扫逻辑当作对方的而永久残留
+            if read_owner_marker(&staging) == ProfileOwnership::Foreign {
+                let _ = fs::remove_file(staging.join(OWNER_MARKER_FILE));
+            }
             // 原路径已瞬间恢复空白；尽力彻底删除暂存目录（遇短暂杀软占用重试数次）
             let cleanup_attempts = attempts.min(5);
             let mut staging_last_err: Option<std::io::Error> = None;
@@ -1880,10 +1941,10 @@ pub fn statuses(root: &Path, emails: &[String]) -> HashMap<String, String> {
 }
 
 /// 以独立进程启动浏览器，不等待其退出；关闭管理器不影响已打开的浏览器
-fn spawn_detached(browser: &Path, args: &[OsString]) -> Result<(), String> {
+fn spawn_detached(browser: &Path, args: &[OsString]) -> Result<Option<LaunchedProcess>, String> {
     #[cfg(target_os = "macos")]
     if let Some(bundle) = enclosing_app_bundle(browser) {
-        return open_app_bundle(&bundle, args);
+        return open_app_bundle(&bundle, args).map(|()| None);
     }
 
     let mut command = Command::new(browser);
@@ -1916,18 +1977,22 @@ fn spawn_detached(browser: &Path, args: &[OsString]) -> Result<(), String> {
         .map_err(|e| format!("启动浏览器失败 {}: {}", browser.display(), e))?;
 
     #[cfg(unix)]
-    {
+    let process = {
         let mut child = child;
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = exited.clone();
         // 回收直系子进程，防止非 .app 独立二进制退出后变僵尸进程（SZOMB）
         std::thread::spawn(move || {
             let _ = child.wait();
+            exited_flag.store(true, Ordering::SeqCst);
         });
-    }
+        LaunchedProcess { exited }
+    };
 
     #[cfg(not(unix))]
-    let _ = child;
+    let process = LaunchedProcess { child };
 
-    Ok(())
+    Ok(Some(process))
 }
 
 /// macOS：用 `open -n -a <应用包> --args ...` 启动一个新的浏览器实例。
@@ -1971,6 +2036,7 @@ pub fn open_profile(
             return Ok(OpenBrowserResult {
                 action: ACTION_FOCUSED.to_string(),
                 first_launch: false,
+                process: None,
             });
         }
         // 浏览器在后台运行但没有可见窗口：再次启动会由已运行的实例新开一个窗口
@@ -1978,15 +2044,17 @@ pub fn open_profile(
         return Ok(OpenBrowserResult {
             action: ACTION_NEW_WINDOW.to_string(),
             first_launch: false,
+            process: None,
         });
     }
 
     let first_launch = !dir.is_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器配置目录失败: {}", e))?;
-    spawn_detached(browser, &build_launch_args(&dir, email, first_launch))?;
+    let process = spawn_detached(browser, &build_launch_args(&dir, email, first_launch))?;
     Ok(OpenBrowserResult {
         action: ACTION_LAUNCHED.to_string(),
         first_launch,
+        process,
     })
 }
 
@@ -2015,18 +2083,20 @@ pub fn open_profile_with_url(
         return Ok(OpenBrowserResult {
             action: ACTION_FOCUSED.to_string(),
             first_launch: false,
+            process: None,
         });
     }
 
     let first_launch = !dir.is_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器配置目录失败: {}", e))?;
-    spawn_detached(
+    let process = spawn_detached(
         browser,
         &build_launch_args_with_url(&dir, email, Some(&valid_url), first_launch),
     )?;
     Ok(OpenBrowserResult {
         action: ACTION_LAUNCHED.to_string(),
         first_launch,
+        process,
     })
 }
 

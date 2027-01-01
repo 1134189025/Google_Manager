@@ -699,7 +699,7 @@ const BrowserSettingsDialog = ({
                                         <div className="text-[11px] leading-5" style={{ color: 'var(--warning)' }}>
                                             <p>
                                                 已保留 {unowned.total} 个无法确认属于本套数据的配置（{unowned.reason}）。
-                                                请在 {unowned.root || '配置目录'} 中核对，确认不再需要后可手动删除。
+                                                请在 {unowned.root || '配置目录'} 中核对，确认不再需要后可手动删除；有账号对应的也可在账号列表中单独重置。
                                             </p>
                                             {unowned.dirs.length > 0 && (
                                                 <p className="font-mono">
@@ -737,7 +737,7 @@ const BrowserSettingsDialog = ({
                                         </div>
                                     </div>
                                     <p className="text-[11px] gm-text-3 leading-5">
-                                        「完全重置全部浏览器」会彻底删除所有账号的独立配置目录（登录态、Cookie、扩展与本地数据）并自动关闭运行中的账号窗口；数据库账号记录本身不受影响。
+                                        「完全重置全部浏览器」会彻底删除本套数据各账号的独立配置目录（登录态、Cookie、扩展与本地数据）并自动关闭运行中的账号窗口；属于另一套数据或归属标记异常的目录会保留并列出；数据库账号记录本身不受影响。
                                     </p>
                                     {hasUnsavedRootChange && (
                                         <p className="text-[11px]" style={{ color: 'var(--warning)' }}>

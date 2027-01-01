@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use crate::browser;
 
 /// 浏览器启动后到能被运行检测识别为止的最长等待
-const LAUNCH_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCH_REGISTER_TIMEOUT: Duration = Duration::from_secs(60);
+/// 无法跟踪启动进程时（macOS 经 open 启动）的最长等待
+const UNTRACKED_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+/// 启动进程可能转交给另一个进程后退出，退出后再留一小段时间等待识别
+const EXIT_GRACE: Duration = Duration::from_millis(800);
 const LAUNCH_REGISTER_POLL: Duration = Duration::from_millis(100);
 /// 连续点击「打开」时，等待上一次打开完成的最长时间
 const OPEN_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,6 +98,26 @@ pub fn acquire_for_open(profile_key: &str) -> Result<ProfileLease, ProfileUse> {
     }
 }
 
+/// 等到浏览器能被识别为运行；启动进程已退出且仍未识别到时提前结束
+fn wait_until_registered(dir: &Path, mut process: Option<browser::LaunchedProcess>) {
+    let mut deadline = Instant::now()
+        + if process.is_some() {
+            LAUNCH_REGISTER_TIMEOUT
+        } else {
+            UNTRACKED_REGISTER_TIMEOUT
+        };
+    while !browser::is_running(dir) {
+        if process.as_mut().is_some_and(|p| p.has_exited()) {
+            process = None;
+            deadline = deadline.min(Instant::now() + EXIT_GRACE);
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(LAUNCH_REGISTER_POLL);
+    }
+}
+
 /// 持有占用打开浏览器，并为配置目录补写归属标记。新启动的浏览器要过一会儿才能被运行检测识别，期间由后台线程继续持有占用
 pub fn open_with_lease(
     lease: ProfileLease,
@@ -102,18 +126,16 @@ pub fn open_with_lease(
 ) -> Result<browser::OpenBrowserResult, String> {
     let result = open();
     browser::mark_profile_owner(profile_dir);
-    let result = result?;
+    let mut result = result?;
     if result.action == browser::ACTION_LAUNCHED {
         let dir = profile_dir.to_path_buf();
+        let process = result.process.take();
         // 线程创建失败时闭包连同占用一起被丢弃，不会残留
         let _ = std::thread::Builder::new()
             .name("gm-browser-open".to_string())
             .spawn(move || {
                 let _lease = lease;
-                let deadline = Instant::now() + LAUNCH_REGISTER_TIMEOUT;
-                while Instant::now() < deadline && !browser::is_running(&dir) {
-                    std::thread::sleep(LAUNCH_REGISTER_POLL);
-                }
+                wait_until_registered(&dir, process);
             });
     }
     Ok(result)

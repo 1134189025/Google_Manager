@@ -1,4 +1,4 @@
-use crate::browser::{self, ProfileOwnership, WithSkips};
+use crate::browser::{self, WithSkips};
 use crate::database::{
     self, build_export_accounts_output, Account, AccountHistory, AccountInput, BackupInfo,
     Database, ExportConfig,
@@ -543,6 +543,7 @@ pub async fn open_account_browser(
                     return Ok(browser::OpenBrowserResult {
                         action: "focused".to_string(),
                         first_launch: false,
+                        process: None,
                     });
                 }
             }
@@ -659,7 +660,7 @@ pub async fn clear_browser_cache(
     .await
 }
 
-/// 按邮箱删除配置目录；仍有账号记录（含回收站）使用该邮箱的会跳过
+/// 按邮箱删除配置目录；仍有账号记录（含回收站）使用该邮箱的会跳过，属于另一套数据或标记异常的保留并报告
 #[tauri::command]
 pub async fn delete_browser_profiles(
     db: State<'_, Database>,
@@ -689,6 +690,14 @@ pub async fn delete_browser_profiles(
                     continue;
                 }
             };
+            let key = dir_profile_key(&dir);
+            if !in_use_keys.contains(key) {
+                // 没有标记的旧目录按刚删除的账号归属处理
+                if let Err(ownership) = browser::check_removable(&dir, true) {
+                    report.skip_unowned(key, Some(&email), ownership);
+                    continue;
+                }
+            }
             let single = browser::delete_profiles(
                 &root,
                 std::slice::from_ref(&email),
@@ -746,7 +755,7 @@ pub async fn get_browser_usage(db: State<'_, Database>) -> Result<browser::Brows
 
 /// 完全重置独立浏览器配置目录（清空登录态、Cookie、扩展与全部本地数据，账号记录不受影响）。
 /// - `account_ids = Some(ids)`：重置指定账号（支持单账号或批量）；空数组直接返回空结果，避免误触全量
-/// - `account_ids = None`：重置全部账号（含回收站）对应的目录，以及归属标记属于本套数据的目录；其余跳过并报告
+/// - `account_ids = None`：重置归属标记属于本套数据的目录，以及有账号（含回收站）对应且没有标记的目录；其余跳过并报告
 /// - `close_running`：默认 `true`，重置前自动关闭目标账号对应的运行中浏览器实例
 #[tauri::command]
 pub async fn reset_browser_profiles(
@@ -806,10 +815,10 @@ pub async fn reset_browser_profiles(
                 }
             };
             let key = dir_profile_key(&dir);
-            if !account_keys.contains(key) {
-                let ownership = browser::profile_ownership(&dir);
-                if ownership != ProfileOwnership::Ours {
-                    report.skip_unowned(key, ownership);
+            if all {
+                let has_account = account_keys.contains(key);
+                if let Err(ownership) = browser::check_removable(&dir, has_account) {
+                    report.skip_unowned(key, has_account.then_some(label.as_str()), ownership);
                     continue;
                 }
             }
@@ -875,9 +884,9 @@ pub async fn clean_orphan_browser_profiles(
             }
         };
         let check_dir = dir.clone();
-        let ownership = run_blocking(move || browser::profile_ownership(&check_dir)).await?;
-        if ownership != ProfileOwnership::Ours {
-            total.skip_unowned(dir_profile_key(&dir), ownership);
+        let removable = run_blocking(move || browser::check_removable(&check_dir, false)).await?;
+        if let Err(ownership) = removable {
+            total.skip_unowned(dir_profile_key(&dir), None, ownership);
             continue;
         }
 
