@@ -149,27 +149,52 @@ const ERR_ACCOUNT_CHANGED_DURING_PROBE: &str =
     "检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果";
 
 /// 先于账号校验写回继承授权：即使账号改邮箱或删除，也不能丢掉订阅已轮换的令牌。
-/// inherited 保存补齐邮箱、发出请求之前的原始订阅授权，不能从当前数据库反推。
+/// origin 保存补齐邮箱、发出请求之前的原始授权，不能从当前数据库反推。
 pub(crate) fn persist_antigravity_probe(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
-    inherited: Option<(assets_db::AiOAuthOrigin, ai_quota::StoredOAuthTokens)>,
+    origin: &assets_db::GeminiRequestOrigin,
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
 ) -> Result<Option<String>, String> {
-    let Some((origin, start)) = inherited else {
-        return persist_antigravity_probe_if_consistent(
-            conn, account_id, expected_email, None, updated_tokens, outcome,
-        );
+    let (origin, start) = match origin {
+        assets_db::GeminiRequestOrigin::Own(own) => {
+            return persist_own_probe(
+                conn,
+                account_id,
+                expected_email,
+                own,
+                updated_tokens,
+                &outcome.checked_at,
+                outcome.usage.is_err(),
+                "Google / 反重力",
+                |tx| {
+                    assets_db::save_account_antigravity_result_in_tx(
+                        tx,
+                        account_id,
+                        &build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth"),
+                        outcome.usage.as_ref().err().map(String::as_str),
+                    )?;
+                    let _ = assets_db::sync_ai_subscriptions_from_account_probe(
+                        tx,
+                        account_id,
+                        updated_tokens,
+                        outcome.usage.as_ref().map_err(String::as_str),
+                    );
+                    Ok(())
+                },
+            );
+        }
+        assets_db::GeminiRequestOrigin::Inherited(origin, start) => (origin, start),
     };
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let saved = assets_db::save_ai_usage_result_if_token_unchanged(
         &tx,
-        &origin,
+        origin,
         "gemini",
-        &start,
+        start,
         updated_tokens,
         outcome.usage.as_ref().map_err(String::as_str),
     )?;
@@ -189,7 +214,7 @@ pub(crate) fn persist_antigravity_probe(
         &tx,
         account_id,
         expected_email,
-        Some(origin.subscription_id),
+        origin.subscription_id,
         updated_tokens,
         outcome,
     );
@@ -201,57 +226,70 @@ pub(crate) fn persist_antigravity_probe(
 const WARN_INHERITED_AUTH_CHANGED: &str =
     "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果";
 
-/// 在写回 Antigravity 探测结果前执行状态一致性校验：
+/// 在同一短事务内核对账号自有授权的归属、保存合法轮换并写入检测结果。
+#[allow(clippy::too_many_arguments)]
+fn persist_own_probe(
+    conn: &Connection,
+    account_id: i64,
+    expected_email: &str,
+    origin: &assets_db::AccountOAuthOrigin,
+    updated_tokens: &ai_quota::StoredOAuthTokens,
+    checked_at: &str,
+    failed: bool,
+    label: &str,
+    save_result: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let write = assets_db::save_account_oauth_rotation(
+        &tx, origin, expected_email, updated_tokens, checked_at, failed,
+    )?;
+    let result = if !assets_db::verify_account_email_unchanged(&tx, account_id, expected_email)? {
+        Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string())
+    } else {
+        match write {
+            assets_db::AccountOAuthWrite::AuthorizationChanged => Ok(Some(format!(
+                "检测期间 {label} OAuth 已断开或重新授权，已跳过写入旧检测结果"
+            ))),
+            assets_db::AccountOAuthWrite::Stale => {
+                Ok(Some(format!("已有更新的 {label} 检测结果，已跳过写入本次结果")))
+            }
+            assets_db::AccountOAuthWrite::Current => save_result(&tx).map(|_| None),
+        }
+    };
+    // 检测结果写入失败时也应保留已验证归属的轮换。
+    tx.commit().map_err(|e| e.to_string())?;
+    result
+}
+
+/// 在写回继承授权的 Antigravity 探测结果前执行状态一致性校验：
 /// 1) 账号未被删除且邮箱未变更（防跨账号串号污染）；
-/// 2) 自有 OAuth 令牌未被断开（防静默复活）；
-/// 3) 继承自 AI 订阅的令牌不落入 account_probes.gemini_oauth_json，仅在源订阅仍连接时更新结果与订阅配额。
+/// 2) 继承自 AI 订阅的令牌不落入 account_probes.gemini_oauth_json，仅在源订阅仍连接时更新结果与订阅配额。
 fn persist_antigravity_probe_if_consistent(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
-    inherited_sub_id: Option<i64>,
+    inherited_sub_id: i64,
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
 ) -> Result<Option<String>, String> {
     if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
     }
-
-    let token_to_store = match inherited_sub_id {
-        None => {
-            if !assets_db::has_own_account_oauth_token(conn, account_id, "gemini") {
-                return Ok(Some(
-                    "检测期间 Google / 反重力 OAuth 已断开，已跳过写入旧检测结果".to_string(),
-                ));
-            }
-            Some(updated_tokens)
-        }
-        Some(sub_id) => {
-            if !assets_db::is_ai_subscription_oauth_connected_for_email(
-                conn,
-                sub_id,
-                expected_email,
-            ) {
-                return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
-            }
-            None
-        }
-    };
+    if !assets_db::is_ai_subscription_oauth_connected_for_email(
+        conn,
+        inherited_sub_id,
+        expected_email,
+    ) {
+        return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
+    }
 
     let patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
-    if inherited_sub_id.is_some()
-        && !assets_db::newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)?
-    {
+    if !assets_db::newer_antigravity_probe(conn, account_id, &patch.antigravity_checked_at)? {
         return Ok(Some("已跳过过期或重复的账号检测结果".to_string()));
     }
     let err_opt = outcome.usage.as_ref().err().map(String::as_str);
-    let _ = assets_db::save_account_antigravity_result(
-        conn,
-        account_id,
-        token_to_store,
-        &patch,
-        err_opt,
-    )?;
+    let _ = assets_db::save_account_antigravity_result(conn, account_id, None, &patch, err_opt)?;
     let usage_res_ref = match &outcome.usage {
         Ok(u) => Ok(u),
         Err(e) => Err(e.as_str()),
@@ -265,24 +303,32 @@ fn persist_antigravity_probe_if_consistent(
     Ok(None)
 }
 
-/// 在写回 Colab 探测结果前执行状态一致性校验（防邮箱变更串号污染 & 防已断开 OAuth 复活）。
+/// 在写回 Colab 探测结果前执行状态一致性校验（防邮箱变更串号污染 & 防旧授权覆盖新授权）。
+/// own_oauth 为 None 表示结果来自网页会话，不涉及自有授权。
 pub(crate) fn persist_colab_probe_if_consistent(
     conn: &Connection,
     account_id: i64,
     expected_email: &str,
-    updated_tokens: Option<&ai_quota::StoredOAuthTokens>,
+    own_oauth: Option<(&assets_db::AccountOAuthOrigin, &ai_quota::StoredOAuthTokens)>,
     patch: &AccountColabPatch,
 ) -> Result<Option<String>, String> {
+    if let Some((origin, updated_tokens)) = own_oauth {
+        return persist_own_probe(
+            conn,
+            account_id,
+            expected_email,
+            origin,
+            updated_tokens,
+            &patch.colab_checked_at,
+            patch.colab_error.is_some(),
+            "Colab",
+            |tx| assets_db::save_account_colab_result(tx, account_id, None, patch).map(|_| ()),
+        );
+    }
     if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
     }
-    if updated_tokens.is_some() && !assets_db::has_own_account_oauth_token(conn, account_id, "colab")
-    {
-        return Ok(Some(
-            "检测期间 Colab OAuth 已断开，已跳过写入旧检测结果".to_string(),
-        ));
-    }
-    let _ = assets_db::save_account_colab_result(conn, account_id, updated_tokens, patch)?;
+    let _ = assets_db::save_account_colab_result(conn, account_id, None, patch)?;
     Ok(None)
 }
 
@@ -511,7 +557,7 @@ pub async fn probe_single_account(
             None
         };
         let col_tok = if run_colab {
-            assets_db::get_account_colab_tokens(&conn, account_id)?
+            assets_db::resolve_account_colab_request(&conn, account_id)?
         } else {
             None
         };
@@ -576,7 +622,6 @@ pub async fn probe_single_account(
     // 阶段 A：执行 Antigravity / 账号权益探测（纯后台 HTTP OAuth + 可选 1-Token 预检）
     if run_antigravity {
         if let Some((mut tokens, origin)) = gemini_tokens_opt {
-            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(account_before.email.clone());
             }
@@ -593,7 +638,7 @@ pub async fn probe_single_account(
                 &conn,
                 account_id,
                 &account_before.email,
-                inherited,
+                &origin,
                 &updated_tokens,
                 &outcome,
             )? {
@@ -711,7 +756,7 @@ pub async fn probe_single_account(
     // 阶段 C：Colab 剩余计算单元三级链路（OAuth 优先 -> 纯协议 Cookie -> 可选独立浏览器兜底）
     if run_colab {
         let checked_at = Utc::now().to_rfc3339();
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             // 链路 1：Colab OAuth
             let (updated_tokens, res) = colab_probe::fetch_colab_usage_oauth_with_options(
                 tokens,
@@ -747,7 +792,7 @@ pub async fn probe_single_account(
                 &conn,
                 account_id,
                 &account_before.email,
-                Some(&updated_tokens),
+                Some((&colab_origin, &updated_tokens)),
                 &patch,
             )? {
                 warnings.push(skip_warn);
@@ -1250,13 +1295,16 @@ mod tests {
         assets_db::save_account_oauth_tokens(&conn, acc.id, "gemini", &tok).unwrap();
         assets_db::save_account_oauth_tokens(&conn, acc.id, "colab", &tok).unwrap();
 
+        let (_, own_g) = assets_db::resolve_account_gemini_request(&conn, acc.id).unwrap().unwrap();
+        let (_, own_c) = assets_db::resolve_account_colab_request(&conn, acc.id).unwrap().unwrap();
+
         // 1. 探测期间断开 OAuth：写回必须跳过，绝不复活已断开的 Gemini / Colab 令牌
         assets_db::disconnect_account_oauth(&conn, acc.id, "gemini").unwrap();
-        let warn_g = persist_antigravity_probe_if_consistent(
+        let warn_g = persist_antigravity_probe(
             &conn,
             acc.id,
             "old@gmail.com",
-            None,
+            &own_g,
             &tok,
             &sample_outcome("ultra"),
         )
@@ -1280,7 +1328,7 @@ mod tests {
             &conn,
             acc.id,
             "old@gmail.com",
-            Some(&tok),
+            Some((&own_c, &tok)),
             &colab_patch,
         )
         .unwrap();
@@ -1316,7 +1364,7 @@ mod tests {
             &conn,
             acc.id,
             "old@gmail.com",
-            Some(sub.id),
+            sub.id,
             &tok,
             &sample_outcome("pro"),
         )
@@ -1350,11 +1398,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(persist_antigravity_probe_if_consistent(
+        assert!(persist_antigravity_probe(
             &conn,
             acc.id,
             "old@gmail.com",
-            None,
+            &own_g,
             &tok,
             &sample_outcome("ultra"),
         )

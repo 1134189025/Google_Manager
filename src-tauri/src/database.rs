@@ -626,6 +626,17 @@ pub fn set_or_cycle_status_internal(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("开启事务失败: {}", e))?;
+    set_or_cycle_status_in_tx(&tx, id, target_status, mark_manual_lock)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    get_account_by_id(conn, id)
+}
+
+fn set_or_cycle_status_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    target_status: Option<&str>,
+    mark_manual_lock: bool,
+) -> Result<(), String> {
     let current: String = tx
         .query_row(
             "SELECT status FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
@@ -651,11 +662,10 @@ pub fn set_or_cycle_status_internal(
         )
         .map_err(|e| e.to_string())?;
         if mark_manual_lock {
-            mark_manual_status_lock_in_tx(&tx, id);
+            mark_manual_status_lock_in_tx(tx, id);
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
-    get_account_by_id(conn, id)
+    Ok(())
 }
 
 /// 切换或直接设置账号 status（inactive / pro / ultra_lite / ultra），视为手动操作并记录手动锁
@@ -674,6 +684,32 @@ pub fn apply_detected_account_status(
     detected_status: &str,
     respect_manual_lock: bool,
 ) -> Result<bool, String> {
+    let Some(normalized) = pending_detected_status(conn, id, detected_status, respect_manual_lock)? else {
+        return Ok(false);
+    };
+    let _ = set_or_cycle_status_internal(conn, id, Some(normalized), false)?;
+    Ok(true)
+}
+
+pub(crate) fn apply_detected_account_status_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    detected_status: &str,
+    respect_manual_lock: bool,
+) -> Result<(), String> {
+    match pending_detected_status(tx, id, detected_status, respect_manual_lock)? {
+        Some(normalized) => set_or_cycle_status_in_tx(tx, id, Some(normalized), false),
+        None => Ok(()),
+    }
+}
+
+// 手动锁生效或等级未变时返回 None。
+fn pending_detected_status<'a>(
+    conn: &Connection,
+    id: i64,
+    detected_status: &'a str,
+    respect_manual_lock: bool,
+) -> Result<Option<&'a str>, String> {
     let normalized = normalize_account_status(detected_status)?;
     if respect_manual_lock && has_account_probes_table(conn) {
         let locked: i64 = conn
@@ -684,7 +720,7 @@ pub fn apply_detected_account_status(
             )
             .unwrap_or(0);
         if locked != 0 {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let current: String = conn
@@ -694,11 +730,7 @@ pub fn apply_detected_account_status(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if current == normalized {
-        return Ok(false);
-    }
-    let _ = set_or_cycle_status_internal(conn, id, Some(normalized), false)?;
-    Ok(true)
+    Ok((current != normalized).then_some(normalized))
 }
 
 /// 切换 status（向后兼容包装：按 inactive -> pro -> ultra_lite -> ultra 循环）

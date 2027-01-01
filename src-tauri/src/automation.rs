@@ -1778,7 +1778,7 @@ async fn execute_automation_item(
                     .ok()
                     .map(|p| p.antigravity_status);
                 let gemini_tokens = assets_db::resolve_account_gemini_request(&conn, account_id)?;
-                let colab_tokens = assets_db::get_account_colab_tokens(&conn, account_id)?;
+                let colab_tokens = assets_db::resolve_account_colab_request(&conn, account_id)?;
                 let gemini_override = ai_quota::load_gemini_oauth_override(&conn);
                 let colab_override = colab_probe::load_colab_oauth_override(&conn);
                 let browser_settings = browser::BrowserSettings {
@@ -2234,9 +2234,9 @@ async fn execute_probe_fast_oauth(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     control: &LoginControl,
     skip_requested: &AtomicBool,
@@ -2272,7 +2272,6 @@ async fn execute_probe_fast_oauth(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, origin)) = gemini_tokens_opt {
-            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -2312,7 +2311,7 @@ async fn execute_probe_fast_oauth(
                         &conn,
                         account_id,
                         email,
-                        inherited,
+                        &origin,
                         &updated_tokens,
                         &outcome,
                     ),
@@ -2354,7 +2353,7 @@ async fn execute_probe_fast_oauth(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -2416,14 +2415,15 @@ async fn execute_probe_fast_oauth(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            match persist_res {
+                Ok(warn) => summary_parts.extend(warn),
+                Err(err) => errors.push(err),
             }
         }
     }
@@ -3056,9 +3056,9 @@ async fn execute_full_probe(
     old_status: &str,
     prev_antigravity_status: Option<&str>,
     creds: &GoogleLoginCredentials,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     effective_browser: Option<&std::path::Path>,
     profiles_root: &std::path::Path,
@@ -3071,7 +3071,6 @@ async fn execute_full_probe(
 
     // ─── Step C1：已有 OAuth 先尝试纯 HTTP 直连快检 ───────────────
     if let Some((mut tokens, origin)) = gemini_tokens_opt {
-        let inherited = origin.map(|source| (source, tokens.clone()));
         if tokens.email.is_none() {
             tokens.email = Some(email.to_string());
         }
@@ -3111,7 +3110,7 @@ async fn execute_full_probe(
                     &conn,
                     account_id,
                     email,
-                    inherited,
+                    &origin,
                     &updated_tokens,
                     &outcome,
                 ),
@@ -3144,7 +3143,9 @@ async fn execute_full_probe(
                     &outcome.health.status,
                     outcome.health.reason_code.as_deref(),
                 );
-                if need_reauth || warn_opt.is_some() {
+                if warn_opt.is_some() {
+                    errors.push("本次检测结果未写入，权益等级未确认，请重新检测".to_string());
+                } else if need_reauth {
                     errors.push("反重力 OAuth 不可用，权益等级未确认，请手动重新授权".to_string());
                 } else {
                     if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
@@ -3173,7 +3174,7 @@ async fn execute_full_probe(
     );
 
     if !inner.stopping.load(Ordering::SeqCst) && !skip_requested.load(Ordering::SeqCst) {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -3236,14 +3237,15 @@ async fn execute_full_probe(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            match persist_res {
+                Ok(warn) => notes.extend(warn),
+                Err(err) => errors.push(err),
             }
         }
     }
@@ -5399,9 +5401,9 @@ async fn execute_protocol_probe(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     control: &LoginControl,
     skip_requested: &AtomicBool,
@@ -5444,7 +5446,6 @@ async fn execute_protocol_probe(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, origin)) = gemini_tokens_opt {
-            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -5484,7 +5485,7 @@ async fn execute_protocol_probe(
                         &conn,
                         account_id,
                         email,
-                        inherited,
+                        &origin,
                         &updated_tokens,
                         &outcome,
                     ),
@@ -5531,7 +5532,7 @@ async fn execute_protocol_probe(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -5609,14 +5610,15 @@ async fn execute_protocol_probe(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            match persist_res {
+                Ok(warn) => notes.extend(warn),
+                Err(err) => errors.push(err),
             }
         }
     }
