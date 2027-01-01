@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { isWindowVisible, subscribeVisibility } from '../hooks/windowVisibility';
 import {
     Server,
     Terminal,
@@ -185,7 +184,9 @@ const looksLikePublicSshKey = (text) => {
     return /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-|sk-ssh-)/i.test(trimmed);
 };
 
-export const createProbeLocks = () => ({ running: new Set(), editing: new Set(), batch: false });
+export const createProbeLocks = () => ({
+    running: new Set(), editing: new Set(), batch: false, autoQueue: null,
+});
 
 // 只合并探测输出，不用整个返回快照覆盖编辑、暂停或指纹设置。
 const probeFields = [
@@ -258,14 +259,8 @@ const ServersView = ({
     const mounted = useRef(false);
     const listRead = useRef(null);
     const listSource = useRef(null);
-    const autoQueue = useRef(null);
     useLayoutEffect(() => {
         serversRef.current = servers;
-        if (!autoQueue.current) return;
-        const enabled = new Set(servers.filter(row => row.collectEnabled).map(row => row.id));
-        for (const id of autoQueue.current) {
-            if (!enabled.has(id)) autoQueue.current.delete(id);
-        }
     }, [servers]);
 
     useLayoutEffect(() => {
@@ -276,9 +271,8 @@ const ServersView = ({
             editing: new Set(probeLocks.editing),
         });
         probeLocks.publish();
-        // 写入可能跨越切页；同步更新队列依据，并保护尚未返回的列表读取。
+        // 写入可能跨越切页；保护尚未返回的列表读取。
         probeLocks.applyCollect = (id, collectEnabled) => {
-            if (!collectEnabled) autoQueue.current?.delete(id);
             listRead.current?.collect.set(id, collectEnabled);
             const update = rows => rows.map(row => row.id === id ? { ...row, collectEnabled } : row);
             serversRef.current = update(serversRef.current);
@@ -291,7 +285,6 @@ const ServersView = ({
         };
         probeLocks.removeRow = id => {
             listRead.current?.deleted.add(id);
-            autoQueue.current?.delete(id);
             setServicesDrawerServer(prev => prev?.id === id ? null : prev);
             setServers(rows => rows.filter(row => row.id !== id));
         };
@@ -342,13 +335,13 @@ const ServersView = ({
     }, [loadServers]);
 
     const handleProbeOne = useCallback(
-        async (server, { batch = null, minutes = null } = {}) => {
+        async (server, { batch = null } = {}) => {
             if (!mounted.current || probeLocks.running.has(server.id)) return;
-            autoQueue.current?.delete(server.id);
+            probeLocks.autoQueue?.delete(server.id);
             probeLocks.running.add(server.id);
             probeLocks.publish?.();
             try {
-                const res = await api.probeServer(server.id, listSource.current, minutes);
+                const res = await api.probeServer(server.id, listSource.current);
                 if (res.success && res.data) {
                     // 切页后原组件不再持有发布函数，结果仅发给同库代际当前挂载的页面。
                     probeLocks.applyProbe?.(res.data);
@@ -376,43 +369,37 @@ const ServersView = ({
                     }
                     return;
                 }
-                // 自动项未获许可（空结果）或 IPC 失败：两个协程共同丢弃剩余队列。
-                if (minutes !== null) batch.stopped = true;
                 if (!batch && mounted.current) {
                     onNotify?.(res.message || `探测 ${server.name} 失败`, 'error');
                 }
             } finally {
                 probeLocks.running.delete(server.id);
                 probeLocks.publish?.();
+                if (!batch) onOverviewChanged?.();
             }
         },
-        [onNotify, probeLocks],
+        [onNotify, onOverviewChanged, probeLocks],
     );
 
     const handleProbeAll = useCallback(
-        async (canContinue = null) => {
-            const batch = { stopped: false, reload: false };
+        async () => {
+            const batch = { reload: false };
             if (probeLocks.batch || probeLocks.running.size || !mounted.current) return;
-            const targets = serversRef.current.filter(row => !canContinue || row.collectEnabled);
+            const targets = serversRef.current;
             if (!targets.length) return;
-            // 本批次的候选只减不增；暂停后即使马上恢复，也等下个周期。
-            if (canContinue) autoQueue.current = new Set(targets.map(row => row.id));
             probeLocks.batch = true;
             probeLocks.publish?.();
             try {
-                // 两个工作协程共享游标。仅自动批次受周期、可见性与单项开关约束。
+                // 两个工作协程共享游标。
                 let cursor = 0;
                 const worker = async () => {
-                    while (cursor < targets.length && mounted.current && !batch.stopped) {
-                        if (canContinue && !canContinue()) return;
-                        const target = targets[cursor++];
-                        if (canContinue && (probeLocks.editing.has(target.id) || !autoQueue.current.has(target.id))) continue;
-                        await handleProbeOne(target, { batch, minutes: canContinue ? monitorMinutes : null });
+                    while (cursor < targets.length && mounted.current) {
+                        await handleProbeOne(targets[cursor++], { batch });
                     }
                 };
                 const results = await Promise.allSettled([worker(), worker()]);
                 if (batch.reload) await probeLocks.reload?.();
-                if (!canContinue && mounted.current) {
+                if (mounted.current) {
                     if (results.some(result => result.status === 'rejected')) {
                         onNotify?.('部分服务器未完成探测，请重试', 'error');
                     } else {
@@ -420,33 +407,13 @@ const ServersView = ({
                     }
                 }
             } finally {
-                autoQueue.current = null;
                 probeLocks.batch = false;
                 probeLocks.publish?.();
+                onOverviewChanged?.();
             }
         },
-        [handleProbeOne, monitorMinutes, onNotify, probeLocks],
+        [handleProbeOne, onNotify, onOverviewChanged, probeLocks],
     );
-
-    useLayoutEffect(() => {
-        if (!monitorMinutes) return;
-        let active = true;
-        let visibility = 0;
-        const invalidate = () => { visibility++; };
-        // WebView2 在最小化、隐藏到托盘后仍可能报告文档可见。
-        const unsubscribe = subscribeVisibility(invalidate);
-        const timer = setInterval(() => {
-            const startedAt = visibility;
-            const canContinue = () => active && schedule.isActive() && startedAt === visibility
-                && !document.hidden && isWindowVisible();
-            if (canContinue()) void handleProbeAll(canContinue);
-        }, monitorMinutes * 60 * 1000);
-        return () => {
-            active = false;
-            clearInterval(timer);
-            unsubscribe();
-        };
-    }, [schedule, monitorMinutes, handleProbeAll]);
 
     const openCreateModal = () => {
         setEditingId(null);
@@ -503,7 +470,11 @@ const ServersView = ({
         probeLocks.publish?.();
         try {
             const res = await api.updateServer(id, payload);
-            if (res.success) probeLocks.applyCollect?.(id, res.data?.collectEnabled ?? payload.collectEnabled);
+            if (res.success) {
+                const collectEnabled = res.data?.collectEnabled ?? payload.collectEnabled;
+                if (!collectEnabled) probeLocks.autoQueue?.delete(id);
+                probeLocks.applyCollect?.(id, collectEnabled);
+            }
             return res;
         } finally {
             probeLocks.editing.delete(id);
@@ -578,6 +549,7 @@ const ServersView = ({
             notes: server.notes,
         });
         if (res.success && res.data) {
+            onOverviewChanged?.();
             onNotify?.(res.data.collectEnabled ? '已启用定期采集' : '已暂停定期采集');
         } else {
             onNotify?.(res.message || '切换采集状态失败', 'error');
@@ -595,6 +567,7 @@ const ServersView = ({
             onNotify?.(res.message || '删除服务器失败', 'error');
             return;
         }
+        probeLocks.autoQueue?.delete(server.id);
         probeLocks.removeRow?.(server.id);
         onOverviewChanged?.();
         onNotify?.('服务器已删除');

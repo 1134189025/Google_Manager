@@ -90,7 +90,7 @@ function clampInt(raw, min, max) {
 
 const validMonitorMinutes = minutes => MONITOR_OPTIONS.some(option => option.value === minutes);
 
-// 弹窗与服务器页共享已确认的周期；定时器只在服务器页创建。
+// 弹窗、服务器页与后台采集共享已确认的周期；active 变为真时重试失败的读取。
 export function useMonitorSettings(active, isCurrent) {
     const [schedule, setSchedule] = useState(null);
     const [saving, setSaving] = useState(false);
@@ -105,13 +105,17 @@ export function useMonitorSettings(active, isCurrent) {
     }, [isCurrent]);
 
     useLayoutEffect(() => {
-        let cancelled = false;
         current.current = null;
         setSchedule(null);
+    }, [isCurrent]);
+
+    useLayoutEffect(() => {
+        let cancelled = false;
+        const before = current.current;
         const load = async () => {
             // 关闭后马上重开，先等已提交的写入结束。
             if (pendingSave.current) await pendingSave.current;
-            if (cancelled || !isCurrent() || current.current) return;
+            if (cancelled || !isCurrent() || current.current !== before) return;
             let minutes = null;
             try {
                 const res = await api.getAppMonitorSettings();
@@ -119,11 +123,11 @@ export function useMonitorSettings(active, isCurrent) {
             } catch {
                 // 未确认周期时保持手动模式，允许用户明确选择并保存。
             }
-            if (!cancelled && isCurrent() && !current.current) {
+            if (!cancelled && isCurrent() && current.current === before) {
                 apply(validMonitorMinutes(minutes) ? minutes : null);
             }
         };
-        if (active) void load();
+        if (!before || (active && before.minutes === null)) void load();
         return () => { cancelled = true; };
     }, [active, apply, isCurrent]);
 
@@ -145,7 +149,7 @@ export function useMonitorSettings(active, isCurrent) {
                 const pause = saved !== 0 && saved !== current.current?.minutes;
                 if (pause) apply(null);
                 else if (saved === 0) apply(0);
-                throw new Error(`采集设置未保存，实际读回：${actual}。${pause ? '本页已暂停自动采集。' : ''}请再次点击「保存采集设置」重试。`);
+                throw new Error(`采集设置未保存，实际读回：${actual}。${pause ? '已暂停自动采集。' : ''}请再次点击「保存采集设置」重试。`);
             }
             apply(saved);
             return true;
@@ -1147,7 +1151,7 @@ const SystemSettingsDialog = ({
                     {tab === 'monitor' && (
                         <form onSubmit={handleSaveMonitor} className="space-y-4">
                             <p className="text-[var(--text-secondary)] leading-relaxed">
-                                打开「服务器」页面并处于可见状态时，系统会按此周期对启用定期采集的节点执行一次轻量只读探针，窗口隐藏时自动暂停。
+                                应用打开且窗口可见时，无论停留在哪个页面，系统都会按此周期对启用定期采集的节点执行一次轻量只读探针。窗口最小化或隐藏到托盘时暂停，恢复后若已超过周期会补采一次。
                             </p>
                             <label className="block space-y-1">
                                 <span className="text-[var(--text-secondary)]">服务器自动采集周期</span>
