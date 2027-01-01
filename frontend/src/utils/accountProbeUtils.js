@@ -2,6 +2,8 @@
  * 谷歌账号自动检测结果（反重力健康 + Colab 计算单元 + 四档权益）展示与筛选工具
  */
 
+export const ROTATE_DISABLED_REASON = '自动修改密码和更换 2FA 已停用';
+
 export const ANTIGRAVITY_STATUS_META = {
     normal: {
         value: 'normal',

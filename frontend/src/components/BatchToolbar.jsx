@@ -1,4 +1,5 @@
 import { FluentIcon } from './glass';
+import { ROTATE_DISABLED_REASON } from '../utils/accountProbeUtils';
 
 /**
  * 悬浮液态玻璃批量操作条 (.floatbar.glass)
@@ -19,7 +20,6 @@ const BatchToolbar = ({
     onBatchAutoProbe,
     onBatchProtocolProbe,
     onBatchProtocolAppeal,
-    onBatchRotateSecurity,
     onBatchProbe,
     onBatchProbeWithBrowser,
     batchProbeProgress,
@@ -213,19 +213,16 @@ const BatchToolbar = ({
                     </button>
                 )}
 
-                {onBatchRotateSecurity && (
-                    <button
-                        type="button"
-                        onClick={onBatchRotateSecurity}
-                        onMouseDown={preventFocusLoss}
-                        disabled={busy}
-                        className={btnClass}
-                        title="打开批量改密设置。自动更换或新增 2FA 已暂停"
-                    >
-                        <FluentIcon name="key" size={15} />
-                        <span>批量改密设置</span>
-                    </button>
-                )}
+                <button
+                    type="button"
+                    onMouseDown={preventFocusLoss}
+                    disabled
+                    className="gbtn"
+                    title={ROTATE_DISABLED_REASON}
+                >
+                    <FluentIcon name="key" size={15} />
+                    <span>{ROTATE_DISABLED_REASON}</span>
+                </button>
 
                 {onBatchProbe && (
                     <button

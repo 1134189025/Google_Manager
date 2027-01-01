@@ -6,10 +6,7 @@ import {
     ChevronDown,
     ChevronRight,
     Copy,
-    Dice5,
     ExternalLink,
-    Eye,
-    EyeOff,
     FastForward,
     Globe,
     KeyRound,
@@ -41,9 +38,9 @@ import { CountdownBar } from './glass';
 import {
     extractPrimaryRecoveryEmail,
     formatAutomationHumanReason,
-    generateClientPreviewStrongPassword,
     getAntigravityStatusMeta,
     getAutomationItemStatusMeta,
+    ROTATE_DISABLED_REASON,
 } from '../utils/accountProbeUtils';
 
 function cleanAutomationLogText(text) {
@@ -191,9 +188,9 @@ const MODE_CARDS = [
     },
     {
         id: 'rotate_security',
-        title: '改密与 2FA 设置',
-        subtitle: '自动更换或新增 2FA 已暂停',
-        desc: '目前无法可靠核实并同步 2FA。包含此项的任务无法启动或重跑。',
+        title: '改密与更换 2FA（已停用）',
+        subtitle: ROTATE_DISABLED_REASON,
+        desc: '无法启动或重跑此类任务，历史任务报告仍可查看。',
         icon: KeyRound,
     },
 ];
@@ -300,14 +297,10 @@ const RUNNING_STATUS_SET = new Set([
     'rotating_totp',
 ]);
 
-const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24];
-
-const ROTATE_META_STORAGE_KEY = 'gm.automation.rotateMetaByJobId';
-const TOTP_BLOCK_REASON = '目前无法可靠核实并同步 2FA，本次任务未执行，请手动核对。';
-const TOTP_RERUN_BLOCK_REASON = '目前无法可靠核实并同步 2FA，本次重跑未执行。原任务结果已保留，请手动核对。';
+const ROTATE_RERUN_BLOCK_REASON = `${ROTATE_DISABLED_REASON}，无法重跑。原任务结果已保留，请手动核对。`;
 
 function formatRerunAlert(reason) {
-    return reason === TOTP_RERUN_BLOCK_REASON ? reason : `无法重跑：${reason}`;
+    return reason === ROTATE_RERUN_BLOCK_REASON ? reason : `无法重跑：${reason}`;
 }
 
 const JOB_OPTIONS_STORAGE_KEY = 'gm.automation.jobOptionsByJobId';
@@ -364,94 +357,6 @@ function writeStoredJobOptions(jobId, opts) {
     } catch {
         // 忽略受限存储环境
     }
-}
-
-function readStoredRotateMeta(jobId) {
-    if (!jobId || typeof sessionStorage === 'undefined') return null;
-    try {
-        const raw = sessionStorage.getItem(ROTATE_META_STORAGE_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object') return null;
-        const entry = parsed[String(jobId)];
-        if (!entry || typeof entry !== 'object') return null;
-        return {
-            rotatePassword: Boolean(entry.rotatePassword),
-            rotateTotp: entry.rotateTotp !== false,
-            passwordMode: entry.passwordMode === 'custom' ? 'custom' : (entry.passwordMode === 'random' ? 'random' : null),
-            passwordLength: entry.passwordLength != null ? Number(entry.passwordLength) || 16 : null,
-            circuitBreakerThreshold: entry.circuitBreakerThreshold != null ? Number(entry.circuitBreakerThreshold) : 4,
-        };
-    } catch {
-        return null;
-    }
-}
-
-function writeStoredRotateMeta(jobId, meta) {
-    if (!jobId || !meta || typeof sessionStorage === 'undefined') return;
-    try {
-        let map = {};
-        try {
-            const raw = sessionStorage.getItem(ROTATE_META_STORAGE_KEY);
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') map = parsed;
-            }
-        } catch {
-            map = {};
-        }
-        // 严格只存非敏感策略元数据，绝不持久化 customPassword 明文
-        map[String(jobId)] = {
-            rotatePassword: Boolean(meta.rotatePassword),
-            rotateTotp: Boolean(meta.rotateTotp),
-            passwordMode: meta.passwordMode === 'custom' ? 'custom' : (meta.passwordMode === 'random' ? 'random' : null),
-            passwordLength: meta.passwordLength != null ? Number(meta.passwordLength) || 16 : null,
-            circuitBreakerThreshold: meta.circuitBreakerThreshold != null ? Number(meta.circuitBreakerThreshold) : 4,
-        };
-        // 仅保留最近 10 个 jobId 记录，避免 sessionStorage 膨胀
-        const keys = Object.keys(map);
-        if (keys.length > 10) {
-            for (const oldKey of keys.slice(0, keys.length - 10)) {
-                delete map[oldKey];
-            }
-        }
-        sessionStorage.setItem(ROTATE_META_STORAGE_KEY, JSON.stringify(map));
-    } catch {
-        // 忽略受限存储环境
-    }
-}
-
-function validateCustomPasswordInput(value) {
-    const pwd = String(value ?? '');
-    if (pwd.length === 0 || pwd.trim().length === 0) {
-        return '自定义密码不能为空或纯空白';
-    }
-    if (pwd !== pwd.trim() || /^\s|\s$/.test(pwd)) {
-        return '自定义密码不能以空白字符开头或结尾';
-    }
-    if (/[\u0000-\u001F\u007F]/.test(pwd)) {
-        return '自定义密码不能包含换行或控制字符';
-    }
-    if (/[^\x20-\x7E]/.test(pwd)) {
-        return '自定义密码仅支持可打印 ASCII 字符（英文、数字及常用符号）';
-    }
-    const charLen = Array.from(pwd).length;
-    if (charLen < 8) {
-        return '自定义密码长度至少需要 8 个字符';
-    }
-    if (charLen > 100) {
-        return '自定义密码长度不能超过 100 个字符';
-    }
-    return '';
-}
-
-function getCustomPasswordImportWarning(value) {
-    const pwd = String(value ?? '');
-    if (!pwd) return '';
-    if (/[|<>]|--|——/.test(pwd)) {
-        return '提示：密码包含 | / -- / < > 等导入分隔或标签字符，导出后重新导入时可能被误拆';
-    }
-    return '';
 }
 
 const DEAD_END_STEP_BADGES = {
@@ -596,8 +501,6 @@ const AutomationCenterModal = ({
     const [mode, setMode] = useState(initialMode);
     const [scope, setScope] = useState(initialScope);
     const [lockedSingleAccountId, setLockedSingleAccountId] = useState(singleTargetAccountId ?? null);
-    const [lockedRerun, setLockedRerun] = useState(null);
-    const lockedRerunIds = useMemo(() => lockedRerun?.targets.map(t => t.id), [lockedRerun]);
     const [onlyUnprocessed, setOnlyUnprocessed] = useState(false);
     const [concurrency, setConcurrency] = useState(settings?.concurrency ?? DEFAULT_AUTOMATION_SETTINGS.concurrency);
     const [closeBrowserAfterLogin, setCloseBrowserAfterLogin] = useState(
@@ -609,14 +512,6 @@ const AutomationCenterModal = ({
     const [enableFlowProbe, setEnableFlowProbe] = useState(true);
     const [appealMode, setAppealMode] = useState('both'); // 'both' | 'appeal' | 'form'
     const [forceRecheck, setForceRecheck] = useState(false);
-    const [rotatePassword, setRotatePassword] = useState(true);
-    const [rotateTotp, setRotateTotp] = useState(true);
-    const [passwordMode, setPasswordMode] = useState('random'); // 'random' | 'custom'
-    const [passwordLength, setPasswordLength] = useState(16);
-    const [customPassword, setCustomPassword] = useState('');
-    const [showCustomPassword, setShowCustomPassword] = useState(false);
-    const [circuitBreakerEnabled, setCircuitBreakerEnabled] = useState(true);
-    const [circuitBreakerThreshold, setCircuitBreakerThreshold] = useState(4);
     const [submitting, setSubmitting] = useState(false);
 
     const [queueFilter, setQueueFilter] = useState('all');
@@ -631,8 +526,6 @@ const AutomationCenterModal = ({
     const lastOpenSeqRef = useRef(openSeq);
     const userEditedConfigRef = useRef(false);
     const userEditedConcurrencyRef = useRef(false);
-    // 仅在内存保存最近一次 rotate_security 的策略元数据（按 jobId 索引，绝不跨任务泄漏 customPassword）
-    const lastRotateMetaByJobIdRef = useRef({});
     // 仅在内存保存最近一次任务（protocol_probe / protocol_appeal / full_probe）的可选参数元数据，供重跑异常项复用
     const lastJobOptionsByJobIdRef = useRef({});
     const protocolDefaultConcurrencyRef = useRef(DEFAULT_PROTOCOL_CONCURRENCY);
@@ -654,22 +547,6 @@ const AutomationCenterModal = ({
         (val) => Math.max(1, Math.min(20, Number(val) || DEFAULT_PROTOCOL_CONCURRENCY)),
         [],
     );
-
-    const clearSensitiveRotateInputs = useCallback(() => {
-        setCustomPassword('');
-        setShowCustomPassword(false);
-    }, []);
-
-    const resetRotateConfigToDefault = useCallback(() => {
-        setRotatePassword(true);
-        setRotateTotp(true);
-        setPasswordMode('random');
-        setPasswordLength(16);
-        setCustomPassword('');
-        setShowCustomPassword(false);
-        setCircuitBreakerEnabled(true);
-        setCircuitBreakerThreshold(4);
-    }, []);
 
     const markConfigEdited = useCallback(() => {
         userEditedConfigRef.current = true;
@@ -772,19 +649,13 @@ const AutomationCenterModal = ({
         }
     }, [refreshState, refreshWindows, focusTargets, targetKey, onNotify]);
 
-    // 在弹窗关闭沿清空敏感明文密码输入；在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
+    // 在打开沿（!wasOpenRef.current && isOpen）或 openSeq 递增时完整初始化配置
     useEffect(() => {
-        const closedNow = wasOpenRef.current && !isOpen;
         const openedNow = !wasOpenRef.current && isOpen;
         const seqChanged = isOpen && openSeq !== lastOpenSeqRef.current;
         wasOpenRef.current = isOpen;
         lastOpenSeqRef.current = openSeq;
 
-        if (closedNow) {
-            clearSensitiveRotateInputs();
-            setLockedRerun(null);
-            return;
-        }
         if (!openedNow && !seqChanged) return;
         // 首次启用时窗口轮询会立即查询；面板保持打开时才需要主动补查。
         void refreshPanel({ includeWindows: !openedNow });
@@ -794,8 +665,6 @@ const AutomationCenterModal = ({
         const nextMode = initialMode || 'full_probe';
         setMode(nextMode);
         setLockedSingleAccountId(singleTargetAccountId ?? null);
-        setLockedRerun(null);
-        resetRotateConfigToDefault();
         if (initialScope === 'selected') {
             setScope('selected');
         } else if (initialScope === 'filtered') {
@@ -835,17 +704,7 @@ const AutomationCenterModal = ({
         settings,
         clampBrowserConcurrency,
         clampProtocolConcurrency,
-        clearSensitiveRotateInputs,
-        resetRotateConfigToDefault,
     ]);
-
-    // 任务结束时同步清理输入框中的明文自定义密码，防止跨任务残留
-    const jobStatusForCleanup = job?.status;
-    useEffect(() => {
-        if (jobStatusForCleanup === 'completed' || jobStatusForCleanup === 'stopped') {
-            clearSensitiveRotateInputs();
-        }
-    }, [jobStatusForCleanup, clearSensitiveRotateInputs]);
 
     // settings 异步加载更新时，仅在弹窗打开且用户尚未手动修改配置时同步表单字段，绝不覆盖 viewMode
     useEffect(() => {
@@ -981,13 +840,11 @@ const AutomationCenterModal = ({
     }, [scope, selectedIds, filteredIds, allIds, allScopeReady]);
 
     const effectiveTargetIds = useMemo(() => {
+        if (mode === 'rotate_security') return [];
         if (lockedSingleAccountId != null) {
             return [lockedSingleAccountId];
         }
-        if (Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0) {
-            return lockedRerunIds;
-        }
-        if (!onlyUnprocessed || mode === 'rotate_security') return baseTargetIds;
+        if (!onlyUnprocessed) return baseTargetIds;
         return baseTargetIds.filter((id) => {
             const p = probesById[id];
             if (mode === 'login_only') {
@@ -1007,47 +864,9 @@ const AutomationCenterModal = ({
                 || !p?.antigravityStatus
                 || p.antigravityStatus === 'unknown';
         });
-    }, [lockedSingleAccountId, lockedRerunIds, baseTargetIds, onlyUnprocessed, probesById, mode]);
+    }, [lockedSingleAccountId, baseTargetIds, onlyUnprocessed, probesById, mode]);
 
-    const customPasswordError = useMemo(() => {
-        if (!rotatePassword || passwordMode !== 'custom') return '';
-        return validateCustomPasswordInput(customPassword);
-    }, [rotatePassword, passwordMode, customPassword]);
-
-    const customPasswordWarning = useMemo(() => {
-        if (!rotatePassword || passwordMode !== 'custom' || customPasswordError) return '';
-        return getCustomPasswordImportWarning(customPassword);
-    }, [rotatePassword, passwordMode, customPassword, customPasswordError]);
-
-    const rotateValidationError = useMemo(() => {
-        if (mode !== 'rotate_security') return '';
-        if (rotateTotp !== false) return TOTP_BLOCK_REASON;
-        if (!rotatePassword) return '未选择变更项，无法启动任务。';
-        if (customPasswordError) {
-            return customPasswordError;
-        }
-        return '';
-    }, [mode, rotatePassword, rotateTotp, customPasswordError]);
-
-    const buildRotatePayload = useCallback(() => {
-        const clampedThreshold = Math.max(2, Math.min(10, Number(circuitBreakerThreshold) || 4));
-        return {
-            rotatePassword: Boolean(rotatePassword),
-            rotateTotp: Boolean(rotateTotp),
-            passwordMode: rotatePassword ? passwordMode : null,
-            customPassword: rotatePassword && passwordMode === 'custom' ? customPassword : null,
-            passwordLength: rotatePassword && passwordMode === 'random' ? Number(passwordLength) || 16 : null,
-            circuitBreakerThreshold: circuitBreakerEnabled ? clampedThreshold : 0,
-        };
-    }, [
-        rotatePassword,
-        rotateTotp,
-        passwordMode,
-        customPassword,
-        passwordLength,
-        circuitBreakerEnabled,
-        circuitBreakerThreshold,
-    ]);
+    const rotateBlockReason = mode === 'rotate_security' ? ROTATE_DISABLED_REASON : '';
 
     // 报告打开期间锁定原名单依据。回执晚到时拒绝旧操作，重新打开后再核对。
     const appealKey = isOpen && hasFinishedJob ? appealReportKey(job, probesById) : null;
@@ -1238,19 +1057,6 @@ const AutomationCenterModal = ({
         }
     }, [onNotify, onSmsRefresh, smsCodes]);
 
-    const persistRotateMetaForJob = useCallback((jobId, rotateCfg) => {
-        if (!jobId || !rotateCfg) return;
-        const meta = {
-            rotatePassword: Boolean(rotateCfg.rotatePassword),
-            rotateTotp: Boolean(rotateCfg.rotateTotp),
-            passwordMode: rotateCfg.passwordMode || null,
-            passwordLength: rotateCfg.passwordLength ?? null,
-            circuitBreakerThreshold: rotateCfg.circuitBreakerThreshold ?? 4,
-        };
-        lastRotateMetaByJobIdRef.current[String(jobId)] = meta;
-        writeStoredRotateMeta(jobId, meta);
-    }, []);
-
     const persistJobOptionsForJob = useCallback((jobId, opts) => {
         if (!jobId || !opts) return;
         const jobIdKey = String(jobId);
@@ -1277,12 +1083,7 @@ const AutomationCenterModal = ({
         if (scopeWarning) return scopeWarning;
         if (!hasFinishedJob || typeof guard.jobId !== 'string' || !guard.jobId.trim()
             || guard.jobId !== job.jobId || !Array.isArray(job.items)) return '原报告已失效，请发起新任务';
-        if (job.mode === 'rotate_security') {
-            const meta = lastRotateMetaByJobIdRef.current[guard.jobId] || readStoredRotateMeta(guard.jobId);
-            if (meta?.rotateTotp !== false || job.items.some(item =>
-                ['partial_rotated_totp_failed', 'partial_rotated_totp_cancelled'].includes(String(item?.step || '').trim().toLowerCase())
-            )) return TOTP_RERUN_BLOCK_REASON;
-        }
+        if (job.mode === 'rotate_security') return ROTATE_RERUN_BLOCK_REASON;
         if (job.mode === 'protocol_appeal') {
             const latest = latestAppeal.current;
             if (!appealLock || appealLock.invalid || latest.appealLock !== appealLock
@@ -1316,14 +1117,12 @@ const AutomationCenterModal = ({
         }
         return '';
     };
-    const lockedWarning = lockedRerun && rerunWarningFor(lockedRerun, effectiveTargetIds);
     const rerunWarning = hasFinishedJob && failedOrCancelledIds.length > 0
         ? rerunWarningFor(rerunGuard, failedOrCancelledIds) : '';
-    const canStart = targetsReady(effectiveTargetIds) && !lockedWarning && !submitting && !rotateValidationError;
+    const canStart = targetsReady(effectiveTargetIds) && !submitting && !rotateBlockReason;
     const canRerun = hasFinishedJob && targetsReady(failedOrCancelledIds) && !rerunWarning && !submitting;
     const handleStart = async () => {
         if (!canStart || !isScopeCurrent()) return;
-        if (lockedRerun && rerunWarningFor(lockedRerun, effectiveTargetIds)) return;
         if (!isTauriRuntime()) {
             onNotify?.('浏览器自动化仅在桌面端应用中可用', 'warning');
             return;
@@ -1337,7 +1136,6 @@ const AutomationCenterModal = ({
             const payload = {
                 mode,
                 accountIds: effectiveTargetIds,
-                ...(lockedRerun ? { rerunGuard: lockedRerun } : {}),
                 concurrency: resolvedConcurrency,
                 closeBrowserAfterLogin: protocolMode ? false : Boolean(closeBrowserAfterLogin),
                 enablePreflight: Boolean(enablePreflight),
@@ -1356,11 +1154,6 @@ const AutomationCenterModal = ({
                         ? { allowBrowserFallback: true }
                         : {}),
             };
-            let rotateCfg = null;
-            if (mode === 'rotate_security') {
-                rotateCfg = buildRotatePayload();
-                Object.assign(payload, rotateCfg);
-            }
             const res = await startJob?.(payload);
             if (res?.success) {
                 if (res.data?.jobId) {
@@ -1371,13 +1164,7 @@ const AutomationCenterModal = ({
                         appealMode,
                         allowBrowserFallback: payload.allowBrowserFallback ?? null,
                     });
-                    if (mode === 'rotate_security' && rotateCfg) {
-                        persistRotateMetaForJob(res.data.jobId, rotateCfg);
-                    }
                 }
-                // 任务启动成功后立即清空明文自定义密码与一次性重跑锁定，杜绝跨任务残留
-                clearSensitiveRotateInputs();
-                setLockedRerun(null);
                 setViewMode('monitor');
             }
         } finally {
@@ -1396,61 +1183,6 @@ const AutomationCenterModal = ({
         const memJobOpts = (job.jobId && lastJobOptionsByJobIdRef.current[String(job.jobId)]) || null;
         const storedJobOpts = job.jobId ? readStoredJobOptions(job.jobId) : null;
         const prevJobOpts = memJobOpts || storedJobOpts;
-
-        let rotateCfg = null;
-        if (rerunMode === 'rotate_security') {
-            const jobIdKey = job.jobId ? String(job.jobId) : '';
-            const storedMeta = (jobIdKey && lastRotateMetaByJobIdRef.current[jobIdKey])
-                || readStoredRotateMeta(jobIdKey);
-
-            // 策略缺失或未明确排除 2FA 时保留原报告，不重置选择或替换任务。
-            if (storedMeta?.rotateTotp !== false) {
-                onNotify?.(TOTP_RERUN_BLOCK_REASON, 'warning');
-                return;
-            }
-
-            // 上次策略为自定义密码，但明文密码已在关闭/结束后清空：禁止静默退回 random，回配置页要求重输
-            if (storedMeta.rotatePassword && storedMeta.passwordMode === 'custom') {
-                markConfigEdited();
-                setMode('rotate_security');
-                setLockedSingleAccountId(null);
-                setLockedRerun(rerunGuard);
-                setRotatePassword(Boolean(storedMeta.rotatePassword));
-                setRotateTotp(Boolean(storedMeta.rotateTotp));
-                setPasswordMode('custom');
-                setPasswordLength(storedMeta.passwordLength || 16);
-                const threshold = Number(storedMeta.circuitBreakerThreshold);
-                if (threshold === 0) {
-                    setCircuitBreakerEnabled(false);
-                } else {
-                    setCircuitBreakerEnabled(true);
-                    setCircuitBreakerThreshold(Math.max(2, Math.min(10, threshold || 4)));
-                }
-                clearSensitiveRotateInputs();
-                setViewMode('config');
-                onNotify?.(
-                    '自定义密码不会持久保存，已恢复原策略并预选异常账号，请重新输入自定义密码后再执行',
-                    'warning',
-                );
-                return;
-            }
-
-            if (!storedMeta.rotatePassword && !storedMeta.rotateTotp) {
-                onNotify?.('原任务未选择变更项，无法重跑。', 'error');
-                return;
-            }
-
-            rotateCfg = {
-                rotatePassword: Boolean(storedMeta.rotatePassword),
-                rotateTotp: Boolean(storedMeta.rotateTotp),
-                passwordMode: storedMeta.rotatePassword ? 'random' : null,
-                customPassword: null,
-                passwordLength: storedMeta.rotatePassword ? (Number(storedMeta.passwordLength) || 16) : null,
-                circuitBreakerThreshold: Number.isFinite(Number(storedMeta.circuitBreakerThreshold))
-                    ? Number(storedMeta.circuitBreakerThreshold)
-                    : 4,
-            };
-        }
 
         setSubmitting(true);
         try {
@@ -1488,9 +1220,6 @@ const AutomationCenterModal = ({
                     ? { allowBrowserFallback: rerunAllowBrowserFallback }
                     : {}),
             };
-            if (rotateCfg) {
-                Object.assign(payload, rotateCfg);
-            }
             const res = await startJob?.(payload);
             if (res?.success) {
                 if (res.data?.jobId) {
@@ -1501,9 +1230,6 @@ const AutomationCenterModal = ({
                         appealMode: rerunAppealMode,
                         allowBrowserFallback: rerunAllowBrowserFallback ?? null,
                     });
-                    if (rotateCfg) {
-                        persistRotateMetaForJob(res.data.jobId, rotateCfg);
-                    }
                 }
                 setQueueFilter('all');
                 setViewMode('monitor');
@@ -1626,9 +1352,6 @@ const AutomationCenterModal = ({
                                                     markConfigEdited();
                                                     const prevIsProtocol = isProtocolOnlyJobMode(mode);
                                                     const nextIsProtocol = isProtocolOnlyJobMode(card.id);
-                                                    if (card.id !== 'rotate_security') {
-                                                        clearSensitiveRotateInputs();
-                                                    }
                                                     if (prevIsProtocol !== nextIsProtocol) {
                                                         userEditedConcurrencyRef.current = false;
                                                         setConcurrency(
@@ -1701,25 +1424,6 @@ const AutomationCenterModal = ({
                                             切回批量范围
                                         </button>
                                     </div>
-                                ) : Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0 ? (
-                                    <div className="flex items-center justify-between gap-2.5 flex-wrap px-3 py-2 rounded-lg border border-[var(--primary)]/35 bg-[var(--primary)]/10">
-                                        <div className="flex items-center gap-2 min-w-0">
-                                            <RotateCcw size={14} style={{ color: 'var(--primary)' }} className="shrink-0" />
-                                            <span className="text-xs gm-text-1 truncate">
-                                                已预选上次异常账号（共 <strong className="font-mono">{lockedRerunIds.length}</strong> 个），请确认策略后启动
-                                            </span>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                markConfigEdited();
-                                                setLockedRerun(null);
-                                            }}
-                                            className="gm-btn gm-btn-secondary text-[11px] py-1 px-2 shrink-0"
-                                        >
-                                            改选其他范围
-                                        </button>
-                                    </div>
                                 ) : (
                                     <div className="space-y-2">
                                         <div className="flex items-center gap-3 flex-wrap">
@@ -1781,7 +1485,7 @@ const AutomationCenterModal = ({
 
                                 {mode !== 'rotate_security' && (
                                     <div className="pt-1 border-t border-[var(--border-light)] flex items-center justify-between gap-3 flex-wrap">
-                                        {lockedSingleAccountId == null && !(Array.isArray(lockedRerunIds) && lockedRerunIds.length > 0) && (
+                                        {lockedSingleAccountId == null && (
                                             <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
                                                 <input
                                                     type="checkbox"
@@ -1813,217 +1517,15 @@ const AutomationCenterModal = ({
                                 )}
                             </div>
 
-                            {/* 自动改密 / 换 2FA 专属配置卡片 */}
                             {mode === 'rotate_security' && (
-                                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3">
-                                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                                        <div className="flex items-center gap-1.5 text-xs font-semibold">
-                                            <KeyRound size={14} style={{ color: 'var(--primary)' }} />
-                                            <span>改密与 2FA 换绑策略</span>
-                                        </div>
-                                        <span className="text-[11px] gm-text-3">自动更换或新增 2FA 已暂停</span>
+                                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-2">
+                                    <div role="alert" className="flex items-center gap-1.5 text-xs font-semibold">
+                                        <AlertTriangle size={14} className="text-amber-500 shrink-0" />
+                                        <span>{ROTATE_DISABLED_REASON}</span>
                                     </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                        <label className="flex items-start gap-2 text-xs cursor-pointer">
-                                            <input
-                                                type="checkbox"
-                                                checked={rotatePassword}
-                                                onChange={(e) => {
-                                                    markConfigEdited();
-                                                    setRotatePassword(e.target.checked);
-                                                }}
-                                                className="gm-checkbox mt-0.5"
-                                            />
-                                            <span>
-                                                <span className="font-medium block">修改 Google 登录密码</span>
-                                                <span className="text-[10.5px] gm-text-3">结果未确认时保留本地旧密码，请手动核对</span>
-                                            </span>
-                                        </label>
-                                        <label className="flex items-start gap-2 text-xs cursor-pointer">
-                                            <input
-                                                type="checkbox"
-                                                checked={rotateTotp}
-                                                onChange={(e) => {
-                                                    markConfigEdited();
-                                                    setRotateTotp(e.target.checked);
-                                                }}
-                                                className="gm-checkbox mt-0.5"
-                                            />
-                                            <span>
-                                                <span className="font-medium block">更换 / 新增 Authenticator 2FA 密钥</span>
-                                                <span className="text-[10.5px] gm-text-3">勾选后整项任务无法启动，密码也不会修改</span>
-                                            </span>
-                                        </label>
-                                    </div>
-
-                                    {(rotateTotp !== false || !rotatePassword) && (
-                                        <div role="alert" className="flex items-center gap-1.5 text-[11px] text-red-500 font-medium">
-                                            <AlertTriangle size={13} className="shrink-0" />
-                                            <span>{rotateValidationError}</span>
-                                        </div>
-                                    )}
-
-                                    {rotatePassword && (
-                                        <div className="pt-2.5 border-t border-[var(--border-light)] space-y-2.5">
-                                            <div className="text-[11.5px] font-semibold gm-text-2">新密码策略</div>
-                                            <div className="space-y-2">
-                                                <div className="flex items-center justify-between gap-2 flex-wrap">
-                                                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                                                        <input
-                                                            type="radio"
-                                                            name="rotatePasswordMode"
-                                                            value="random"
-                                                            checked={passwordMode === 'random'}
-                                                            onChange={() => {
-                                                                markConfigEdited();
-                                                                setPasswordMode('random');
-                                                            }}
-                                                        />
-                                                        <span>每号生成独立随机强密码（推荐）</span>
-                                                    </label>
-                                                    {passwordMode === 'random' && (
-                                                        <div className="inline-flex items-center gap-1" role="group" aria-label="随机密码长度">
-                                                            <span className="text-[11px] gm-text-3 mr-1">长度</span>
-                                                            {PASSWORD_LENGTH_OPTIONS.map((len) => (
-                                                                <button
-                                                                    key={len}
-                                                                    type="button"
-                                                                    onClick={() => {
-                                                                        markConfigEdited();
-                                                                        setPasswordLength(len);
-                                                                    }}
-                                                                    className={`gm-filter-pill text-[11px] font-mono ${passwordLength === len ? 'is-active' : ''}`}
-                                                                >
-                                                                    {len} 位
-                                                                </button>
-                                                            ))}
-                                                        </div>
-                                                    )}
-                                                </div>
-
-                                                <div className="space-y-2">
-                                                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                                                        <input
-                                                            type="radio"
-                                                            name="rotatePasswordMode"
-                                                            value="custom"
-                                                            checked={passwordMode === 'custom'}
-                                                            onChange={() => {
-                                                                markConfigEdited();
-                                                                setPasswordMode('custom');
-                                                            }}
-                                                        />
-                                                        <span>统一修改为指定自定义密码</span>
-                                                    </label>
-
-                                                    {passwordMode === 'custom' && (
-                                                        <div className="pl-5 space-y-1.5">
-                                                            <div className="flex items-center gap-1.5">
-                                                                <div className="relative flex-1 min-w-0">
-                                                                    <input
-                                                                        type={showCustomPassword ? 'text' : 'password'}
-                                                                        value={customPassword}
-                                                                        onChange={(e) => {
-                                                                            markConfigEdited();
-                                                                            setCustomPassword(e.target.value);
-                                                                        }}
-                                                                        placeholder="请输入至少 8 位强密码"
-                                                                        autoComplete="new-password"
-                                                                        className="gm-input w-full pr-9 text-xs font-mono"
-                                                                        aria-label="自定义新密码"
-                                                                    />
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => setShowCustomPassword(prev => !prev)}
-                                                                        className="gm-icon-btn absolute right-1.5 top-1/2 -translate-y-1/2"
-                                                                        style={{ width: 24, height: 24 }}
-                                                                        aria-label={showCustomPassword ? '隐藏自定义密码' : '显示自定义密码'}
-                                                                        title={showCustomPassword ? '隐藏密码' : '显示密码'}
-                                                                    >
-                                                                        {showCustomPassword ? <EyeOff size={13} /> : <Eye size={13} />}
-                                                                    </button>
-                                                                </div>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => {
-                                                                        markConfigEdited();
-                                                                        setCustomPassword(generateClientPreviewStrongPassword(passwordLength));
-                                                                        setShowCustomPassword(true);
-                                                                    }}
-                                                                    className="gm-btn gm-btn-secondary text-xs shrink-0"
-                                                                    title="生成一组含大小写字母、数字与符号的安全随机密码并填入"
-                                                                >
-                                                                    <Dice5 size={13} />
-                                                                    <span>随机填充</span>
-                                                                </button>
-                                                            </div>
-                                                            {customPasswordError ? (
-                                                                <div className="text-[11px] text-red-500">
-                                                                    {customPasswordError}
-                                                                </div>
-                                                            ) : customPasswordWarning ? (
-                                                                <div className="text-[11px] text-amber-500">
-                                                                    {customPasswordWarning}
-                                                                </div>
-                                                            ) : (
-                                                                <div className="text-[10.5px] gm-text-3">
-                                                                    8~100 位可打印 ASCII 字符，不能以空格开头或结尾（关闭弹窗后自动清空，不会持久化）
-                                                                </div>
-                                                            )}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    <div className="pt-2.5 border-t border-[var(--border-light)] flex items-start justify-between gap-3 flex-wrap">
-                                        <label className="flex items-start gap-2 text-xs cursor-pointer flex-1 min-w-[220px]">
-                                            <input
-                                                type="checkbox"
-                                                checked={circuitBreakerEnabled}
-                                                onChange={(e) => {
-                                                    markConfigEdited();
-                                                    setCircuitBreakerEnabled(e.target.checked);
-                                                }}
-                                                className="gm-checkbox mt-0.5"
-                                            />
-                                            <span>
-                                                <span className="font-medium block">连续风控自动暂停保护</span>
-                                                <span className="text-[10.5px] gm-text-3">
-                                                    连续 {circuitBreakerThreshold} 个账号遇「无法验证身份」或安全拦截时自动暂停队列，方便换 IP 后继续
-                                                </span>
-                                            </span>
-                                        </label>
-                                        {circuitBreakerEnabled && (
-                                            <div className="flex items-center gap-1.5 shrink-0">
-                                                <span className="text-[11px] gm-text-3">熔断阈值</span>
-                                                <select
-                                                    value={circuitBreakerThreshold}
-                                                    onChange={(e) => {
-                                                        markConfigEdited();
-                                                        setCircuitBreakerThreshold(Number(e.target.value));
-                                                    }}
-                                                    aria-label="连续风控熔断阈值"
-                                                    className="gm-input text-xs py-1 px-2 font-mono w-auto"
-                                                >
-                                                    {[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                                                        <option key={n} value={n}>
-                                                            连续 {n} 次
-                                                        </option>
-                                                    ))}
-                                                </select>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-light)] text-[11px] gm-text-2 leading-relaxed">
-                                        <ShieldCheck size={14} style={{ color: 'var(--primary)' }} className="shrink-0 mt-0.5" />
-                                        <span>
-                                            包含 2FA 变更的任务不会执行。仅改密任务启动前会备份数据库，结果未确认时请手动核对。
-                                        </span>
-                                    </div>
+                                    <p className="text-[11px] gm-text-2 leading-relaxed">
+                                        需要修改时，请在 Google 账号页面手动操作，再到账号编辑窗口更新本地保存的密码或 2FA 密钥。查看验证码和登录时自动填写验证码不受影响。
+                                    </p>
                                 </div>
                             )}
 
@@ -2065,6 +1567,7 @@ const AutomationCenterModal = ({
                             )}
 
                             {/* 运行参数区 */}
+                            {mode !== 'rotate_security' && (
                             <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-light)] space-y-3">
                                 <div className="flex items-center justify-between gap-3">
                                     <div>
@@ -2209,11 +1712,9 @@ const AutomationCenterModal = ({
                                     </div>
                                 )}
                             </div>
+                            )}
                         </div>
 
-                        {lockedWarning && (
-                            <p role="alert" className="px-5 py-2 text-xs gm-text-1">{formatRerunAlert(lockedWarning)}</p>
-                        )}
                         <div className="gm-modal-footer justify-between">
                             <div>
                                 {hasFinishedJob && (
@@ -2239,7 +1740,7 @@ const AutomationCenterModal = ({
                                     disabled={!canStart}
                                     onClick={handleStart}
                                     className="gm-btn gm-btn-primary text-xs"
-                                    title={lockedWarning || scopeWarning || rotateValidationError || undefined}
+                                    title={rotateBlockReason || scopeWarning || undefined}
                                 >
                                     {submitting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
                                     <span>开始执行（{effectiveTargetIds.length} 个账号）</span>
@@ -2787,8 +2288,6 @@ const AutomationCenterModal = ({
                                             if (!scopeReady || !isScopeCurrent() || !allIds.length || submitting) return;
                                             markConfigEdited();
                                             setLockedSingleAccountId(null);
-                                            setLockedRerun(null);
-                                            resetRotateConfigToDefault();
                                             setViewMode('config');
                                         }}
                                         className="gm-btn gm-btn-secondary text-xs"

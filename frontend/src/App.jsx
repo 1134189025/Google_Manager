@@ -143,7 +143,6 @@ const AppShell = () => {
     // 跨视图待消费的一次性动作（搜索聚焦 / 导出弹窗 / 回收站抽屉）
     const [pendingListAction, setPendingListAction] = useState(null);
     const listActionSeqRef = useRef(0);
-    const [pendingRotateAccountRequest, setPendingRotateAccountRequest] = useState(null);
     const [automationModalOpen, setAutomationModalOpen] = useState(false);
     const [listFloatbarVisible, setListFloatbarVisible] = useState(false);
 
@@ -1638,8 +1637,6 @@ const AppShell = () => {
                                 onMembershipProbeUpdated={updateHomeMembershipProbe}
                                 pendingAction={pendingListAction}
                                 onConsumePendingAction={consumePendingListAction}
-                                pendingRotateAccountRequest={pendingRotateAccountRequest}
-                                onConsumePendingRotateAccount={() => setPendingRotateAccountRequest(null)}
                                 externalAutomation={globalAutomation}
                                 onAutomationModalOpenChange={setAutomationModalOpen}
                                 onFloatbarVisibleChange={setListFloatbarVisible}
@@ -1756,12 +1753,6 @@ const AppShell = () => {
                 onNotify={showNotification}
                 onBrowserStateChanged={handleBrowserStateChanged}
                 isAutomating={Boolean(editingAccount && globalAutomatingAccountIds.has(editingAccount.id))}
-                onOpenRotateSecurity={(acc) => {
-                    if (!isCurrent()) return;
-                    setEditingAccount(null);
-                    setView('list');
-                    setPendingRotateAccountRequest(prev => ({ account: acc, seq: (prev?.seq || 0) + 1 }));
-                }}
             />
 
             {/* 全局后台自动化悬浮进度胶囊（切离账号库视图后仍常驻提醒） */}
@@ -1820,7 +1811,6 @@ const AppShell = () => {
                     setAutomationModalOpen(false);
                     setListFloatbarVisible(false);
                     setPendingListAction(null);
-                    setPendingRotateAccountRequest(null);
                     closeBrowserSettings(false);
                     setImporting(false);
                     setLoading(false);

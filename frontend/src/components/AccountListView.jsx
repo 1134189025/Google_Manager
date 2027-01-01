@@ -30,6 +30,7 @@ import {
     computeProbeSortScore,
     matchesProbeFilter,
     PROBE_QUICK_FILTERS,
+    ROTATE_DISABLED_REASON,
 } from '../utils/accountProbeUtils';
 import {
     getCategoryColorMeta,
@@ -177,8 +178,6 @@ const AccountListView = ({
     onMembershipProbeUpdated,
     pendingAction = null,
     onConsumePendingAction,
-    pendingRotateAccountRequest = null,
-    onConsumePendingRotateAccount,
     externalAutomation = null,
     onAutomationModalOpenChange,
     onFloatbarVisibleChange,
@@ -200,7 +199,6 @@ const AccountListView = ({
     const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
     const searchInputRef = useRef(null);
     const handledActionIdRef = useRef(0);
-    const handledRotateSeqRef = useRef(0);
     const silentRefreshTimerRef = useRef(null);
 
     const knownCategoryNames = useMemo(
@@ -583,23 +581,6 @@ const AccountListView = ({
             openSeq: (prev?.openSeq || 0) + 1,
         }));
     }, [automation.isRunning, automation.waitingHumanItems.length, countSourceAccounts.length, onNotify, scopeToken, scopeIsCurrent]);
-
-    const handleOpenSingleRotateSecurity = useCallback((acc) => {
-        if (!acc?.id) return;
-        if (!automationRunning && !singleInScope(acc)) {
-            onNotify?.('账号不在当前查询结果中，请重新选择', 'warning');
-            return;
-        }
-        setProbeDialogAccountId(null);
-        if (automationRunning) {
-            openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
-            return;
-        }
-        openAutomationCenter('rotate_security', 'selected', {
-            startNew: true,
-            singleTargetAccountId: acc.id,
-        });
-    }, [automation.job?.mode, automationRunning, openAutomationCenter, onNotify, singleInScope]);
 
     const handleRunSingleAutomation = useCallback(async (acc) => {
         if (!acc?.id) return;
@@ -1260,14 +1241,6 @@ const AccountListView = ({
         openAutomationCenter('protocol_appeal', 'selected', { startNew: true });
     }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
 
-    const handleBatchRotateSecurity = useCallback(() => {
-        if (selectedAccountIds.length === 0) {
-            onNotify?.('请先勾选至少一个账号再打开批量改密设置', 'warning');
-            return;
-        }
-        openAutomationCenter('rotate_security', 'selected', { startNew: true });
-    }, [onNotify, openAutomationCenter, selectedAccountIds.length]);
-
     const handleBatchProbeOAuth = useCallback(async () => {
         if (!scopeIsCurrent() || selectedAccountIds.length === 0 || isBatchProcessingRef.current || accountProbes.batchProgress.running) {
             return;
@@ -1668,28 +1641,6 @@ const AccountListView = ({
         }
     }, [pendingAction, onConsumePendingAction, handleOpenExportDialog, openAutomationCenter, automation.job?.mode, intentKey, scopeIsCurrent, notifyError]);
 
-    // 响应来自 App（EditModal）的单账号改密 / 换 2FA 触发请求（等待自动化快照与账号列表加载完成，避免挂载竞态）
-    useEffect(() => {
-        if (!pendingRotateAccountRequest?.seq) {
-            handledRotateSeqRef.current = null;
-            return;
-        }
-        if (pendingRotateAccountRequest.seq === handledRotateSeqRef.current) return;
-        if (automation.loading || loading) return;
-        handledRotateSeqRef.current = pendingRotateAccountRequest.seq;
-        const targetAccount = pendingRotateAccountRequest.account;
-        onConsumePendingRotateAccount?.();
-        if (targetAccount?.id) {
-            handleOpenSingleRotateSecurity(targetAccount);
-        }
-    }, [
-        pendingRotateAccountRequest,
-        automation.loading,
-        loading,
-        onConsumePendingRotateAccount,
-        handleOpenSingleRotateSecurity,
-    ]);
-
     // 选中项可能跨页，仅对刚确认过状态且未被任务占用的配置执行操作。
     const resolveBatchProfiles = async (ids, cacheOnly) => {
         const byId = new Map(accounts.map(acc => [acc.id, acc.email]));
@@ -1903,16 +1854,11 @@ const AccountListView = ({
                                 <GlassButton
                                     glass
                                     pill
-                                    disabled={!resultReady}
-                                    onClick={() => openAutomationCenter(
-                                        'rotate_security',
-                                        selectedAccountIds.length > 0 ? 'selected' : 'filtered',
-                                        { startNew: true },
-                                    )}
-                                    title="打开批量改密设置。自动更换或新增 2FA 已暂停"
+                                    disabled
+                                    title={ROTATE_DISABLED_REASON}
                                 >
                                     <FluentIcon name="key" size={16} />
-                                    <span>改密设置</span>
+                                    <span>{ROTATE_DISABLED_REASON}</span>
                                 </GlassButton>
                             </>
                         )}
@@ -2186,7 +2132,6 @@ const AccountListView = ({
                 onBatchAutoProbe={handleBatchAutoProbe}
                 onBatchProtocolProbe={handleBatchProtocolProbe}
                 onBatchProtocolAppeal={handleBatchProtocolAppeal}
-                onBatchRotateSecurity={handleBatchRotateSecurity}
                 onBatchProbe={handleBatchProbeOAuth}
                 onBatchProbeWithBrowser={handleBatchProbeWithBrowser}
                 batchProbeProgress={accountProbes.batchProgress}
@@ -2441,7 +2386,6 @@ const AccountListView = ({
                     openAutomationCenter(automation.job?.mode || 'full_probe', 'filtered', { initialViewMode: 'auto' });
                 }}
                 onRunSingleAutomation={resultReady && currentResultAccountIds.includes(probeDialogAccountId) ? handleRunSingleAutomation : undefined}
-                onOpenSingleRotateSecurity={resultReady && currentResultAccountIds.includes(probeDialogAccountId) ? handleOpenSingleRotateSecurity : undefined}
                 onNotify={onNotify}
                 onClose={() => setProbeDialogAccountId(null)}
             />

@@ -49,6 +49,7 @@ import {
     getAppealOutcomeMeta,
     getCookieStatusMeta,
     hasPendingStatusMismatch,
+    ROTATE_DISABLED_REASON,
 } from '../utils/accountProbeUtils';
 
 const MAX_RAW_COOKIES_LENGTH = 2 * 1024 * 1024;
@@ -146,7 +147,6 @@ const AccountProbeDialog = ({
     accountAutomating = false,
     onOpenAutomationCenter,
     onRunSingleAutomation,
-    onOpenSingleRotateSecurity,
     onNotify,
     onClose,
 }) => {
@@ -2113,20 +2113,15 @@ const AccountProbeDialog = ({
                                 <span>{startingAutomation ? '正在启动…' : '全自动登录并检测'}</span>
                             </button>
                         ) : null}
-                        {!automationRunning && typeof onOpenSingleRotateSecurity === 'function' && (
-                            <button
-                                type="button"
-                                disabled={probing || isOauthBusy || startingAutomation || accountAutomating}
-                                onClick={() => onOpenSingleRotateSecurity(account)}
-                                className="gm-btn gm-btn-secondary text-xs"
-                                title={accountAutomating
-                                    ? '该账号正在自动化任务中'
-                                    : '打开改密设置。自动更换或新增 2FA 已暂停'}
-                            >
-                                <KeyRound size={13} />
-                                <span>改密设置</span>
-                            </button>
-                        )}
+                        <button
+                            type="button"
+                            disabled
+                            className="gm-btn gm-btn-secondary text-xs"
+                            title={ROTATE_DISABLED_REASON}
+                        >
+                            <KeyRound size={13} />
+                            <span>{ROTATE_DISABLED_REASON}</span>
+                        </button>
                         <button
                             type="button"
                             disabled={probing || isOauthBusy || accountAutomating}

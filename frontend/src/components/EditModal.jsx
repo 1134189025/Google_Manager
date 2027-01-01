@@ -3,6 +3,7 @@ import { X, Plus, FolderOpen, Eraser, RotateCcw, Loader2, KeyRound } from 'lucid
 import api from '../services/api';
 import { extractPhoneAndSmsUrl, normalizeSmsUrlInput } from '../utils/smsUtils';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
+import { ROTATE_DISABLED_REASON } from '../utils/accountProbeUtils';
 import { ACCOUNT_STATUS_OPTIONS, normalizeAccountStatus } from '../utils/accountStatus';
 import {
     describeClearCacheResult,
@@ -38,7 +39,6 @@ const EditModal = ({
     onSubmit,
     onNotify,
     onBrowserStateChanged,
-    onOpenRotateSecurity,
     isAutomating = false,
     isSaving = false,
 }) => {
@@ -497,7 +497,7 @@ const EditModal = ({
                                 className="px-3 py-2 rounded-lg text-xs border border-amber-500/45 bg-amber-500/12"
                                 style={{ color: 'var(--warning)' }}
                             >
-                                该账号当前处于浏览器自动化任务队列中，已锁定保存操作以防与后台自动改密 / 换 2FA 冲突。
+                                该账号当前处于浏览器自动化任务队列中，已锁定保存操作以防与后台任务冲突。
                             </div>
                         )}
                         {externalCredNotice && (
@@ -690,33 +690,22 @@ const EditModal = ({
                             </div>
                         </div>
 
-                        {account?.id && typeof onOpenRotateSecurity === 'function' && (
+                        {account?.id && (
                             <div className="gm-browser-panel flex items-center justify-between gap-2.5 flex-wrap">
                                 <div className="min-w-0">
-                                    <div className="text-xs font-medium gm-text-1">自动改密设置</div>
+                                    <div className="text-xs font-medium gm-text-1">{ROTATE_DISABLED_REASON}</div>
                                     <p className="text-[11px] gm-text-3 leading-5">
-                                        {hasUnsavedEmailChange
-                                            ? '邮箱已修改但尚未保存，请先保存再打开改密设置'
-                                            : '目前无法可靠核实并同步 2FA，包含自动更换或新增 2FA 的任务已暂停。'}
+                                        仍可在本窗口手工编辑本地保存的密码和 2FA 密钥。
                                     </p>
                                 </div>
                                 <button
                                     type="button"
-                                    disabled={hasUnsavedEmailChange || Boolean(browserBusyAction) || isAutomating || isSaving}
-                                    onClick={() => {
-                                        if (hasUnsavedEmailChange || browserBusyRef.current || browserBusyAction || isAutomating) return;
-                                        onClose?.();
-                                        onOpenRotateSecurity(account);
-                                    }}
+                                    disabled
                                     className="gm-btn gm-btn-secondary gm-btn-sm shrink-0"
-                                    title={isAutomating
-                                        ? '该账号正在自动化任务队列中'
-                                        : hasUnsavedEmailChange
-                                            ? '请先保存修改后的邮箱'
-                                            : '打开改密设置。自动更换或新增 2FA 已暂停'}
+                                    title={ROTATE_DISABLED_REASON}
                                 >
                                     <KeyRound size={13} />
-                                    <span>改密设置</span>
+                                    <span>自动改密已停用</span>
                                 </button>
                             </div>
                         )}
