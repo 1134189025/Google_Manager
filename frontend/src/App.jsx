@@ -27,6 +27,7 @@ const TerminalView = lazy(() => import('./components/TerminalView'));
 import useAppUpdater from './hooks/useAppUpdater';
 import useBrowserStatus from './hooks/useBrowserStatus';
 import useBrowserAutomation from './hooks/useBrowserAutomation';
+import useServerMonitor from './hooks/useServerMonitor';
 import { getAutomationLocks } from './utils/automationState';
 import { normalizePhoneNumber } from './utils/phoneUtils';
 import { normalizeSmsUrlInput } from './utils/smsUtils';
@@ -277,9 +278,26 @@ const AppShell = () => {
     const [browserSettingsDialog, setBrowserSettingsDialog] = useState({ isOpen: false, firstRun: false });
     const [browserStatusVersion, setBrowserStatusVersion] = useState(0);
     const [systemSettingsDialog, setSystemSettingsDialog] = useState({ isOpen: false, tab: 'ai' });
-    const monitor = useMonitorSettings(view === 'servers' || systemSettingsDialog.isOpen, isCurrent);
+    const monitor = useMonitorSettings(
+        view === 'servers' || systemSettingsDialog.isOpen,
+        isCurrent,
+        () => showNotification('读取服务器采集周期失败，自动采集暂未运行，稍后会自动重试', 'warning'),
+    );
     // 切页不释放已发出的探测占位，恢复数据库后不复用旧节点 ID。
     const probeLocks = useMemo(createProbeLocks, [generation]);
+    const serversRequestRef = useRef(0);
+    const refreshServersCache = useCallback(async () => {
+        if (!isCurrent() || typeof api?.getServers !== 'function') return;
+        const id = ++serversRequestRef.current;
+        const res = await api.getServers().catch(() => null);
+        if (id !== serversRequestRef.current || !isCurrent()) return;
+        if (res?.success && Array.isArray(res.data)) setServersCache(res.data);
+    }, [isCurrent]);
+    const handleServersChanged = useCallback(() => {
+        refreshOverview();
+        refreshServersCache();
+    }, [refreshOverview, refreshServersCache]);
+    useServerMonitor({ schedule: monitor.schedule, probeLocks, onSettled: handleServersChanged });
     const [closeDialogOpen, setCloseDialogOpen] = useState(false);
     const browserSettingsResolveRef = useRef(null);
 
@@ -408,15 +426,11 @@ const AppShell = () => {
                 if (isCurrent() && res?.success && Array.isArray(res.data)) setPaymentCardsCache(res.data);
             }).catch(() => {});
         }
-        if ((view === 'domains' || view === 'servers' || view === 'terminal') && typeof api?.getServers === 'function') {
-            api.getServers().then(res => {
-                if (isCurrent() && res?.success && Array.isArray(res.data)) setServersCache(res.data);
-            }).catch(() => {});
-        }
+        if (view === 'domains' || view === 'servers' || view === 'terminal') refreshServersCache();
         if (view === 'terminal') {
             setTerminalMounted(true);
         }
-    }, [view, isCurrent]);
+    }, [view, isCurrent, refreshServersCache]);
 
     // --- Helpers ---
     const showNotification = useCallback((msg, type = 'success', options = {}) => {
@@ -1580,14 +1594,7 @@ const AppShell = () => {
                                 probeLocks={probeLocks}
                                 fxRate={fxInfo.rate}
                                 onNotify={showNotification}
-                                onOverviewChanged={() => {
-                                    refreshOverview();
-                                    if (typeof api?.getServers === 'function') {
-                                        api.getServers().then(res => {
-                                            if (isCurrent() && res?.success && Array.isArray(res.data)) setServersCache(res.data);
-                                        }).catch(() => {});
-                                    }
-                                }}
+                                onOverviewChanged={handleServersChanged}
                                 onOpenTerminal={handleOpenTerminalForServer}
                                 onOpenSystemSettings={(tab = 'monitor') => setSystemSettingsDialog({ isOpen: true, tab })}
                             />
