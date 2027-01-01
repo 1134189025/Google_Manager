@@ -1777,7 +1777,12 @@ async fn execute_automation_item(
                 let prev_antigravity_status = assets_db::get_account_probe_by_id(&conn, account_id)
                     .ok()
                     .map(|p| p.antigravity_status);
-                let gemini_tokens = assets_db::resolve_account_gemini_request(&conn, account_id)?;
+                let gemini_tokens = match config.mode.as_str() {
+                    "probe_fast_oauth" | "full_probe" | "protocol_probe" => {
+                        assets_db::resolve_account_gemini_request(&conn, account_id)?
+                    }
+                    _ => None,
+                };
                 let colab_tokens = assets_db::resolve_account_colab_request(&conn, account_id)?;
                 let gemini_override = ai_quota::load_gemini_oauth_override(&conn);
                 let colab_override = colab_probe::load_colab_oauth_override(&conn);

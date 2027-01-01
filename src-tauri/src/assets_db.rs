@@ -1,7 +1,8 @@
 use chrono::{Datelike, Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
 use crate::cookie_session;
 
 /// 新增扩展表初始化（幂等，在 PRAGMA foreign_keys = ON 之后调用）
@@ -2805,7 +2806,32 @@ pub fn disconnect_ai_oauth(conn: &Connection, subscription_id: i64) -> Result<Ai
     get_ai_subscription_by_id(conn, subscription_id)
 }
 
+// 仅在登记和移除订阅 ID 时短暂加锁，跨 await 的守卫只保存 ID。
+static REFRESHING_SUBSCRIPTIONS: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+
+pub(crate) struct SubscriptionRefreshGuard(i64);
+
+impl SubscriptionRefreshGuard {
+    pub(crate) fn acquire(id: i64) -> Result<Self, String> {
+        let mut active = REFRESHING_SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if !active.insert(id) {
+            return Err("该订阅正在刷新，请稍后再试".to_string());
+        }
+        Ok(Self(id))
+    }
+}
+
+impl Drop for SubscriptionRefreshGuard {
+    fn drop(&mut self) {
+        REFRESHING_SUBSCRIPTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 pub(crate) struct AiOAuthOrigin {
+    _refresh: SubscriptionRefreshGuard,
     pub subscription_id: i64,
     generation: Vec<u8>,
     seq: i64,
@@ -2832,9 +2858,10 @@ fn credential_digest(tokens: &crate::ai_quota::StoredOAuthTokens) -> [u8; 32] {
 // 外部换令牌后即便又开始了新请求，也不会把先前请求纳入新的一代。
 fn ai_oauth_origin(
     conn: &Connection,
-    subscription_id: i64,
+    refresh: SubscriptionRefreshGuard,
     tokens: &crate::ai_quota::StoredOAuthTokens,
 ) -> Result<AiOAuthOrigin, String> {
+    let subscription_id = refresh.0;
     let account_id = conn
         .query_row(
             "SELECT oauth_account_id FROM ai_subscriptions WHERE id = ?1",
@@ -2855,13 +2882,14 @@ fn ai_oauth_origin(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
-    Ok(AiOAuthOrigin { subscription_id, generation, seq, account_id })
+    Ok(AiOAuthOrigin { _refresh: refresh, subscription_id, generation, seq, account_id })
 }
 
-pub fn get_ai_oauth_credentials(
+pub(crate) fn get_ai_oauth_credentials(
     conn: &Connection,
-    subscription_id: i64,
+    refresh: SubscriptionRefreshGuard,
 ) -> Result<(String, crate::ai_quota::StoredOAuthTokens, AiOAuthOrigin), String> {
+    let subscription_id = refresh.0;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let (provider_opt, token_raw): (Option<String>, Option<String>) = tx
         .query_row(
@@ -2878,7 +2906,7 @@ pub fn get_ai_oauth_credentials(
         .ok_or_else(|| "该订阅尚未授权，请先点击 OAuth 授权".to_string())?;
     let tokens: crate::ai_quota::StoredOAuthTokens =
         serde_json::from_str(&raw).map_err(|_| "已保存的 OAuth 令牌损坏，请重新授权".to_string())?;
-    let origin = ai_oauth_origin(&tx, subscription_id, &tokens)?;
+    let origin = ai_oauth_origin(&tx, refresh, &tokens)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok((provider, tokens, origin))
 }
@@ -4791,7 +4819,10 @@ pub(crate) fn resolve_account_gemini_request(
         return Ok(None);
     };
     let origin = match inherited {
-        Some(id) => GeminiRequestOrigin::Inherited(ai_oauth_origin(&tx, id, &tokens)?, tokens.clone()),
+        Some(id) => {
+            let refresh = SubscriptionRefreshGuard::acquire(id)?;
+            GeminiRequestOrigin::Inherited(ai_oauth_origin(&tx, refresh, &tokens)?, tokens.clone())
+        }
         None => GeminiRequestOrigin::Own(account_oauth_origin(&tx, account_id, "gemini", &tokens)?),
     };
     tx.commit().map_err(|e| e.to_string())?;
