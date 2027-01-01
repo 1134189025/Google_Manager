@@ -2253,7 +2253,7 @@ pub fn build_manage_reminder_proposal(
     let existing = assets_db::get_reminder_by_id(conn, reminder_id)
         .map_err(|_| format!("未找到提醒 ID：{}", reminder_id))?;
 
-    match action.as_str() {
+    let proposal: Result<AgentProposal, String> = match action.as_str() {
         "update" => {
             let next_title = match args.get("title") {
                 None | Some(Value::Null) => existing.title.clone(),
@@ -2473,7 +2473,8 @@ pub fn build_manage_reminder_proposal(
             "不支持的提醒操作：{}，仅允许 update / complete / reopen / delete",
             other
         )),
-    }
+    };
+    proposal?.with_baseline(conn)
 }
 
 pub fn build_google_accounts_lifecycle_proposal(
@@ -2556,7 +2557,7 @@ pub fn build_google_accounts_lifecycle_proposal(
         .unwrap_or(default_reason)
         .to_string();
 
-    Ok(AgentProposal {
+    AgentProposal {
         id: uuid::Uuid::new_v4().to_string(),
         kind: kind.to_string(),
         target_label: format!("{}：{} 个谷歌账号", title_prefix, ids.len()),
@@ -2565,7 +2566,8 @@ pub fn build_google_accounts_lifecycle_proposal(
         baseline: None,
         payload: json!({ "account_ids": ids }),
         diffs,
-    })
+    }
+    .with_baseline(conn)
 }
 
 pub fn build_create_reminder_proposal(args: &Value) -> Result<AgentProposal, String> {
@@ -4617,8 +4619,13 @@ fn read_baseline_row(
     table: &str,
     columns: &[&str],
     id: i64,
+    in_recycle_bin: bool,
 ) -> Result<Option<Vec<Value>>, String> {
-    let scope = if table == "accounts" { " AND deleted_at IS NULL" } else { "" };
+    let scope = match (table, in_recycle_bin) {
+        ("accounts", true) => " AND deleted_at IS NOT NULL",
+        ("accounts", false) => " AND deleted_at IS NULL",
+        _ => "",
+    };
     let sql = format!("SELECT {} FROM {} WHERE id = ?1{}", columns.join(", "), table, scope);
     conn.query_row(&sql, [id], |row| {
         (0..columns.len())
@@ -4636,7 +4643,7 @@ fn read_baseline_row(
     .map_err(|e| e.to_string())
 }
 
-/// 目标已删除或位于回收站时返回 None。只取归属字段和提案要改的字段，无关字段变化不影响执行。
+/// 目标已不存在，或不在提案要求的正常列表 / 回收站中时返回 None。只取归属字段和提案要改的字段，无关字段变化不影响执行。
 fn capture_proposal_baseline(
     conn: &Connection,
     kind: &str,
@@ -4671,7 +4678,7 @@ fn capture_proposal_baseline(
                 }
                 columns.push(key);
             }
-            let Some(row) = read_baseline_row(conn, table, &columns, read_id("asset_id")?)? else {
+            let Some(row) = read_baseline_row(conn, table, &columns, read_id("asset_id")?, false)? else {
                 return Ok(None);
             };
             rows.push(row);
@@ -4682,7 +4689,7 @@ fn capture_proposal_baseline(
                 columns.extend(["color", "sort_order"].into_iter().filter(|key| payload.get(*key).is_some()));
             }
             let category_id = read_id("category_id")?;
-            let Some(row) = read_baseline_row(conn, "account_categories", &columns, category_id)? else {
+            let Some(row) = read_baseline_row(conn, "account_categories", &columns, category_id, false)? else {
                 return Ok(None);
             };
             rows.push(row);
@@ -4724,7 +4731,7 @@ fn capture_proposal_baseline(
             known_lower.extend(targets.iter().cloned());
             for id in account_ids.iter().filter_map(|v| v.as_i64()) {
                 let Some(mut row) =
-                    read_baseline_row(conn, "accounts", &["email", "created_at", "group_name"], id)?
+                    read_baseline_row(conn, "accounts", &["email", "created_at", "group_name"], id, false)?
                 else {
                     return Ok(None);
                 };
@@ -4743,7 +4750,38 @@ fn capture_proposal_baseline(
                 rows.push(row);
             }
         }
-        other => return Err(format!("提案类型 {} 不支持写入前校验", other)),
+        "update_reminder" | "complete_reminder" | "reopen_reminder" | "delete_reminder" => {
+            let mut columns = vec!["title", "created_at"];
+            match kind {
+                "update_reminder" => columns.extend(
+                    ["due_at", "repeat", "lead_days", "note"]
+                        .into_iter()
+                        .filter(|key| payload.get(*key).is_some()),
+                ),
+                "delete_reminder" => columns.extend(["note", "due_at", "repeat", "lead_days", "done"]),
+                _ => columns.extend(["due_at", "repeat", "done"]),
+            }
+            let Some(row) = read_baseline_row(conn, "reminders", &columns, read_id("reminder_id")?, false)? else {
+                return Ok(None);
+            };
+            rows.push(row);
+        }
+        "soft_delete_accounts" | "restore_accounts" => {
+            let restoring = kind == "restore_accounts";
+            let account_ids = payload
+                .get("account_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "提案缺少 account_ids".to_string())?;
+            for id in account_ids.iter().filter_map(|v| v.as_i64()) {
+                let Some(row) =
+                    read_baseline_row(conn, "accounts", &["email", "created_at", "deleted_at"], id, restoring)?
+                else {
+                    return Ok(None);
+                };
+                rows.push(row);
+            }
+        }
+        other => return Err(format!("未知提案类型：{}", other)),
     }
 
     let raw = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
@@ -4752,16 +4790,12 @@ fn capture_proposal_baseline(
 }
 
 fn is_proposal_stale(conn: &Connection, proposal: &AgentProposal) -> Result<bool, String> {
-    if !matches!(
-        proposal.kind.as_str(),
-        "update_asset" | "update_account_category" | "delete_account_category" | "move_accounts_group"
-    ) {
+    if matches!(proposal.kind.as_str(), "create_reminder" | "create_account_category") {
         return Ok(false);
     }
-    let Some(saved) = &proposal.baseline else {
-        return Ok(true);
-    };
-    let Some(current) = capture_proposal_baseline(conn, &proposal.kind, &proposal.payload)? else {
+    // 先取当前值再看有无基线：未知类型须在此报错，不能因缺少基线被标成已失效。
+    let current = capture_proposal_baseline(conn, &proposal.kind, &proposal.payload)?;
+    let (Some(saved), Some(current)) = (&proposal.baseline, current) else {
         return Ok(true);
     };
     // 删除分组只会移除标签：成员减少不影响结果，新加入的账号则未经用户确认。
