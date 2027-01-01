@@ -23,6 +23,7 @@ const FLOW_HOME_URL: &str = "https://flow.google.com/?pli=1";
 
 const FLOW_HOME_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const FLOW_CREDITS_LIMIT_BYTES: usize = 512 * 1024;
+const FLOW_CREDITS_MISSING: &str = "Flow 本次没有返回积分，已保留原有数值";
 
 static CACHED_FLOW_API_KEY: OnceLock<RwLock<String>> = OnceLock::new();
 
@@ -37,6 +38,7 @@ pub struct FlowCreditsResult {
     pub sku: Option<String>,
     pub service_tier: Option<String>,
     pub refresh_time: Option<String>,
+    /// state 为 ok 时表示响应有效但没有返回积分
     pub error: Option<String>,
     pub checked_at: String,
 }
@@ -191,23 +193,17 @@ fn clamp_round_2dp(v: f64) -> f64 {
     }
 }
 
-fn extract_optional_number(val: Option<&serde_json::Value>) -> Option<f64> {
-    let v = val?;
-    if v.is_null() {
-        return None;
-    }
-    if let Some(n) = v.as_f64() {
-        return Some(clamp_round_2dp(n));
-    }
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            if let Ok(n) = trimmed.parse::<f64>() {
-                return Some(clamp_round_2dp(n));
-            }
-        }
-    }
-    None
+/// 字段缺失或为 null 返回 None；存在但不是有效的非负数时报错，不能当作 0。
+fn parse_credit_field(val: &serde_json::Value, name: &str) -> Result<Option<f64>, ProtocolError> {
+    let number = match val.get(name) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(v) => v.as_f64(),
+    };
+    number
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| Some(clamp_round_2dp(n)))
+        .ok_or_else(|| ProtocolError::Parse(format!("Flow 积分响应中的 {} 不是有效数字", name)))
 }
 
 fn extract_optional_non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
@@ -226,27 +222,40 @@ fn parse_flow_credits_json(raw: &str, checked_at: &str) -> Result<FlowCreditsRes
         ));
     }
 
-    let credits_raw = extract_optional_number(val.get("credits"));
-    let subscription_credits = extract_optional_number(val.get("subscriptionCredits"));
-    let top_up_credits = extract_optional_number(val.get("topUpCredits"));
+    let credits_raw = parse_credit_field(&val, "credits")?;
+    let subscription_credits = parse_credit_field(&val, "subscriptionCredits")?;
+    let top_up_credits = parse_credit_field(&val, "topUpCredits")?;
+    let user_paygate_tier = extract_optional_non_empty_str(val.get("userPaygateTier"));
+    let sku = extract_optional_non_empty_str(val.get("sku"));
+    let service_tier = extract_optional_non_empty_str(val.get("serviceTier"));
+    let refresh_time = extract_optional_non_empty_str(val.get("refreshTime"));
 
-    let total_credits = match credits_raw {
-        Some(c) => clamp_round_2dp(c),
-        None => clamp_round_2dp(
-            subscription_credits.unwrap_or(0.0) + top_up_credits.unwrap_or(0.0),
-        ),
+    // 服务端可能省略值为 0 的字段：有一项积分时其余按 0 计，全部缺失时无法区分 0 与未返回。
+    let credits = match (credits_raw, subscription_credits, top_up_credits) {
+        (Some(c), _, _) => Some(c),
+        (None, None, None) => None,
+        (None, sub, top_up) => Some(clamp_round_2dp(sub.unwrap_or(0.0) + top_up.unwrap_or(0.0))),
     };
+    if credits.is_none()
+        && [&user_paygate_tier, &sku, &service_tier, &refresh_time]
+            .into_iter()
+            .all(Option::is_none)
+    {
+        return Err(ProtocolError::Parse(
+            "Flow 积分响应中没有可识别的字段".to_string(),
+        ));
+    }
 
     Ok(FlowCreditsResult {
         state: "ok".to_string(),
-        credits: Some(total_credits),
+        credits,
         subscription_credits,
         top_up_credits,
-        user_paygate_tier: extract_optional_non_empty_str(val.get("userPaygateTier")),
-        sku: extract_optional_non_empty_str(val.get("sku")),
-        service_tier: extract_optional_non_empty_str(val.get("serviceTier")),
-        refresh_time: extract_optional_non_empty_str(val.get("refreshTime")),
-        error: None,
+        user_paygate_tier,
+        sku,
+        service_tier,
+        refresh_time,
+        error: credits.is_none().then(|| FLOW_CREDITS_MISSING.to_string()),
         checked_at: checked_at.to_string(),
     })
 }

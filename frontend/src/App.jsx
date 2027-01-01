@@ -129,6 +129,7 @@ const AppShell = () => {
     const isCurrent = useCallback(() => generation === generationRef.current, [generation]);
     // 顺延属于当前数据库，不随续费页卸载而取消；恢复备份后另起一组。
     const renewalWrites = useMemo(() => ({ pending: new Set(), page: null, isCurrent }), [isCurrent]);
+    const quotaRefreshes = useMemo(() => ({ pending: new Map(), page: null, isCurrent }), [isCurrent]);
     const [loadedSearch, setLoadedSearch] = useState(null);
     const accountsReady = loadedSearch !== null;
     const [accountsFailed, setAccountsFailed] = useState(false);
@@ -1582,14 +1583,15 @@ const AppShell = () => {
                             />
                         ) : view === 'ai' ? (
                             <AiSubscriptionsView
+                                quotaRefreshes={quotaRefreshes}
                                 googleAccounts={subscriptionAccounts}
                                 paymentCards={paymentCardsCache}
                                 fxRate={fxInfo.rate}
                                 onNotify={showNotification}
                                 onOverviewChanged={refreshOverview}
                                 onGoogleAccountSynced={() => {
-                                    loadAccounts();
-                                    setProbeVersion(v => v + 1);
+                                    refreshAccountsSilently();
+                                    bumpProbeVersion();
                                 }}
                             />
                         ) : view === 'servers' ? (

@@ -1074,7 +1074,9 @@ const AccountProbeDialog = ({
                 const warnMsg = Array.isArray(res.data.warnings) && res.data.warnings.length > 0
                     ? stripErrorPrefix(res.data.warnings[0])
                     : '';
-                if (updatedProbe.flowError || warnMsg) {
+                if (updatedProbe.flowStatus === 'ok' && updatedProbe.flowError) {
+                    onNotifyRef.current?.(stripErrorPrefix(updatedProbe.flowError), 'warning');
+                } else if (updatedProbe.flowError || warnMsg) {
                     const errText = stripErrorPrefix(updatedProbe.flowError || warnMsg);
                     onNotifyRef.current?.(`Flow 刷新异常：${errText}`, 'error');
                 } else {

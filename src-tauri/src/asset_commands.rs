@@ -558,9 +558,10 @@ pub async fn refresh_ai_subscription_quota(
     db: State<'_, Database>,
     id: i64,
 ) -> Result<AiSubscription, String> {
+    let refresh = assets_db::SubscriptionRefreshGuard::acquire(id)?;
     let (provider, tokens, origin, gemini_override) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let (provider, tokens, origin) = assets_db::get_ai_oauth_credentials(&conn, id)?;
+        let (provider, tokens, origin) = assets_db::get_ai_oauth_credentials(&conn, refresh)?;
         let ov = if provider == "gemini" {
             ai_quota::load_gemini_oauth_override(&conn)
         } else {
@@ -579,7 +580,7 @@ pub async fn refresh_ai_subscription_quota(
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let updated_sub = match assets_db::save_ai_usage_result_if_token_unchanged(
+        let (updated_sub, recovered) = match assets_db::save_ai_usage_result_if_token_unchanged(
             &tx,
             &origin,
             &provider,
@@ -587,7 +588,7 @@ pub async fn refresh_ai_subscription_quota(
             &updated_tokens,
             outcome.usage.as_ref().map_err(String::as_str),
         )? {
-            assets_db::AiUsageWrite::Applied(sub) => sub,
+            assets_db::AiUsageWrite::Applied { subscription, recovered } => (subscription, recovered),
             assets_db::AiUsageWrite::Stale => {
                 tx.commit().map_err(|e| e.to_string())?;
                 return assets_db::get_ai_subscription_by_id(&conn, id);
@@ -598,13 +599,16 @@ pub async fn refresh_ai_subscription_quota(
             }
         };
         // 双向联动：将识别出的四档权益与反重力健康状态自动回写关联的谷歌账号
-        if let Err(e) = assets_db::sync_account_probe_from_ai_subscription(
-            &tx,
-            id,
-            &updated_tokens,
-            &patch,
-            err_opt,
-        ) {
+        if let Err(e) = database::with_savepoint(&tx, || {
+            assets_db::sync_account_probe_from_ai_subscription(
+                &tx,
+                id,
+                &updated_tokens,
+                &patch,
+                err_opt,
+                recovered,
+            )
+        }) {
             log::warn!("AI 订阅刷新同步谷歌账号探针失败 (sub_id={}): {}", id, e);
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -625,7 +629,7 @@ pub async fn refresh_ai_subscription_quota(
         usage_res.as_ref().map_err(String::as_str),
     )?;
     match saved {
-        assets_db::AiUsageWrite::Applied(updated_sub) => {
+        assets_db::AiUsageWrite::Applied { subscription: updated_sub, .. } => {
             tx.commit().map_err(|e| e.to_string())?;
             Ok(updated_sub)
         }

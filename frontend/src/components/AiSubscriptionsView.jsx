@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     Sparkles,
     Plus,
@@ -122,10 +122,19 @@ const AiSubscriptionsView = ({
     onNotify,
     onOverviewChanged,
     onGoogleAccountSynced,
+    quotaRefreshes,
 }) => {
     const [subs, setSubs] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [refreshingId, setRefreshingId] = useState(null);
+    const refreshes = useMemo(() => quotaRefreshes ?? {
+        pending: new Map(), page: null, isCurrent: () => true,
+    }, [quotaRefreshes]);
+    const [refreshingIds, setRefreshingIds] = useState(() => new Set(refreshes.pending.keys()));
+    const page = useMemo(() => ({
+        read: null,
+        loaded: false,
+        syncPending: () => setRefreshingIds(new Set(refreshes.pending.keys())),
+    }), [refreshes]);
 
     // Antigravity CLI 独立额度
     const [agyQuota, setAgyQuota] = useState(null);
@@ -154,16 +163,63 @@ const AiSubscriptionsView = ({
     const pollTimerRef = useRef(null);
 
     const loadSubs = useCallback(async () => {
+        if (!refreshes.isCurrent() || refreshes.page !== page) return;
+        page.read?.cancel();
+        const read = {};
+        const deadline = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('加载 AI 订阅超时')), 15000);
+            read.cancel = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+        });
+        page.read = read;
+        const current = () => refreshes.isCurrent() && refreshes.page === page && page.read === read;
         setLoading(true);
         try {
-            const res = await api.getAiSubscriptions();
-            if (res.success && Array.isArray(res.data)) setSubs(res.data);
+            const res = await Promise.race([api.getAiSubscriptions(), deadline]);
+            if (!current()) return;
+            if (!res.success || !Array.isArray(res.data)) throw new Error(res.message || '加载 AI 订阅失败');
+            page.loaded = true;
+            setSubs(res.data);
         } catch (err) {
-            onNotify?.(err instanceof Error ? err.message : '加载 AI 订阅失败', 'error');
+            if (current()) {
+                page.loaded = false;
+                page.notify?.(err instanceof Error ? err.message : '加载 AI 订阅失败', 'error');
+            }
         } finally {
-            setLoading(false);
+            read.cancel();
+            if (current()) {
+                page.read = null;
+                setLoading(false);
+            }
         }
-    }, [onNotify]);
+    }, [refreshes, page]);
+
+    // 切页只移交在途 ID。完成时只调用当前挂载页的回调，不保留旧页的订阅列表。
+    useLayoutEffect(() => {
+        page.notify = onNotify;
+        page.load = loadSubs;
+        page.update = setSubs;
+    }, [page, onNotify, loadSubs]);
+
+    useLayoutEffect(() => {
+        refreshes.page = page;
+        page.syncPending();
+        return () => {
+            page.read?.cancel();
+            page.read = null;
+            if (refreshes.page === page) refreshes.page = null;
+        };
+    }, [refreshes, page]);
+
+    // 同一行在刷新途中被修改后，以库中现状为准，不回放旧授权的结果。
+    const reloadAfterChange = (id) => {
+        if (!refreshes.isCurrent()) return;
+        const task = refreshes.pending.get(id);
+        if (task) task.changed = true;
+        return refreshes.page?.load();
+    };
 
     const loadGeminiConfig = useCallback(async () => {
         if (typeof api?.getGeminiOauthConfig !== 'function') return;
@@ -241,7 +297,7 @@ const AiSubscriptionsView = ({
             if (res.success) {
                 onNotify?.(editingId ? 'AI 订阅已更新' : 'AI 订阅已添加');
                 setModalOpen(false);
-                await loadSubs();
+                await reloadAfterChange(editingId);
                 onOverviewChanged?.();
             } else {
                 onNotify?.(res.message || '保存失败', 'error');
@@ -257,13 +313,14 @@ const AiSubscriptionsView = ({
             kind: 'warning',
             okLabel: '删除',
         });
-        if (!ok) return;
+        if (!ok || !refreshes.isCurrent() || refreshes.page !== page) return;
         const res = await api.deleteAiSubscription(sub.id);
-        if (res.success) {
-            onNotify?.('已删除订阅');
-            await loadSubs();
-            onOverviewChanged?.();
-        }
+        if (!res.success || !refreshes.isCurrent()) return;
+        // 删除已经落库，即使随后读列表失败，也不能保留可操作的旧卡片。
+        refreshes.page?.update(rows => rows.filter(row => row.id !== sub.id));
+        refreshes.page?.notify?.('已删除订阅');
+        await reloadAfterChange(sub.id);
+        if (refreshes.isCurrent()) onOverviewChanged?.();
     };
 
     const openGeminiConfigModal = (pendingSub = null) => {
@@ -366,7 +423,7 @@ const AiSubscriptionsView = ({
                 clearInterval(pollTimerRef.current);
                 setOauthDialog(null);
                 onNotify?.(`「${sub.name}」OAuth 授权成功`);
-                await loadSubs();
+                await reloadAfterChange(sub.id);
             } else if (st.status === 'error' || st.status === 'expired' || st.status === 'cancelled') {
                 clearInterval(pollTimerRef.current);
                 setOauthDialog(prev => (prev ? { ...prev, status: st.status, error: st.error } : null));
@@ -384,7 +441,7 @@ const AiSubscriptionsView = ({
                 if (pollTimerRef.current) clearInterval(pollTimerRef.current);
                 setOauthDialog(null);
                 onNotify?.(`「${oauthDialog.sub.name}」授权成功`);
-                await loadSubs();
+                await reloadAfterChange(oauthDialog.sub.id);
             } else {
                 onNotify?.(res.message || '完成授权失败', 'error');
             }
@@ -405,29 +462,54 @@ const AiSubscriptionsView = ({
         const res = await api.disconnectAiOauth(sub.id);
         if (res.success) {
             onNotify?.('已断开 OAuth 授权');
-            await loadSubs();
+            await reloadAfterChange(sub.id);
         }
     };
 
     const handleRefreshQuota = async (sub) => {
-        setRefreshingId(sub.id);
+        const { pending } = refreshes;
+        if (!refreshes.isCurrent() || refreshes.page !== page || pending.has(sub.id)) return;
+        const task = { changed: false };
+        pending.set(sub.id, task);
+        page.syncPending();
         try {
             const res = await api.refreshAiSubscriptionQuota(sub.id);
-            if (res.success && res.data) {
-                setSubs(prev => prev.map(s => (s.id === sub.id ? res.data : s)));
-                if (sub.oauthProvider === 'gemini' || res.data.oauthProvider === 'gemini') {
-                    onGoogleAccountSynced?.();
-                }
-                if (res.data.usageError) {
-                    onNotify?.(res.data.usageError, 'error');
-                } else {
-                    onNotify?.(`已刷新「${sub.name}」额度`);
-                }
-            } else {
-                onNotify?.(res.message || '刷新额度失败', 'error');
+            if (!refreshes.isCurrent() || task.changed) return;
+            if (!res.success || res.data?.id !== sub.id) throw new Error(res.message || '刷新额度失败');
+            const updated = res.data;
+            const sameBinding = row => row.id === sub.id && row.oauthConnected
+                && row.oauthProvider === sub.oauthProvider && row.oauthAccountId === sub.oauthAccountId
+                && row.googleAccountId === sub.googleAccountId;
+            if (!sameBinding(updated)) {
+                refreshes.page?.load();
+                return;
             }
+            // 账号联动属于本代 App，切走订阅页也要更新；卡片和提示只交给当前页。
+            if (updated.oauthProvider === 'gemini') onGoogleAccountSynced?.();
+            const active = refreshes.page;
+            if (!active) return;
+            // 未完成的列表读取可能早于额度写入。用新读取取代它，不让读库阻塞其他行或解锁。
+            if (active.read || !active.loaded) active.load();
+            active.update(rows => rows.map(row => {
+                if (!sameBinding(row)) return row;
+                return {
+                    ...row,
+                    plan: row.plan === sub.plan ? updated.plan : row.plan,
+                    usage: updated.usage,
+                    usageCheckedAt: updated.usageCheckedAt,
+                    usageError: updated.usageError,
+                };
+            }));
+            if (updated.usageError) active.notify?.(updated.usageError, 'error');
+            else active.notify?.(`已刷新「${sub.name}」额度`);
+        } catch (err) {
+            const active = refreshes.page;
+            if (!refreshes.isCurrent() || task.changed || !active) return;
+            if (!active.loaded && !active.read) active.load();
+            active.notify?.(err?.message || '刷新额度失败', 'error');
         } finally {
-            setRefreshingId(null);
+            pending.delete(sub.id);
+            if (refreshes.isCurrent()) refreshes.page?.syncPending();
         }
     };
 
@@ -591,6 +673,7 @@ const AiSubscriptionsView = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {subs.map(sub => {
                             const usage = sub.usage;
+                            const isRefreshing = refreshingIds.has(sub.id);
                             return (
                                 <div key={sub.id} className="gm-card p-4 space-y-3">
                                     <div className="flex items-start justify-between gap-2">
@@ -672,10 +755,10 @@ const AiSubscriptionsView = ({
                                                     <button
                                                         type="button"
                                                         onClick={() => handleRefreshQuota(sub)}
-                                                        disabled={refreshingId === sub.id}
+                                                        disabled={isRefreshing}
                                                         className="gm-btn gm-btn-secondary gm-btn-sm"
                                                     >
-                                                        <RefreshCw size={12} className={refreshingId === sub.id ? 'animate-spin' : ''} />
+                                                        <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} />
                                                         <span>刷新额度</span>
                                                     </button>
                                                     <button

@@ -19,7 +19,7 @@ use tokio::time::sleep;
 
 use crate::account_probe::{
     AccountProbeInFlight, membership_patch, persist_antigravity_probe,
-    persist_colab_probe_if_consistent,
+    persist_colab_probe_if_consistent, ProbeSkip,
 };
 use crate::ai_quota;
 use crate::assets_db::{
@@ -1777,8 +1777,13 @@ async fn execute_automation_item(
                 let prev_antigravity_status = assets_db::get_account_probe_by_id(&conn, account_id)
                     .ok()
                     .map(|p| p.antigravity_status);
-                let gemini_tokens = assets_db::resolve_account_gemini_request(&conn, account_id)?;
-                let colab_tokens = assets_db::get_account_colab_tokens(&conn, account_id)?;
+                let gemini_tokens = match config.mode.as_str() {
+                    "probe_fast_oauth" | "full_probe" | "protocol_probe" => {
+                        assets_db::resolve_account_gemini_request(&conn, account_id)?
+                    }
+                    _ => None,
+                };
+                let colab_tokens = assets_db::resolve_account_colab_request(&conn, account_id)?;
                 let gemini_override = ai_quota::load_gemini_oauth_override(&conn);
                 let colab_override = colab_probe::load_colab_oauth_override(&conn);
                 let browser_settings = browser::BrowserSettings {
@@ -2223,6 +2228,33 @@ fn format_antigravity_probe_detail_log(outcome: &ai_quota::CloudCodeProbeOutcome
     }
 }
 
+/// 归类授权检测的写回结果，返回本次结果是否已写入。授权变更导致的丢弃算失败，已有更新的同源结果则不算。
+fn settle_probe_write(
+    persist_res: Result<Option<ProbeSkip>, String>,
+    notes: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    match persist_res {
+        Ok(None) => return true,
+        Ok(Some(skip @ ProbeSkip::AuthorizationChanged(_))) => errors.push(skip.into_message()),
+        Ok(Some(skip @ ProbeSkip::Superseded(_))) => notes.push(skip.into_message()),
+        Err(err) => errors.push(err),
+    }
+    false
+}
+
+fn format_colab_oauth_note(
+    res: &Result<colab_probe::ColabProbeResult, String>,
+) -> Result<String, String> {
+    match res {
+        Ok(r) => Ok(match r.compute_units {
+            Some(cu) => format!("Colab {:.2} CU", cu),
+            None => "Colab 已探测".to_string(),
+        }),
+        Err(err) => Err(format!("Colab OAuth 查询失败：{}", err)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_probe_fast_oauth(
     app: &AppHandle,
@@ -2234,9 +2266,9 @@ async fn execute_probe_fast_oauth(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     control: &LoginControl,
     skip_requested: &AtomicBool,
@@ -2272,7 +2304,6 @@ async fn execute_probe_fast_oauth(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, origin)) = gemini_tokens_opt {
-            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -2312,7 +2343,7 @@ async fn execute_probe_fast_oauth(
                         &conn,
                         account_id,
                         email,
-                        inherited,
+                        &origin,
                         &updated_tokens,
                         &outcome,
                     ),
@@ -2320,7 +2351,9 @@ async fn execute_probe_fast_oauth(
                 }
             };
 
-            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome)
+                .filter(|_| matches!(persist_res, Ok(None)))
+            {
                 update_item_state(
                     app,
                     inner,
@@ -2336,16 +2369,12 @@ async fn execute_probe_fast_oauth(
                 );
             }
 
-            match persist_res {
-                Ok(Some(warn)) => summary_parts.push(warn),
-                Ok(None) => {
-                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
-                        errors.push(fail_msg);
-                    } else {
-                        summary_parts.push(format_antigravity_probe_note(&outcome));
-                    }
+            if settle_probe_write(persist_res, &mut summary_parts, &mut errors) {
+                if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                    errors.push(fail_msg);
+                } else {
+                    summary_parts.push(format_antigravity_probe_note(&outcome));
                 }
-                Err(err) => errors.push(err),
             }
         }
     }
@@ -2354,7 +2383,7 @@ async fn execute_probe_fast_oauth(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -2379,34 +2408,26 @@ async fn execute_probe_fast_oauth(
                 config.force_recheck,
             )
             .await;
+            let note = format_colab_oauth_note(&res);
             let patch = match res {
-                Ok(r) => {
-                    summary_parts.push(match r.compute_units {
-                        Some(cu) => format!("Colab {:.2} CU", cu),
-                        None => "Colab 已探测".to_string(),
-                    });
-                    AccountColabPatch {
-                        colab_compute_units: r.compute_units,
-                        colab_consumption_rate: r.consumption_rate,
-                        colab_tier: r.subscription_tier,
-                        colab_source: Some(r.source),
-                        colab_error: None,
-                        colab_checked_at: r.checked_at,
-                        clear_balance_on_error: false,
-                    }
-                }
-                Err(err) => {
-                    errors.push(format!("Colab OAuth 查询失败：{}", err));
-                    AccountColabPatch {
-                        colab_compute_units: None,
-                        colab_consumption_rate: None,
-                        colab_tier: None,
-                        colab_source: Some("colab_oauth".to_string()),
-                        colab_error: Some(err),
-                        colab_checked_at: checked_at,
-                        clear_balance_on_error: false,
-                    }
-                }
+                Ok(r) => AccountColabPatch {
+                    colab_compute_units: r.compute_units,
+                    colab_consumption_rate: r.consumption_rate,
+                    colab_tier: r.subscription_tier,
+                    colab_source: Some(r.source),
+                    colab_error: None,
+                    colab_checked_at: r.checked_at,
+                    clear_balance_on_error: false,
+                },
+                Err(err) => AccountColabPatch {
+                    colab_compute_units: None,
+                    colab_consumption_rate: None,
+                    colab_tier: None,
+                    colab_source: Some("colab_oauth".to_string()),
+                    colab_error: Some(err),
+                    colab_checked_at: checked_at,
+                    clear_balance_on_error: false,
+                },
             };
 
             let persist_res = {
@@ -2416,14 +2437,17 @@ async fn execute_probe_fast_oauth(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            if settle_probe_write(persist_res, &mut summary_parts, &mut errors) {
+                match note {
+                    Ok(note) => summary_parts.push(note),
+                    Err(err) => errors.push(err),
+                }
             }
         }
     }
@@ -2446,7 +2470,11 @@ async fn execute_probe_fast_oauth(
     } else if final_status == "cancelled" {
         "任务已停止".to_string()
     } else if !errors.is_empty() {
-        errors.join("；")
+        if summary_parts.is_empty() {
+            errors.join("；")
+        } else {
+            format!("{}（异常：{}）", summary_parts.join(" · "), errors.join("；"))
+        }
     } else if !summary_parts.is_empty() {
         summary_parts.join(" · ")
     } else {
@@ -3056,9 +3084,9 @@ async fn execute_full_probe(
     old_status: &str,
     prev_antigravity_status: Option<&str>,
     creds: &GoogleLoginCredentials,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     effective_browser: Option<&std::path::Path>,
     profiles_root: &std::path::Path,
@@ -3071,7 +3099,6 @@ async fn execute_full_probe(
 
     // ─── Step C1：已有 OAuth 先尝试纯 HTTP 直连快检 ───────────────
     if let Some((mut tokens, origin)) = gemini_tokens_opt {
-        let inherited = origin.map(|source| (source, tokens.clone()));
         if tokens.email.is_none() {
             tokens.email = Some(email.to_string());
         }
@@ -3111,7 +3138,7 @@ async fn execute_full_probe(
                     &conn,
                     account_id,
                     email,
-                    inherited,
+                    &origin,
                     &updated_tokens,
                     &outcome,
                 ),
@@ -3119,7 +3146,9 @@ async fn execute_full_probe(
             }
         };
 
-        if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+        if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome)
+            .filter(|_| matches!(persist_res, Ok(None)))
+        {
             update_item_state(
                 app,
                 inner,
@@ -3135,30 +3164,25 @@ async fn execute_full_probe(
             );
         }
 
-        match persist_res {
-            Ok(warn_opt) => {
-                if let Some(warn) = warn_opt.as_ref() {
-                    notes.push(warn.clone());
-                }
-                let need_reauth = crate::account_probe::invalid_entitlement_auth(
-                    &outcome.health.status,
-                    outcome.health.reason_code.as_deref(),
-                );
-                if need_reauth || warn_opt.is_some() {
-                    errors.push("反重力 OAuth 不可用，权益等级未确认，请手动重新授权".to_string());
+        let persist_res = persist_res.map_err(|err| format!("权益等级未确认：{err}"));
+        if settle_probe_write(persist_res, &mut notes, &mut errors) {
+            let need_reauth = crate::account_probe::invalid_entitlement_auth(
+                &outcome.health.status,
+                outcome.health.reason_code.as_deref(),
+            );
+            if need_reauth {
+                errors.push("反重力 OAuth 不可用，权益等级未确认，请手动重新授权".to_string());
+            } else {
+                if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                    errors.push(fail_msg);
                 } else {
-                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
-                        errors.push(fail_msg);
-                    } else {
-                        notes.push(format_antigravity_health(&outcome));
-                    }
-                    match detected_tier_label(&outcome) {
-                        Some(tier) => notes.push(format!("权益等级：{tier}")),
-                        None => errors.push("本次未确认权益等级，保留原等级".to_string()),
-                    }
+                    notes.push(format_antigravity_health(&outcome));
+                }
+                match detected_tier_label(&outcome) {
+                    Some(tier) => notes.push(format!("权益等级：{tier}")),
+                    None => errors.push("本次未确认权益等级，保留原等级".to_string()),
                 }
             }
-            Err(err) => errors.push(format!("权益等级未确认：{err}")),
         }
     } else {
         errors.push("缺少反重力 OAuth，权益等级未确认，请手动授权".to_string());
@@ -3173,7 +3197,7 @@ async fn execute_full_probe(
     );
 
     if !inner.stopping.load(Ordering::SeqCst) && !skip_requested.load(Ordering::SeqCst) {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -3198,13 +3222,10 @@ async fn execute_full_probe(
                 config.force_recheck,
             )
             .await;
+            let note = format_colab_oauth_note(&res);
             let patch = match res {
                 Ok(r) => {
                     colab_done = true;
-                    notes.push(match r.compute_units {
-                        Some(cu) => format!("Colab {:.2} CU", cu),
-                        None => "Colab 已探测".to_string(),
-                    });
                     AccountColabPatch {
                         colab_compute_units: r.compute_units,
                         colab_consumption_rate: r.consumption_rate,
@@ -3215,18 +3236,15 @@ async fn execute_full_probe(
                         clear_balance_on_error: false,
                     }
                 }
-                Err(err) => {
-                    notes.push(format!("Colab OAuth 查询失败：{}", err));
-                    AccountColabPatch {
-                        colab_compute_units: None,
-                        colab_consumption_rate: None,
-                        colab_tier: None,
-                        colab_source: Some("colab_oauth".to_string()),
-                        colab_error: Some(err),
-                        colab_checked_at: checked_at,
-                        clear_balance_on_error: false,
-                    }
-                }
+                Err(err) => AccountColabPatch {
+                    colab_compute_units: None,
+                    colab_consumption_rate: None,
+                    colab_tier: None,
+                    colab_source: Some("colab_oauth".to_string()),
+                    colab_error: Some(err),
+                    colab_checked_at: checked_at,
+                    clear_balance_on_error: false,
+                },
             };
 
             let persist_res = {
@@ -3236,14 +3254,15 @@ async fn execute_full_probe(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            if settle_probe_write(persist_res, &mut notes, &mut errors) {
+                let (Ok(note) | Err(note)) = note;
+                notes.push(note);
             }
         }
     }
@@ -3431,7 +3450,7 @@ async fn execute_full_probe(
                             Ok(flow) => {
                                 let note_str = match flow.credits {
                                     Some(cr) => format!("Flow {:.0} 积分", cr),
-                                    None => "Flow 已探测".to_string(),
+                                    None => "Flow 未返回积分，已保留原有数值".to_string(),
                                 };
                                 notes.push(note_str);
                                 let patch = AccountFlowPatch {
@@ -5399,9 +5418,9 @@ async fn execute_protocol_probe(
     email: &str,
     old_status: &str,
     prev_antigravity_status: Option<&str>,
-    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, Option<assets_db::AiOAuthOrigin>)>,
+    gemini_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::GeminiRequestOrigin)>,
     gemini_override: Option<&ai_quota::GeminiOAuthOverride>,
-    colab_tokens_opt: Option<ai_quota::StoredOAuthTokens>,
+    colab_tokens_opt: Option<(ai_quota::StoredOAuthTokens, assets_db::AccountOAuthOrigin)>,
     colab_override: Option<&ai_quota::GeminiOAuthOverride>,
     control: &LoginControl,
     skip_requested: &AtomicBool,
@@ -5444,7 +5463,6 @@ async fn execute_protocol_probe(
         && !control.is_cancelled()
     {
         if let Some((mut tokens, origin)) = gemini_tokens_opt {
-            let inherited = origin.map(|source| (source, tokens.clone()));
             if tokens.email.is_none() {
                 tokens.email = Some(email.to_string());
             }
@@ -5484,7 +5502,7 @@ async fn execute_protocol_probe(
                         &conn,
                         account_id,
                         email,
-                        inherited,
+                        &origin,
                         &updated_tokens,
                         &outcome,
                     ),
@@ -5492,7 +5510,9 @@ async fn execute_protocol_probe(
                 }
             };
 
-            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome) {
+            if let Some(detail_log) = format_antigravity_probe_detail_log(&outcome)
+                .filter(|_| matches!(persist_res, Ok(None)))
+            {
                 update_item_state(
                     app,
                     inner,
@@ -5508,20 +5528,17 @@ async fn execute_protocol_probe(
                 );
             }
 
-            match persist_res {
-                Ok(Some(warn)) => {
+            let skipped = matches!(persist_res, Ok(Some(_)));
+            if settle_probe_write(persist_res, &mut notes, &mut errors) {
+                if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
+                    errors.push(fail_msg);
+                } else {
                     oauth_any_success = true;
-                    notes.push(warn);
+                    notes.push(format_antigravity_probe_note(&outcome));
                 }
-                Ok(None) => {
-                    if let Some(fail_msg) = antigravity_probe_failure_reason(&outcome) {
-                        errors.push(fail_msg);
-                    } else {
-                        oauth_any_success = true;
-                        notes.push(format_antigravity_probe_note(&outcome));
-                    }
-                }
-                Err(err) => errors.push(err),
+            } else if skipped {
+                // 有可用授权，只是结果未写入；不应再提示缺少 Cookie 与授权。
+                oauth_any_success = true;
             }
         }
     }
@@ -5531,7 +5548,7 @@ async fn execute_protocol_probe(
         && !skip_requested.load(Ordering::SeqCst)
         && !control.is_cancelled()
     {
-        if let Some(tokens) = colab_tokens_opt {
+        if let Some((tokens, colab_origin)) = colab_tokens_opt {
             update_item_state(
                 app,
                 inner,
@@ -5557,14 +5574,11 @@ async fn execute_protocol_probe(
             )
             .await;
 
+            let note = format_colab_oauth_note(&res);
             let patch = match res {
                 Ok(r) => {
                     colab_done = true;
                     oauth_any_success = true;
-                    notes.push(match r.compute_units {
-                        Some(cu) => format!("Colab {:.2} CU", cu),
-                        None => "Colab 已探测".to_string(),
-                    });
                     AccountColabPatch {
                         colab_compute_units: r.compute_units,
                         colab_consumption_rate: r.consumption_rate,
@@ -5609,14 +5623,14 @@ async fn execute_protocol_probe(
                         &conn,
                         account_id,
                         email,
-                        Some(&updated_tokens),
+                        Some((&colab_origin, &updated_tokens)),
                         &patch,
                     ),
                     Err(e) => Err(e),
                 }
             };
-            if let Err(err) = persist_res {
-                errors.push(err);
+            if settle_probe_write(persist_res, &mut notes, &mut errors) {
+                notes.extend(note.ok());
             }
         }
     }
@@ -5840,7 +5854,7 @@ async fn execute_protocol_probe(
                                 Ok(flow) => {
                                     notes.push(match flow.credits {
                                         Some(cr) => format!("Flow {:.0} 积分", cr),
-                                        None => "Flow 已探测".to_string(),
+                                        None => "Flow 未返回积分，已保留原有数值".to_string(),
                                     });
                                     let patch = AccountFlowPatch {
                                         flow_credits: flow.credits,

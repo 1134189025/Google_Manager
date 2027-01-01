@@ -579,7 +579,25 @@ fn has_account_probes_table(conn: &Connection) -> bool {
         > 0
 }
 
-pub(crate) fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
+/// 在外层事务内执行一组写入：失败时只撤销这一组，外层已有的写入仍可提交。
+pub(crate) fn with_savepoint<T>(
+    tx: &rusqlite::Transaction<'_>,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    tx.execute_batch("SAVEPOINT gm_step").map_err(|e| e.to_string())?;
+    let result = action();
+    let finish = if result.is_ok() {
+        "RELEASE gm_step"
+    } else {
+        "ROLLBACK TO gm_step; RELEASE gm_step"
+    };
+    let finished = tx.execute_batch(finish).map_err(|e| e.to_string());
+    let value = result?;
+    finished?;
+    Ok(value)
+}
+
+pub(crate) fn mark_manual_status_lock_in_tx(tx: &Connection, account_id: i64) {
     if !has_account_probes_table(tx) {
         return;
     }
@@ -623,10 +641,13 @@ pub fn set_or_cycle_status_internal(
     target_status: Option<&str>,
     mark_manual_lock: bool,
 ) -> Result<Account, String> {
+    // 检测结果联动写入时已在外层事务内，由外层提交。
     let tx = conn
-        .unchecked_transaction()
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()
         .map_err(|e| format!("开启事务失败: {}", e))?;
-    let current: String = tx
+    let current: String = conn
         .query_row(
             "SELECT status FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
             [id],
@@ -640,21 +661,23 @@ pub fn set_or_cycle_status_internal(
     };
 
     if current != new_status {
-        tx.execute(
+        conn.execute(
             "INSERT INTO account_history (account_id, field_name, old_value, new_value) VALUES (?1, ?2, ?3, ?4)",
             params![id, "status", current, new_status],
         )
         .map_err(|e| e.to_string())?;
-        tx.execute(
+        conn.execute(
             "UPDATE accounts SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
             params![new_status, id],
         )
         .map_err(|e| e.to_string())?;
         if mark_manual_lock {
-            mark_manual_status_lock_in_tx(&tx, id);
+            mark_manual_status_lock_in_tx(conn, id);
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(tx) = tx {
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     get_account_by_id(conn, id)
 }
 
