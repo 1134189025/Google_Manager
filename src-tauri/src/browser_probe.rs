@@ -2141,6 +2141,7 @@ pub async fn probe_colab_via_browser(
         );
     }
 
+    browser::mark_profile_owner(&profile_dir);
     let port = allocate_ephemeral_port()?;
     let mut proc_guard = spawn_headless_browser(&binary, &profile_dir, port, &profile_key, coord)?;
 

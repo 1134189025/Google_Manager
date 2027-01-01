@@ -45,6 +45,10 @@ pub fn run() {
     if let Err(e) = database::create_backup(&conn, Some("startup")) {
         log::warn!("启动自动备份失败: {}", e);
     }
+    match database::profiles_owner_id(&conn) {
+        Ok(id) => browser::set_owner_id(id),
+        Err(e) => log::warn!("读取浏览器配置归属标识失败: {}", e),
+    }
     let db = Database(Mutex::new(conn));
 
     let app = tauri::Builder::default()

@@ -1408,6 +1408,7 @@ pub fn launch_visible_automation_browser(
         );
     }
 
+    browser::mark_profile_owner(&profile_dir);
     sanitize_profile_preferences(&profile_dir);
 
     let cdp_port = allocate_ephemeral_port()?;

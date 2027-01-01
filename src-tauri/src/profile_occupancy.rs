@@ -94,13 +94,15 @@ pub fn acquire_for_open(profile_key: &str) -> Result<ProfileLease, ProfileUse> {
     }
 }
 
-/// 持有占用打开浏览器。新启动的浏览器要过一会儿才能被运行检测识别，期间由后台线程继续持有占用
+/// 持有占用打开浏览器，并为配置目录补写归属标记。新启动的浏览器要过一会儿才能被运行检测识别，期间由后台线程继续持有占用
 pub fn open_with_lease(
     lease: ProfileLease,
     profile_dir: &Path,
     open: impl FnOnce() -> Result<browser::OpenBrowserResult, String>,
 ) -> Result<browser::OpenBrowserResult, String> {
-    let result = open()?;
+    let result = open();
+    browser::mark_profile_owner(profile_dir);
+    let result = result?;
     if result.action == browser::ACTION_LAUNCHED {
         let dir = profile_dir.to_path_buf();
         // 线程创建失败时闭包连同占用一起被丢弃，不会残留

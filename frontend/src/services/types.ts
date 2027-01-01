@@ -124,6 +124,11 @@ export interface BrowserSettingsInput {
 export interface BrowserSkipInfo {
   skippedBusy?: number;
   skipReasons?: string[];
+  /** 因没有归属标记、属于另一套数据、标记无法读取而保留的数量 */
+  skippedUnmarked?: number;
+  skippedForeign?: number;
+  skippedUnverified?: number;
+  unownedDirs?: string[];
 }
 
 export interface ClearBrowserCacheResult extends BrowserSkipInfo {

@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,16 @@ use crate::profile_occupancy::ProfileUse;
 pub const SETTING_BROWSER_PATH: &str = "browser.path";
 /// 设置键：配置根目录（首次保存设置后写入）
 pub const SETTING_PROFILES_ROOT: &str = "browser.profiles_root";
+
+/// 设置键：本套数据的随机标识，用来辨认配置目录归属
+pub const SETTING_PROFILES_OWNER: &str = "browser.profiles_owner";
+
+/// 配置目录内的归属标记文件，内容只有标识本身
+const OWNER_MARKER_FILE: &str = ".gm-owner";
+const OWNER_MARKER_MAX_BYTES: u64 = 128;
+
+/// 未设置时不写标记，也不把任何目录认作自己的
+static OWNER_ID: OnceLock<String> = OnceLock::new();
 
 /// 首次打开时进入的 Google 登录页
 pub const LOGIN_URL: &str = "https://accounts.google.com/";
@@ -177,7 +188,17 @@ impl ResetProfilesResult {
     }
 }
 
-/// 批量操作结果，附带因被占用而跳过的配置
+/// 配置目录的归属
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileOwnership {
+    Ours,
+    Foreign,
+    Unmarked,
+    /// 标记读取失败或内容异常
+    Unverified,
+}
+
+/// 批量操作结果，附带因被占用或无法确认归属而跳过的配置
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WithSkips<T> {
     #[serde(flatten)]
@@ -185,12 +206,28 @@ pub struct WithSkips<T> {
     pub skipped_busy: usize,
     /// 跳过原因（最多保留若干条供前端提示）
     pub skip_reasons: Vec<String>,
+    pub skipped_unmarked: usize,
+    pub skipped_foreign: usize,
+    pub skipped_unverified: usize,
+    /// 因归属而保留的目录名及原因（最多保留若干条）
+    pub unowned_dirs: Vec<String>,
 }
 
 impl<T> WithSkips<T> {
     pub fn skip_busy(&mut self, label: &str, holder: ProfileUse) {
         self.skipped_busy += 1;
         push_reset_error(&mut self.skip_reasons, format!("{} {}", label, holder.describe()));
+    }
+
+    pub fn skip_unowned(&mut self, profile_key: &str, ownership: ProfileOwnership) {
+        let (count, reason) = match ownership {
+            ProfileOwnership::Ours => return,
+            ProfileOwnership::Foreign => (&mut self.skipped_foreign, "属于另一套数据"),
+            ProfileOwnership::Unmarked => (&mut self.skipped_unmarked, "没有归属标记"),
+            ProfileOwnership::Unverified => (&mut self.skipped_unverified, "归属标记无法读取"),
+        };
+        *count += 1;
+        push_reset_error(&mut self.unowned_dirs, format!("{}（{}）", profile_key, reason));
     }
 }
 
@@ -673,14 +710,17 @@ pub fn macos_cache_mirror(profile_dir: &Path, home: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// 本机上该配置目录对应的额外缓存目录（只有 macOS 有，且需为实际存在的真实目录）
-fn cache_mirror(profile_dir: &Path) -> Option<PathBuf> {
+/// 本机上该配置目录对应的额外缓存目录路径（只有 macOS 有，可能尚未创建）
+fn cache_mirror_path(profile_dir: &Path) -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    dirs::home_dir()
-        .and_then(|home| macos_cache_mirror(profile_dir, &home))
-        .filter(|mirror| is_real_dir(mirror))
+    dirs::home_dir().and_then(|home| macos_cache_mirror(profile_dir, &home))
+}
+
+/// 本机上该配置目录对应的额外缓存目录（只有 macOS 有，且需为实际存在的真实目录）
+fn cache_mirror(profile_dir: &Path) -> Option<PathBuf> {
+    cache_mirror_path(profile_dir).filter(|mirror| is_real_dir(mirror))
 }
 
 /// 按顺序返回第一个存在的浏览器程序
@@ -909,6 +949,85 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.is_dir() && !m.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+pub fn set_owner_id(id: String) {
+    let _ = OWNER_ID.set(id);
+}
+
+fn read_owner_marker(dir: &Path) -> ProfileOwnership {
+    let path = dir.join(OWNER_MARKER_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return ProfileOwnership::Unverified,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProfileOwnership::Unmarked,
+        Err(_) => return ProfileOwnership::Unverified,
+    }
+    let mut content = String::new();
+    let read = fs::File::open(&path)
+        .and_then(|file| file.take(OWNER_MARKER_MAX_BYTES).read_to_string(&mut content));
+    let marker = content.trim();
+    match OWNER_ID.get() {
+        Some(owner) if read.is_ok() && uuid::Uuid::parse_str(marker).is_ok() => {
+            if marker == owner {
+                ProfileOwnership::Ours
+            } else {
+                ProfileOwnership::Foreign
+            }
+        }
+        _ => ProfileOwnership::Unverified,
+    }
+}
+
+/// 没有标记时补写，已有标记一律不改写；返回写入后的归属
+fn ensure_owner_marker(dir: &Path) -> ProfileOwnership {
+    let current = read_owner_marker(dir);
+    let (ProfileOwnership::Unmarked, Some(owner)) = (current, OWNER_ID.get()) else {
+        return current;
+    };
+    let path = dir.join(OWNER_MARKER_FILE);
+    // create_new 保证两个管理器同时补写时，后者不会覆盖前者
+    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(owner.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                log::warn!("写入配置目录归属标记失败 {}: {}", path.display(), e);
+            }
+        }
+        Err(e) => log::warn!("写入配置目录归属标记失败 {}: {}", path.display(), e),
+    }
+    read_owner_marker(dir)
+}
+
+/// 使用配置目录时补写归属标记，调用方需持有该目录的占用。失败不影响使用，清理时会按无法确认归属处理
+pub fn mark_profile_owner(profile_dir: &Path) {
+    if !is_real_dir(profile_dir) || ensure_owner_marker(profile_dir) != ProfileOwnership::Ours {
+        return;
+    }
+    // 配置目录被移走后可能只剩缓存镜像，镜像要有自己的标记才能辨认归属
+    if let Some(mirror) = cache_mirror_path(profile_dir) {
+        if let Err(e) = fs::create_dir_all(&mirror) {
+            log::warn!("创建浏览器缓存目录失败 {}: {}", mirror.display(), e);
+        } else if is_real_dir(&mirror) {
+            ensure_owner_marker(&mirror);
+        }
+    }
+}
+
+/// 配置目录（含 macOS 缓存镜像）的归属；镜像明确不属于本套数据时不认作自己的
+pub fn profile_ownership(profile_dir: &Path) -> ProfileOwnership {
+    let mirror = cache_mirror(profile_dir).map(|dir| read_owner_marker(&dir));
+    if !is_real_dir(profile_dir) {
+        return mirror.unwrap_or(ProfileOwnership::Unverified);
+    }
+    match (read_owner_marker(profile_dir), mirror) {
+        (
+            ProfileOwnership::Ours,
+            Some(other @ (ProfileOwnership::Foreign | ProfileOwnership::Unverified)),
+        ) => other,
+        (own, _) => own,
+    }
 }
 
 /// 按 `/` 逐段向下解析子目录，每一步均要求为真实目录，防止穿透中间符号链接或 NTFS Junction

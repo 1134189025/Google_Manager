@@ -1,4 +1,4 @@
-use crate::browser::{self, WithSkips};
+use crate::browser::{self, ProfileOwnership, WithSkips};
 use crate::database::{
     self, build_export_accounts_output, Account, AccountHistory, AccountInput, BackupInfo,
     Database, ExportConfig,
@@ -746,7 +746,7 @@ pub async fn get_browser_usage(db: State<'_, Database>) -> Result<browser::Brows
 
 /// 完全重置独立浏览器配置目录（清空登录态、Cookie、扩展与全部本地数据，账号记录不受影响）。
 /// - `account_ids = Some(ids)`：重置指定账号（支持单账号或批量）；空数组直接返回空结果，避免误触全量
-/// - `account_ids = None`：重置配置根目录下的全部独立浏览器配置目录
+/// - `account_ids = None`：重置全部账号（含回收站）对应的目录，以及归属标记属于本套数据的目录；其余跳过并报告
 /// - `close_running`：默认 `true`，重置前自动关闭目标账号对应的运行中浏览器实例
 #[tauri::command]
 pub async fn reset_browser_profiles(
@@ -791,6 +791,8 @@ pub async fn reset_browser_profiles(
             account_profile_targets(&root, &emails)
         };
         browser::cleanup_stale_staging_dirs(&root);
+        let account_keys: HashSet<String> =
+            emails.iter().map(|email| browser::profile_key(email)).collect();
         let mut report = WithSkips::<browser::ResetProfilesResult>::default();
         for (dir, label) in targets {
             let _lease = match profile_occupancy::try_acquire(
@@ -803,6 +805,14 @@ pub async fn reset_browser_profiles(
                     continue;
                 }
             };
+            let key = dir_profile_key(&dir);
+            if !account_keys.contains(key) {
+                let ownership = browser::profile_ownership(&dir);
+                if ownership != ProfileOwnership::Ours {
+                    report.skip_unowned(key, ownership);
+                    continue;
+                }
+            }
             report.result.merge(browser::reset_profiles(
                 &root,
                 std::slice::from_ref(&dir),
@@ -814,7 +824,7 @@ pub async fn reset_browser_profiles(
     .await
 }
 
-/// 清理不再归属任何账号记录（含回收站）的孤立浏览器配置目录
+/// 清理归属标记属于本套数据、且不再对应任何账号记录（含回收站）的孤立浏览器配置目录；其余跳过并报告
 #[tauri::command]
 pub async fn clean_orphan_browser_profiles(
     db: State<'_, Database>,
@@ -864,6 +874,13 @@ pub async fn clean_orphan_browser_profiles(
                 continue;
             }
         };
+        let check_dir = dir.clone();
+        let ownership = run_blocking(move || browser::profile_ownership(&check_dir)).await?;
+        if ownership != ProfileOwnership::Ours {
+            total.skip_unowned(dir_profile_key(&dir), ownership);
+            continue;
+        }
+
         let (root_unchanged, still_orphan) = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             let current_root = browser::profiles_root(&read_browser_settings(&conn)?);

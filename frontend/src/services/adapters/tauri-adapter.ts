@@ -425,9 +425,15 @@ export class TauriAdapter implements ApiAdapter {
   }
 
   private normalizeSkipInfo(data: Record<string, unknown>): BrowserSkipInfo {
+    const count = (value: unknown) => (value === undefined ? undefined : Number(value));
+    const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
     return {
-      skippedBusy: data.skippedBusy === undefined ? undefined : Number(data.skippedBusy),
-      skipReasons: Array.isArray(data.skipReasons) ? data.skipReasons.map(String) : undefined,
+      skippedBusy: count(data.skippedBusy),
+      skipReasons: list(data.skipReasons),
+      skippedUnmarked: count(data.skippedUnmarked),
+      skippedForeign: count(data.skippedForeign),
+      skippedUnverified: count(data.skippedUnverified),
+      unownedDirs: list(data.unownedDirs),
     };
   }
 

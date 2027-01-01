@@ -851,6 +851,17 @@ pub fn set_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<
     .map_err(|e| format!("保存设置失败: {}", e))
 }
 
+/// 本套数据的随机标识，首次读取时生成；恢复备份不覆盖 app_settings，因此标识保持不变
+pub fn profiles_owner_id(conn: &Connection) -> Result<String, String> {
+    let key = crate::browser::SETTING_PROFILES_OWNER;
+    if let Some(id) = get_setting(conn, key)?.filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    set_setting(conn, key, Some(&id))?;
+    Ok(id)
+}
+
 /// 是否还有任意账号记录（含回收站）使用该邮箱，比较时忽略大小写与首尾空格
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn email_in_use(conn: &Connection, email: &str) -> Result<bool, String> {
