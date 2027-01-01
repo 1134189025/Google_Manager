@@ -38,9 +38,9 @@ use crate::ssh_client::{self, SftpDirListing, SshSessionInfo, SshSessionManager}
 use crate::tray::{self, WindowCloseSettings};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 const MAX_TEXT_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -552,39 +552,15 @@ pub fn disconnect_ai_oauth(db: State<Database>, id: i64) -> Result<AiSubscriptio
     assets_db::disconnect_ai_oauth(&conn, id)
 }
 
-// 仅在登记和移除订阅 ID 时短暂加锁，跨 await 的守卫只保存 ID。
-static REFRESHING_SUBSCRIPTIONS: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
-
-struct SubscriptionRefreshGuard(i64);
-
-impl SubscriptionRefreshGuard {
-    fn acquire(id: i64) -> Result<Self, String> {
-        let mut active = REFRESHING_SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if !active.insert(id) {
-            return Err("该订阅正在刷新，请稍后再试".to_string());
-        }
-        Ok(Self(id))
-    }
-}
-
-impl Drop for SubscriptionRefreshGuard {
-    fn drop(&mut self) {
-        REFRESHING_SUBSCRIPTIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
-    }
-}
-
 #[tauri::command]
 pub async fn refresh_ai_subscription_quota(
     db: State<'_, Database>,
     id: i64,
 ) -> Result<AiSubscription, String> {
-    let _refresh = SubscriptionRefreshGuard::acquire(id)?;
+    let refresh = assets_db::SubscriptionRefreshGuard::acquire(id)?;
     let (provider, tokens, origin, gemini_override) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let (provider, tokens, origin) = assets_db::get_ai_oauth_credentials(&conn, id)?;
+        let (provider, tokens, origin) = assets_db::get_ai_oauth_credentials(&conn, refresh)?;
         let ov = if provider == "gemini" {
             ai_quota::load_gemini_oauth_override(&conn)
         } else {
