@@ -193,7 +193,7 @@ fn clamp_round_2dp(v: f64) -> f64 {
     }
 }
 
-/// 字段缺失或为 null 返回 None；存在但不是有效数字时报错，不能当作 0。
+/// 字段缺失或为 null 返回 None；存在但不是有效的非负数时报错，不能当作 0。
 fn parse_credit_field(val: &serde_json::Value, name: &str) -> Result<Option<f64>, ProtocolError> {
     let number = match val.get(name) {
         None | Some(serde_json::Value::Null) => return Ok(None),
@@ -201,7 +201,7 @@ fn parse_credit_field(val: &serde_json::Value, name: &str) -> Result<Option<f64>
         Some(v) => v.as_f64(),
     };
     number
-        .filter(|n| n.is_finite())
+        .filter(|n| n.is_finite() && *n >= 0.0)
         .map(|n| Some(clamp_round_2dp(n)))
         .ok_or_else(|| ProtocolError::Parse(format!("Flow 积分响应中的 {} 不是有效数字", name)))
 }
