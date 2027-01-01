@@ -19,6 +19,10 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use crate::assets_db::{ServerItem, ServerProbeUpdate};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_CHANNEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// 关闭通道与断开都要向会话任务的有界队列投递，任务卡住时投递本身也会一直等待
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(20);
 const SFTP_TIMEOUT: Duration = Duration::from_secs(120);
 const SFTP_COMMIT_REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -260,6 +264,14 @@ fn friendly_ssh_error(err: &str) -> String {
     err.to_string()
 }
 
+async fn disconnect_bounded(session: &Handle<TofuClientHandler>) {
+    let _ = tokio::time::timeout(
+        TEARDOWN_TIMEOUT,
+        session.disconnect(Disconnect::ByApplication, "", "en"),
+    )
+    .await;
+}
+
 async fn connect_and_authenticate(
     server: &ServerItem,
 ) -> Result<(Handle<TofuClientHandler>, Option<String>), String> {
@@ -316,38 +328,48 @@ async fn connect_and_authenticate(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "服务器尚未填写登录密码或私钥".to_string())?;
 
-    let authed = if server.auth_kind == "key" {
-        let passphrase = server.passphrase.as_deref().filter(|s| !s.is_empty());
-        let key = decode_secret_key(cred, passphrase)
-            .map_err(|_| "私钥格式无法解析或口令不正确".to_string())?;
-        let rsa_hash = if key.algorithm().is_rsa() {
+    let auth_res = tokio::time::timeout(AUTH_TIMEOUT, async {
+        if server.auth_kind == "key" {
+            let passphrase = server.passphrase.as_deref().filter(|s| !s.is_empty());
+            let key = decode_secret_key(cred, passphrase)
+                .map_err(|_| "私钥格式无法解析或口令不正确".to_string())?;
+            let rsa_hash = if key.algorithm().is_rsa() {
+                session
+                    .best_supported_rsa_hash()
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+            } else {
+                None
+            };
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
             session
-                .best_supported_rsa_hash()
+                .authenticate_publickey(&server.username, key_with_alg)
                 .await
-                .ok()
-                .flatten()
-                .flatten()
         } else {
-            None
-        };
-        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-        session
-            .authenticate_publickey(&server.username, key_with_alg)
-            .await
-            .map_err(|e| friendly_ssh_error(&e.to_string()))?
-            .success()
-    } else {
-        session
-            .authenticate_password(&server.username, cred)
-            .await
-            .map_err(|e| friendly_ssh_error(&e.to_string()))?
-            .success()
+            session
+                .authenticate_password(&server.username, cred)
+                .await
+        }
+        .map(|res| res.success())
+        .map_err(|e| friendly_ssh_error(&e.to_string()))
+    })
+    .await;
+
+    let authed = match auth_res {
+        Ok(res) => res?,
+        Err(_) => {
+            disconnect_bounded(&session).await;
+            return Err(format!(
+                "认证超时：服务器在 {} 秒内没有完成登录验证",
+                AUTH_TIMEOUT.as_secs()
+            ));
+        }
     };
 
     if !authed {
-        let _ = session
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
+        disconnect_bounded(&session).await;
         return Err("认证失败：用户名、密码或私钥不正确".to_string());
     }
 
@@ -363,14 +385,24 @@ async fn exec_remote_script(
     session: &Handle<TofuClientHandler>,
     script: &str,
 ) -> Result<String, String> {
-    let mut channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开 SSH 通道失败: {}", e))?;
-    channel
-        .exec(true, script)
-        .await
-        .map_err(|e| format!("执行远程脚本失败: {}", e))?;
+    let mut channel = tokio::time::timeout(PROBE_CHANNEL_TIMEOUT, async {
+        let channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开 SSH 通道失败: {}", e))?;
+        channel
+            .exec(true, script)
+            .await
+            .map_err(|e| format!("执行远程脚本失败: {}", e))?;
+        Ok::<_, String>(channel)
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "打开 SSH 通道超时：服务器已登录，但 {} 秒内没有响应",
+            PROBE_CHANNEL_TIMEOUT.as_secs()
+        )
+    })??;
 
     let mut out = Vec::with_capacity(4096);
     let read_fut = async {
@@ -390,7 +422,7 @@ async fn exec_remote_script(
     };
 
     if tokio::time::timeout(EXEC_TIMEOUT, read_fut).await.is_err() {
-        let _ = channel.close().await;
+        let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, channel.close()).await;
         return Err("远程命令执行超时".to_string());
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
@@ -889,9 +921,7 @@ pub async fn probe_server_remote(
     let metrics = match probe_res {
         Ok(raw) => parse_probe_output(&raw),
         Err(err) => {
-            let _ = session
-                .disconnect(Disconnect::ByApplication, "", "en")
-                .await;
+            disconnect_bounded(&session).await;
             return Err(err);
         }
     };
@@ -901,9 +931,7 @@ pub async fn probe_server_remote(
         Err(_) => None,
     };
 
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "", "en")
-        .await;
+    disconnect_bounded(&session).await;
 
     Ok((
         ServerProbeUpdate {
