@@ -14,7 +14,7 @@ const LAUNCH_REGISTER_TIMEOUT: Duration = Duration::from_secs(60);
 /// 无法跟踪启动进程时（macOS 经 open 启动）的最长等待
 const UNTRACKED_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 /// 启动进程可能转交给另一个进程后退出，退出后再留一小段时间等待识别
-const EXIT_GRACE: Duration = Duration::from_millis(800);
+const EXIT_GRACE: Duration = Duration::from_secs(3);
 const LAUNCH_REGISTER_POLL: Duration = Duration::from_millis(100);
 /// 连续点击「打开」时，等待上一次打开完成的最长时间
 const OPEN_RETRY_TIMEOUT: Duration = Duration::from_secs(2);

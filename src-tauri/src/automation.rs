@@ -326,7 +326,7 @@ impl BrowserAutomationManager {
                 | "protocol_appeal"
         ) {
             return Err(format!(
-                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth / rotate_security / protocol_probe / protocol_appeal）",
+                "不支持的自动化模式：{}（仅允许 login_only / full_probe / probe_fast_oauth / protocol_probe / protocol_appeal）",
                 request.mode
             ));
         }
