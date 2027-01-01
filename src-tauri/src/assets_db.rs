@@ -3063,8 +3063,9 @@ pub fn save_ai_usage_result_if_token_unchanged(
         return Ok(AiUsageWrite::AuthorizationChanged);
     }
     drop(ids);
+    // 凭据已被同一授权的另一路轮换取代，不是授权变更。
     let Some((mut merged, result_is_current)) = merge_ai_oauth_tokens(start, tokens, &stored) else {
-        return Ok(AiUsageWrite::AuthorizationChanged);
+        return Ok(AiUsageWrite::Stale);
     };
     let changed = merged.access_token != stored.access_token
         || merged.refresh_token != stored.refresh_token;

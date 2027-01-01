@@ -148,6 +148,36 @@ pub fn build_antigravity_patch_from_outcome(
 const ERR_ACCOUNT_CHANGED_DURING_PROBE: &str =
     "检测期间该账号邮箱已变更或账号已删除，已放弃写入旧检测结果";
 
+/// 检测结果没有写入的原因。写入成功时不返回。
+#[derive(Debug)]
+pub(crate) enum ProbeSkip {
+    /// 授权已断开、重新授权或换绑，本次结果作废。
+    AuthorizationChanged(String),
+    /// 库中已有同源的更新结果，数据仍是新的。
+    Superseded(String),
+}
+
+impl ProbeSkip {
+    fn authorization_changed(label: &str) -> Self {
+        Self::AuthorizationChanged(format!(
+            "检测期间 {label} OAuth 已断开或变更，本次结果未写入，请重新检测"
+        ))
+    }
+
+    fn superseded(label: &str) -> Self {
+        Self::Superseded(format!("已有更新的 {label} 检测结果，已跳过写入本次结果"))
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::AuthorizationChanged(message) | Self::Superseded(message) => message,
+        }
+    }
+}
+
+const GEMINI_LABEL: &str = "Google / 反重力";
+const INHERITED_LABEL: &str = "关联 AI 订阅的 Google";
+
 /// 先于账号校验写回继承授权：即使账号改邮箱或删除，也不能丢掉订阅已轮换的令牌。
 /// origin 保存补齐邮箱、发出请求之前的原始授权，不能从当前数据库反推。
 pub(crate) fn persist_antigravity_probe(
@@ -157,7 +187,7 @@ pub(crate) fn persist_antigravity_probe(
     origin: &assets_db::GeminiRequestOrigin,
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ProbeSkip>, String> {
     let (origin, start) = match origin {
         assets_db::GeminiRequestOrigin::Own(own) => {
             return persist_own_probe(
@@ -168,7 +198,7 @@ pub(crate) fn persist_antigravity_probe(
                 updated_tokens,
                 &outcome.checked_at,
                 outcome.usage.is_err(),
-                "Google / 反重力",
+                GEMINI_LABEL,
                 |tx| {
                     assets_db::save_account_antigravity_result(
                         tx,
@@ -199,17 +229,19 @@ pub(crate) fn persist_antigravity_probe(
         updated_tokens,
         outcome.usage.as_ref().map_err(String::as_str),
     )?;
-    let (warning, recovered) = match saved {
-        assets_db::AiUsageWrite::AuthorizationChanged => (Some(WARN_INHERITED_AUTH_CHANGED), false),
-        assets_db::AiUsageWrite::Stale => (Some("已跳过过期或重复的订阅检测结果"), false),
+    let (skip, recovered) = match saved {
+        assets_db::AiUsageWrite::AuthorizationChanged => {
+            (Some(ProbeSkip::authorization_changed(INHERITED_LABEL)), false)
+        }
+        assets_db::AiUsageWrite::Stale => (Some(ProbeSkip::superseded(GEMINI_LABEL)), false),
         assets_db::AiUsageWrite::Applied { recovered, .. } => (None, recovered),
     };
-    if let Some(warning) = warning {
+    if let Some(skip) = skip {
         tx.commit().map_err(|e| e.to_string())?;
         if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
             return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
         }
-        return Ok(Some(warning.to_string()));
+        return Ok(Some(skip));
     }
     let result = database::with_savepoint(&tx, || {
         persist_antigravity_probe_if_consistent(
@@ -227,9 +259,6 @@ pub(crate) fn persist_antigravity_probe(
     result
 }
 
-const WARN_INHERITED_AUTH_CHANGED: &str =
-    "检测期间关联 AI 订阅的 Google OAuth 已断开或变更，已跳过写入旧检测结果";
-
 /// 在同一短事务内核对账号自有授权的归属、保存合法轮换并写入检测结果。
 #[allow(clippy::too_many_arguments)]
 fn persist_own_probe(
@@ -242,7 +271,7 @@ fn persist_own_probe(
     failed: bool,
     label: &str,
     save_result: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ProbeSkip>, String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let write = assets_db::save_account_oauth_rotation(
@@ -252,12 +281,10 @@ fn persist_own_probe(
         Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string())
     } else {
         match write {
-            assets_db::AccountOAuthWrite::AuthorizationChanged => Ok(Some(format!(
-                "检测期间 {label} OAuth 已断开或重新授权，已跳过写入旧检测结果"
-            ))),
-            assets_db::AccountOAuthWrite::Stale => {
-                Ok(Some(format!("已有更新的 {label} 检测结果，已跳过写入本次结果")))
+            assets_db::AccountOAuthWrite::AuthorizationChanged => {
+                Ok(Some(ProbeSkip::authorization_changed(label)))
             }
+            assets_db::AccountOAuthWrite::Stale => Ok(Some(ProbeSkip::superseded(label))),
             assets_db::AccountOAuthWrite::Current => {
                 database::with_savepoint(&tx, || save_result(&tx)).map(|_| None)
             }
@@ -279,7 +306,7 @@ fn persist_antigravity_probe_if_consistent(
     updated_tokens: &ai_quota::StoredOAuthTokens,
     outcome: &ai_quota::CloudCodeProbeOutcome,
     recovered: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ProbeSkip>, String> {
     if !assets_db::verify_account_email_unchanged(conn, account_id, expected_email)? {
         return Err(ERR_ACCOUNT_CHANGED_DURING_PROBE.to_string());
     }
@@ -288,7 +315,7 @@ fn persist_antigravity_probe_if_consistent(
         inherited_sub_id,
         expected_email,
     ) {
-        return Ok(Some(WARN_INHERITED_AUTH_CHANGED.to_string()));
+        return Ok(Some(ProbeSkip::authorization_changed(INHERITED_LABEL)));
     }
 
     let mut patch = build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth");
@@ -296,7 +323,7 @@ fn persist_antigravity_probe_if_consistent(
         conn, account_id, &patch.antigravity_checked_at, recovered,
     )?
     else {
-        return Ok(Some("已跳过过期或重复的账号检测结果".to_string()));
+        return Ok(Some(ProbeSkip::superseded(GEMINI_LABEL)));
     };
     patch.antigravity_checked_at = write_time;
     let err_opt = outcome.usage.as_ref().err().map(String::as_str);
@@ -322,7 +349,7 @@ pub(crate) fn persist_colab_probe_if_consistent(
     expected_email: &str,
     own_oauth: Option<(&assets_db::AccountOAuthOrigin, &ai_quota::StoredOAuthTokens)>,
     patch: &AccountColabPatch,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ProbeSkip>, String> {
     if let Some((origin, updated_tokens)) = own_oauth {
         return persist_own_probe(
             conn,
@@ -653,7 +680,7 @@ pub async fn probe_single_account(
                 &updated_tokens,
                 &outcome,
             )? {
-                warnings.push(skip_warn);
+                warnings.push(skip_warn.into_message());
             } else if outcome.detected_status.is_some() {
                 let mut saved = build_antigravity_patch_from_outcome(&outcome, "cloud_code_oauth");
                 // 实际写入的时间可能沿用库中较晚的失败记录。
@@ -810,7 +837,7 @@ pub async fn probe_single_account(
                 Some((&colab_origin, &updated_tokens)),
                 &patch,
             )? {
-                warnings.push(skip_warn);
+                warnings.push(skip_warn.into_message());
             }
         } else {
             let mut colab_completed = false;
@@ -846,7 +873,7 @@ pub async fn probe_single_account(
                                 None,
                                 &patch,
                             )? {
-                                warnings.push(skip_warn);
+                                warnings.push(skip_warn.into_message());
                             }
                             colab_completed = true;
                         }
@@ -892,7 +919,7 @@ pub async fn probe_single_account(
                                         None,
                                         &patch,
                                     )? {
-                                        warnings.push(skip_warn);
+                                        warnings.push(skip_warn.into_message());
                                     }
                                 }
                                 colab_completed = true;
@@ -919,7 +946,7 @@ pub async fn probe_single_account(
                                 None,
                                 &patch,
                             )? {
-                                warnings.push(skip_warn);
+                                warnings.push(skip_warn.into_message());
                             }
                             colab_completed = true;
                         }
@@ -970,7 +997,7 @@ pub async fn probe_single_account(
                         None,
                         &patch,
                     )? {
-                        warnings.push(skip_warn);
+                        warnings.push(skip_warn.into_message());
                     }
                 } else {
                     warnings.push(
