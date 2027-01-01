@@ -9,6 +9,7 @@ import {
     GlassSearch,
     PageToolbar,
 } from './glass';
+import { describeSkippedProfiles, getUnownedProfiles } from '../utils/browserUtils';
 import { formatDbTimestamp } from '../utils/timeUtils';
 import { getAccountStatusMeta } from '../utils/accountStatus';
 import { splitGroupNameValues } from '../utils/multiValueField';
@@ -108,9 +109,12 @@ const RecycleView = ({
             return;
         }
         const { deleted = 0, skipped = 0 } = result.data || {};
-        onNotify?.(skipped > 0
-            ? `已删除 ${deleted} 个浏览器配置，${skipped} 个因正在运行或仍被其他账号使用而保留`
-            : `已删除 ${deleted} 个浏览器配置`);
+        const parts = [`已删除 ${deleted} 个浏览器配置`];
+        if (skipped > 0) parts.push(`${skipped} 个因正在运行或仍被其他账号使用而保留`);
+        parts.push(...describeSkippedProfiles(result.data));
+        const { dirs } = getUnownedProfiles(result.data);
+        if (dirs.length > 0) parts.push(`保留的目录：${dirs.slice(0, 3).join('、')}${dirs.length > 3 ? '等' : ''}`);
+        onNotify?.(parts.join('，'));
         if (deleted > 0) {
             onBrowserStateChanged?.();
         }

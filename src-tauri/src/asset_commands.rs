@@ -24,6 +24,7 @@ use crate::automation::{
 };
 use crate::browser;
 use crate::browser_probe::BrowserProbeCoordinator;
+use crate::profile_occupancy::{self, ProfileUse};
 use crate::cloudflare::{CloudflareDnsRecord, CloudflareZone, DnsRecordInput};
 use crate::colab_probe::{self, ColabOAuthConfigInput, ColabOAuthConfigView};
 use crate::cookie_session::{CookieReplacement, CookieSession};
@@ -1459,7 +1460,6 @@ pub fn save_colab_oauth_config(
 pub async fn start_account_oauth(
     db: State<'_, Database>,
     oauth: State<'_, AiOAuthManager>,
-    browser_coord: State<'_, BrowserProbeCoordinator>,
     account_id: i64,
     provider: String,
     use_account_browser: Option<bool>,
@@ -1495,16 +1495,25 @@ pub async fn start_account_oauth(
     .await?;
 
     let mut opened_in_profile = false;
-    if prefer_account_browser && !browser_coord.is_profile_probing(&browser::profile_key(&email)) {
+    if prefer_account_browser {
         let auth_url = info.authorize_url.clone();
         let email_clone = email.clone();
         let open_res = tauri::async_runtime::spawn_blocking(move || {
             let browser_path = browser::effective_browser(&browser_settings);
-            browser::open_profile_with_url(
-                browser_path.as_deref(),
-                &browser::profiles_root(&browser_settings),
-                &email_clone,
-                &auth_url,
+            let root = browser::profiles_root(&browser_settings);
+            let lease = profile_occupancy::acquire_for_open(&browser::profile_key(&email_clone))
+                .map_err(ProfileUse::busy_message)?;
+            profile_occupancy::open_with_lease(
+                lease,
+                &browser::profile_dir(&root, &email_clone),
+                || {
+                    browser::open_profile_with_url(
+                        browser_path.as_deref(),
+                        &root,
+                        &email_clone,
+                        &auth_url,
+                    )
+                },
             )
         })
         .await;

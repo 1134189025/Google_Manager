@@ -3,6 +3,7 @@
  */
 
 const MAX_ERROR_PREVIEW_LEN = 120;
+const MAX_SKIP_REASON_PREVIEW = 3;
 
 /** 仅接受有限正数并向下取整，负数 / NaN / Infinity 一律规整为 0 */
 export const toNonNegativeInt = (value) => {
@@ -28,15 +29,55 @@ export const formatBytes = (bytes) => {
     return `${scaled.toFixed(digits)} ${units[exponent]}`;
 };
 
+/** 被跳过配置的原因列表 */
+export const getSkipReasons = (result) => (Array.isArray(result?.skipReasons)
+    ? result.skipReasons.map(item => truncateErrorMessage(item)).filter(Boolean)
+    : []);
+
+/** 因无法确认属于本套数据而保留的数量与原因 */
+export const getUnownedProfiles = (result) => {
+    const unmarked = toNonNegativeInt(result?.skippedUnmarked);
+    const foreign = toNonNegativeInt(result?.skippedForeign);
+    const unverified = toNonNegativeInt(result?.skippedUnverified);
+    const reasons = [];
+    if (unmarked > 0) reasons.push(`没有归属标记 ${unmarked} 个`);
+    if (foreign > 0) reasons.push(`属于另一套数据 ${foreign} 个`);
+    if (unverified > 0) reasons.push(`归属标记无法读取 ${unverified} 个`);
+    return {
+        total: unmarked + foreign + unverified,
+        reason: reasons.join('、'),
+        dirs: Array.isArray(result?.unownedDirs) ? result.unownedDirs : [],
+    };
+};
+
+/** 因被占用或无法确认归属而跳过的提示片段，没有时返回空数组 */
+export const describeSkippedProfiles = (result) => {
+    const parts = [];
+    const busy = toNonNegativeInt(result?.skippedBusy);
+    if (busy > 0) {
+        const reasons = getSkipReasons(result);
+        const detail = reasons.slice(0, MAX_SKIP_REASON_PREVIEW).join('、');
+        const more = reasons.length > MAX_SKIP_REASON_PREVIEW ? '等' : '';
+        parts.push(`跳过被占用 ${busy} 个${detail ? `（${detail}${more}）` : ''}`);
+    }
+    const unowned = getUnownedProfiles(result);
+    if (unowned.total > 0) {
+        parts.push(`保留 ${unowned.total} 个无法确认属于本套数据的配置（${unowned.reason}），请自行核对`);
+    }
+    return parts;
+};
+
 /** 清理缓存结果的提示文案 */
 export const describeClearCacheResult = (result) => {
     const cleared = toNonNegativeInt(result?.cleared);
     const skipped = toNonNegativeInt(result?.skippedRunning);
-    if (cleared === 0 && skipped === 0) return '没有可清理的浏览器配置';
+    const skippedParts = describeSkippedProfiles(result);
+    if (cleared === 0 && skipped === 0 && skippedParts.length === 0) return '没有可清理的浏览器配置';
 
     const parts = [];
     if (cleared > 0) parts.push(`已清理 ${cleared} 个配置，释放 ${formatBytes(result?.freedBytes)}`);
     if (skipped > 0) parts.push(`跳过运行中 ${skipped} 个`);
+    parts.push(...skippedParts);
     return parts.join('，');
 };
 
@@ -44,6 +85,8 @@ export const describeClearCacheResult = (result) => {
 export const hasResetProfilesIssue = (result) =>
     toNonNegativeInt(result?.failed) > 0
     || toNonNegativeInt(result?.skippedRunning) > 0
+    || toNonNegativeInt(result?.skippedBusy) > 0
+    || getUnownedProfiles(result).total > 0
     || (Array.isArray(result?.errors) && result.errors.some(item => String(item ?? '').trim() !== ''));
 
 /** 完全重置配置目录（或清理孤立配置）结果的提示文案 */
@@ -60,7 +103,9 @@ export const describeResetProfilesResult = (
         ? result.errors.map(item => truncateErrorMessage(item)).filter(Boolean)
         : [];
 
-    if (reset === 0 && closedRunning === 0 && skippedRunning === 0 && failed === 0 && errors.length === 0) {
+    const skippedParts = describeSkippedProfiles(result);
+    if (reset === 0 && closedRunning === 0 && skippedRunning === 0 && failed === 0
+        && errors.length === 0 && skippedParts.length === 0) {
         return mode === 'orphan' ? '没有可清理的孤立浏览器配置' : '没有可重置的浏览器配置';
     }
 
@@ -76,6 +121,7 @@ export const describeResetProfilesResult = (
     if (skippedRunning > 0) {
         parts.push(`跳过运行中 ${skippedRunning} 个`);
     }
+    parts.push(...skippedParts);
     if (failed > 0) {
         parts.push(`失败 ${failed} 个`);
     }

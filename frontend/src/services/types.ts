@@ -120,18 +120,29 @@ export interface BrowserSettingsInput {
   profilesRoot: string | null;
 }
 
-export interface ClearBrowserCacheResult {
+/** 批量操作中被跳过的配置 */
+export interface BrowserSkipInfo {
+  skippedBusy?: number;
+  skipReasons?: string[];
+  /** 因没有归属标记、属于另一套数据、标记无法读取而保留的数量 */
+  skippedUnmarked?: number;
+  skippedForeign?: number;
+  skippedUnverified?: number;
+  unownedDirs?: string[];
+}
+
+export interface ClearBrowserCacheResult extends BrowserSkipInfo {
   cleared: number;
   skippedRunning: number;
   freedBytes: number;
 }
 
-export interface DeleteBrowserProfilesResult {
+export interface DeleteBrowserProfilesResult extends BrowserSkipInfo {
   deleted: number;
   skipped: number;
 }
 
-export interface ResetBrowserProfilesResult {
+export interface ResetBrowserProfilesResult extends BrowserSkipInfo {
   reset: number;
   closedRunning: number;
   skippedRunning: number;

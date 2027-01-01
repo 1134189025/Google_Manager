@@ -24,6 +24,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::browser;
 use crate::browser_probe::BrowserProbeCoordinator;
+use crate::profile_occupancy::{self, ProfileLease, ProfileUse};
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Message>;
 type PendingMap = HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>;
@@ -56,16 +57,11 @@ const WEBDRIVER_STEALTH_SCRIPT: &str = r#"
 
 static WINDOW_SLOT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static RESERVED_DEBUG_PORTS: OnceLock<Mutex<HashMap<u16, Instant>>> = OnceLock::new();
-static LAUNCHING_PROFILES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PORT_INITIAL_URLS: OnceLock<Mutex<HashMap<u16, (String, String)>>> = OnceLock::new();
 static CDP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn reserved_debug_ports() -> &'static Mutex<HashMap<u16, Instant>> {
     RESERVED_DEBUG_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn launching_profiles() -> &'static Mutex<HashSet<String>> {
-    LAUNCHING_PROFILES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn port_initial_urls() -> &'static Mutex<HashMap<u16, (String, String)>> {
@@ -82,35 +78,6 @@ fn shared_cdp_http_client() -> Result<&'static reqwest::Client, String> {
         .build()
         .map_err(|e| format!("构造本地 CDP HTTP 客户端失败: {}", e))?;
     Ok(CDP_HTTP_CLIENT.get_or_init(|| client))
-}
-
-struct ProfileLaunchGuard {
-    profile_key: String,
-}
-
-impl ProfileLaunchGuard {
-    fn try_acquire(profile_key: &str) -> Result<Self, String> {
-        let mut guard = launching_profiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !guard.insert(profile_key.to_string()) {
-            return Err(
-                "BROWSER_RUNNING:该账号独立浏览器正在启动中，请勿重复并发启动".to_string(),
-            );
-        }
-        Ok(Self {
-            profile_key: profile_key.to_string(),
-        })
-    }
-}
-
-impl Drop for ProfileLaunchGuard {
-    fn drop(&mut self) {
-        let mut guard = launching_profiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.profile_key);
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1272,6 +1239,8 @@ pub struct ManagedBrowserProcess {
     profile_key: String,
     visible_automation_profiles: Arc<Mutex<HashMap<String, (u32, bool)>>>,
     keep_open_on_drop: AtomicBool,
+    /// 占用持续到进程确实结束或窗口转交给用户
+    lease: Option<ProfileLease>,
 }
 
 impl ManagedBrowserProcess {
@@ -1323,7 +1292,9 @@ impl ManagedBrowserProcess {
         if self.is_alive() {
             let pid = self.pid;
             let mut child_opt = self.child.take();
-            let _ = tokio::task::spawn_blocking(move || {
+            // 占用随闭包移动：外层 future 中途被取消时，也要等进程结束后才释放
+            let lease = self.lease.take();
+            self.lease = tokio::task::spawn_blocking(move || {
                 if let Some(ref mut child) = child_opt {
                     if matches!(child.try_wait(), Ok(None)) {
                         let _ = terminate_pid_tree(pid);
@@ -1333,8 +1304,11 @@ impl ManagedBrowserProcess {
                         let _ = child.wait();
                     }
                 }
+                lease
             })
-            .await;
+            .await
+            .ok()
+            .flatten();
         }
         {
             let mut guard = port_initial_urls()
@@ -1359,10 +1333,12 @@ impl Drop for ManagedBrowserProcess {
             if !keep_open {
                 if matches!(child.try_wait(), Ok(None)) {
                     let pid = self.pid;
+                    let lease = self.lease.take();
                     // 移交给独立后台线程结束进程树并 wait，避免在 tokio worker 线程中同步阻塞 taskkill/wait
                     let _ = std::thread::Builder::new()
                         .name("gm-browser-reap".to_string())
                         .spawn(move || {
+                            let _lease = lease;
                             if matches!(child.try_wait(), Ok(None)) {
                                 let _ = terminate_pid_tree(pid);
                                 if matches!(child.try_wait(), Ok(None)) {
@@ -1419,14 +1395,8 @@ pub fn launch_visible_automation_browser(
     })?;
 
     let profile_key = browser::profile_key(email);
-    // 同一 profile_key 启窗互斥占位，防止并发重复拉起同一 --user-data-dir
-    let _launch_guard = ProfileLaunchGuard::try_acquire(&profile_key)?;
-
-    if coord.is_profile_automated(&profile_key) {
-        return Err(
-            "BROWSER_RUNNING:该账号独立浏览器已有自动化任务在运行，请勿重复启动".to_string(),
-        );
-    }
+    let lease = profile_occupancy::try_acquire(&profile_key, ProfileUse::Automation)
+        .map_err(ProfileUse::busy_message)?;
 
     let profile_dir = profiles_root.join(&profile_key);
     std::fs::create_dir_all(&profile_dir)
@@ -1438,6 +1408,7 @@ pub fn launch_visible_automation_browser(
         );
     }
 
+    browser::mark_profile_owner(&profile_dir);
     sanitize_profile_preferences(&profile_dir);
 
     let cdp_port = allocate_ephemeral_port()?;
@@ -1505,5 +1476,6 @@ pub fn launch_visible_automation_browser(
         profile_key,
         visible_automation_profiles: coord.visible_automation_arc(),
         keep_open_on_drop: AtomicBool::new(false),
+        lease: Some(lease),
     })
 }

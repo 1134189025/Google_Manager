@@ -19,6 +19,7 @@ mod google_auto_login;
 mod google_protocol;
 mod home_account_summary;
 mod membership_probe;
+mod profile_occupancy;
 mod security_rotate_password;
 mod security_rotate_totp;
 mod single_instance;
@@ -43,6 +44,10 @@ pub fn run() {
     let conn = init_database().expect("Failed to initialize database");
     if let Err(e) = database::create_backup(&conn, Some("startup")) {
         log::warn!("启动自动备份失败: {}", e);
+    }
+    match database::profiles_owner_id(&conn) {
+        Ok(id) => browser::set_owner_id(id),
+        Err(e) => log::warn!("读取浏览器配置归属标识失败: {}", e),
     }
     let db = Database(Mutex::new(conn));
 

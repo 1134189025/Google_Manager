@@ -6,6 +6,7 @@ import {
     formatBytes,
     describeClearCacheResult,
     describeResetProfilesResult,
+    getUnownedProfiles,
     hasResetProfilesIssue,
 } from '../utils/browserUtils';
 import { confirmDialog } from '../utils/dialogs';
@@ -164,12 +165,14 @@ const BrowserSettingsDialog = ({
     const [formState, setFormState] = useState({ session: 0, value: EMPTY_FORM });
     const [errorState, setErrorState] = useState({ session: 0, value: '' });
     const [usageState, setUsageState] = useState({ session: 0, value: null });
+    const [unownedState, setUnownedState] = useState({ session: 0, value: null });
     const [activeOp, setActiveOp] = useState(null);
 
     const settings = settingsState.session === currentSession ? settingsState.value : null;
     const form = formState.session === currentSession ? formState.value : EMPTY_FORM;
     const error = errorState.session === currentSession ? errorState.value : '';
     const usage = usageState.session === currentSession ? usageState.value : null;
+    const unowned = unownedState.session === currentSession ? unownedState.value : null;
     const settingsRef = useRef(settings);
     settingsRef.current = settings;
 
@@ -188,6 +191,10 @@ const BrowserSettingsDialog = ({
     };
     const setUsageForSession = (value, snapshotSession = modalSessionRef.current) => {
         setUsageState({ session: snapshotSession, value });
+    };
+    const setUnownedForSession = (result, root, snapshotSession = modalSessionRef.current) => {
+        const report = getUnownedProfiles(result);
+        setUnownedState({ session: snapshotSession, value: report.total > 0 ? { ...report, root } : null });
     };
 
     const currentOpKind = activeOp?.session === currentSession ? activeOp.kind : null;
@@ -435,7 +442,7 @@ const BrowserSettingsDialog = ({
         setActiveOp(token);
         try {
             const confirmed = await confirmDialog(
-                `确定清理全部孤立浏览器配置吗？${effectiveRootLine}\n\n仅删除不再属于任何账号（含回收站）的残留配置目录；在用账号与回收站账号的浏览器数据不受影响。若孤立配置仍在运行将自动关闭。`,
+                `确定清理全部孤立浏览器配置吗？${effectiveRootLine}\n\n仅删除带有本套数据标记、且不再属于任何账号（含回收站）的残留配置目录；在用账号与回收站账号的浏览器数据不受影响。没有标记或属于另一套数据的目录会保留并列出。若孤立配置仍在运行将自动关闭。`,
                 { title: '清理孤立配置', kind: 'warning', okLabel: '确认清理', cancelLabel: '取消' },
             );
             if (!confirmed || !isActiveSession(snapshotSession) || settingsRef.current?.effectiveProfilesRoot !== snapshotRoot) return;
@@ -448,6 +455,7 @@ const BrowserSettingsDialog = ({
             }
             const data = result.data || {};
             const hasIssue = hasResetProfilesIssue(data);
+            if (isActiveSession(snapshotSession)) setUnownedForSession(data, snapshotRoot, snapshotSession);
             onNotify?.(
                 describeResetProfilesResult(data, { mode: 'orphan' }),
                 hasIssue ? 'error' : 'success',
@@ -496,13 +504,13 @@ const BrowserSettingsDialog = ({
 
             setActiveOp({ session: snapshotSession, kind: 'confirming' });
             const scopeLine = currentUsage
-                ? `确定完全重置全部 ${currentUsage.profiles} 个独立浏览器配置（共 ${formatBytes(currentUsage.totalBytes)}）吗？`
-                : '确定完全重置当前配置根目录下的全部独立浏览器配置吗？';
+                ? `确定完全重置本套数据的全部独立浏览器配置吗？\n当前目录下共有 ${currentUsage.profiles} 个配置（${formatBytes(currentUsage.totalBytes)}），其中无法确认属于本套数据的会保留并列出。`
+                : '确定完全重置本套数据的全部独立浏览器配置吗？无法确认属于本套数据的目录会保留并列出。';
             const effectiveRootLine = snapshotRoot
                 ? `\n当前操作目录：${snapshotRoot}`
                 : '';
             const confirmed = await confirmDialog(
-                `${scopeLine}${effectiveRootLine}\n\n此操作将自动关闭所有运行中的账号独立浏览器（不影响系统默认浏览器），并彻底删除全部登录状态、Cookie、书签、扩展与本地数据。\n数据库中的账号记录本身不受影响，此操作不可撤销。`,
+                `${scopeLine}${effectiveRootLine}\n\n此操作将自动关闭这些配置正在运行的独立浏览器（不影响系统默认浏览器），并彻底删除其登录状态、Cookie、书签、扩展与本地数据。\n数据库中的账号记录本身不受影响，此操作不可撤销。`,
                 { title: '完全重置全部浏览器', kind: 'warning', okLabel: '确认重置全部', cancelLabel: '取消' },
             );
             if (!confirmed || !isActiveSession(snapshotSession) || settingsRef.current?.effectiveProfilesRoot !== snapshotRoot) return;
@@ -515,6 +523,7 @@ const BrowserSettingsDialog = ({
             }
             const data = result.data || {};
             const hasIssue = hasResetProfilesIssue(data);
+            if (isActiveSession(snapshotSession)) setUnownedForSession(data, snapshotRoot, snapshotSession);
             onNotify?.(describeResetProfilesResult(data), hasIssue ? 'error' : 'success');
             if (isActiveSession(snapshotSession)) await refreshUsageInternal(snapshotSession, token);
             onBrowserStateChanged?.();
@@ -673,7 +682,7 @@ const BrowserSettingsDialog = ({
                                             <Eraser size={13} />
                                             <span>{clearing ? '清理中…' : '清理全部缓存'}</span>
                                         </button>
-                                        <button type="button" onClick={handleCleanOrphans} disabled={dialogLocked || !settings} className="gm-btn gm-btn-secondary gm-btn-sm" title="仅清理不再归属任何账号（含回收站）的残留配置目录">
+                                        <button type="button" onClick={handleCleanOrphans} disabled={dialogLocked || !settings} className="gm-btn gm-btn-secondary gm-btn-sm" title="仅清理带有本套数据标记、且不再归属任何账号（含回收站）的残留配置目录">
                                             <Trash2 size={13} />
                                             <span>{cleaningOrphans ? '清理中…' : '清理孤立配置'}</span>
                                         </button>
@@ -686,6 +695,19 @@ const BrowserSettingsDialog = ({
                                                 : ''}
                                         </p>
                                     )}
+                                    {unowned && (
+                                        <div className="text-[11px] leading-5" style={{ color: 'var(--warning)' }}>
+                                            <p>
+                                                已保留 {unowned.total} 个无法确认属于本套数据的配置（{unowned.reason}）。
+                                                请在 {unowned.root || '配置目录'} 中核对，确认不再需要后可手动删除；有账号对应的也可在账号列表中单独重置。
+                                            </p>
+                                            {unowned.dirs.length > 0 && (
+                                                <p className="font-mono">
+                                                    {unowned.dirs.join('、')}{unowned.total > unowned.dirs.length ? ' 等' : ''}
+                                                </p>
+                                            )}
+                                        </div>
+                                    )}
                                 </div>
 
                                 <div className="gm-browser-danger-zone space-y-2">
@@ -697,7 +719,7 @@ const BrowserSettingsDialog = ({
                                                 onClick={handleResetAllProfiles}
                                                 disabled={dialogLocked || !settings}
                                                 className="gm-btn gm-btn-danger-outline gm-btn-sm"
-                                                title="自动关闭运行中的账号浏览器，并彻底清空当前配置根目录下的全部浏览器数据"
+                                                title="自动关闭运行中的账号浏览器，并彻底清空本套数据的全部浏览器数据"
                                             >
                                                 <RotateCcw size={13} />
                                                 <span>{resettingAll ? '重置中…' : '完全重置全部浏览器'}</span>
@@ -715,7 +737,7 @@ const BrowserSettingsDialog = ({
                                         </div>
                                     </div>
                                     <p className="text-[11px] gm-text-3 leading-5">
-                                        「完全重置全部浏览器」会彻底删除所有账号的独立配置目录（登录态、Cookie、扩展与本地数据）并自动关闭运行中的账号窗口；数据库账号记录本身不受影响。
+                                        「完全重置全部浏览器」会彻底删除本套数据各账号的独立配置目录（登录态、Cookie、扩展与本地数据）并自动关闭运行中的账号窗口；属于另一套数据或归属标记异常的目录会保留并列出；数据库账号记录本身不受影响。
                                     </p>
                                     {hasUnsavedRootChange && (
                                         <p className="text-[11px]" style={{ color: 'var(--warning)' }}>

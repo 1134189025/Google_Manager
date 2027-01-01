@@ -2,7 +2,7 @@
 //!
 //! 资源与安全硬约束：
 //! - 全局互斥信号量（并发度 = 1）：任何时刻最多运行 1 个无头 Chrome/Edge，防止连点打爆内存
-//! - 竞态协调器（BrowserProbeCoordinator）：隔离 `get_browser_statuses` 绿灯闪烁，并阻止打开/重置操作与探测碰撞
+//! - 竞态协调器（BrowserProbeCoordinator）：登记进程号，隔离 `get_browser_statuses` 绿灯闪烁；配置目录互斥由 `profile_occupancy` 负责
 //! - 不强杀用户正在使用的浏览器窗口：运行中返回 `BROWSER_RUNNING`
 //! - 极简零重型前端协议：先经 `accounts.google.com/ListAccounts` 核验当前登录账号防串号，再直达 `/tun/m/ccu-info?authuser=<email>`（不注入跨域自定义请求头）
 //! - Windows 绑定 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `CREATE_NO_WINDOW`，防止闪窗与僵尸进程残留
@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::browser;
 use crate::colab_probe::{self, ColabProbeResult};
+use crate::profile_occupancy::{self, ProfileUse};
 
 const COLAB_BROWSER_CCU_INFO_BASE_URL: &str = "https://colab.research.google.com/tun/m/ccu-info";
 pub const GOOGLE_LIST_ACCOUNTS_URL: &str =
@@ -75,6 +76,7 @@ impl BrowserProbeCoordinator {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_profile_probing(&self, profile_key: &str) -> bool {
         let guard = self
             .active_profiles
@@ -125,22 +127,6 @@ impl BrowserProbeCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.remove(profile_key);
-    }
-
-    pub fn is_profile_automated(&self, profile_key: &str) -> bool {
-        let guard = self
-            .visible_automation_profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.contains_key(profile_key)
-    }
-
-    pub fn automated_profile_keys(&self) -> HashSet<String> {
-        let guard = self
-            .visible_automation_profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.keys().cloned().collect()
     }
 
     #[allow(dead_code)]
@@ -2136,7 +2122,18 @@ pub async fn probe_colab_via_browser(
         .await
         .map_err(|_| "浏览器探测信号量已关闭".to_string())?;
 
-    // 拿到信号量后再核查是否正在运行（绝不强杀用户已打开的浏览器窗口）
+    // 声明在 proc_guard 之前：future 被取消时先结束进程，再释放占用
+    let _lease = profile_occupancy::try_acquire(&profile_key, ProfileUse::Probe)
+        .map_err(ProfileUse::busy_message)?;
+    // 排队期间目录可能已被删除或随邮箱改名
+    if !profile_dir.is_dir() {
+        return Err(
+            "BROWSER_PROFILE_NOT_FOUND:该账号的独立浏览器配置已被移除，请重新打开并登录 Google"
+                .to_string(),
+        );
+    }
+
+    // 拿到占用后再核查是否正在运行（绝不强杀用户已打开的浏览器窗口）
     if browser::find_running_pid(&profile_dir).is_some() {
         return Err(
             "BROWSER_RUNNING:该账号独立浏览器正在运行，请先关闭窗口后再用无头浏览器探测，或改用 Colab OAuth 直连"
@@ -2144,6 +2141,7 @@ pub async fn probe_colab_via_browser(
         );
     }
 
+    browser::mark_profile_owner(&profile_dir);
     let port = allocate_ephemeral_port()?;
     let mut proc_guard = spawn_headless_browser(&binary, &profile_dir, port, &profile_key, coord)?;
 

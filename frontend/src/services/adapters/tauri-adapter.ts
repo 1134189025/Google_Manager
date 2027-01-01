@@ -16,6 +16,7 @@ import type {
   OpenBrowserResult,
   BrowserSettings,
   BrowserSettingsInput,
+  BrowserSkipInfo,
   ClearBrowserCacheResult,
   DeleteBrowserProfilesResult,
   ResetBrowserProfilesResult,
@@ -423,6 +424,19 @@ export class TauriAdapter implements ApiAdapter {
     return statuses;
   }
 
+  private normalizeSkipInfo(data: Record<string, unknown>): BrowserSkipInfo {
+    const count = (value: unknown) => (value === undefined ? undefined : Number(value));
+    const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
+    return {
+      skippedBusy: count(data.skippedBusy),
+      skipReasons: list(data.skipReasons),
+      skippedUnmarked: count(data.skippedUnmarked),
+      skippedForeign: count(data.skippedForeign),
+      skippedUnverified: count(data.skippedUnverified),
+      unownedDirs: list(data.unownedDirs),
+    };
+  }
+
   async clearBrowserCache(accountIds: number[] | null): Promise<ClearBrowserCacheResult> {
     const result = await this.invokeCommand<any>('clear_browser_cache', {
       accountIds: accountIds || null,
@@ -432,6 +446,7 @@ export class TauriAdapter implements ApiAdapter {
       cleared: Number(data.cleared ?? 0),
       skippedRunning: Number(data.skippedRunning ?? 0),
       freedBytes: Number(data.freedBytes ?? 0),
+      ...this.normalizeSkipInfo(data),
     };
   }
 
@@ -443,6 +458,7 @@ export class TauriAdapter implements ApiAdapter {
     return {
       deleted: Number(data.deleted ?? 0),
       skipped: Number(data.skipped ?? 0),
+      ...this.normalizeSkipInfo(data),
     };
   }
 
@@ -486,6 +502,7 @@ export class TauriAdapter implements ApiAdapter {
       failed: Number(data.failed ?? 0),
       freedBytes: Number(data.freedBytes ?? 0),
       errors: Array.isArray(data.errors) ? data.errors.map(String) : [],
+      ...this.normalizeSkipInfo(data),
     };
   }
 
