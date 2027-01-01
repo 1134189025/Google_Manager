@@ -3772,7 +3772,7 @@ impl Default for AccountProbeSettings {
     fn default() -> Self {
         Self {
             auto_sync_status: true,
-            respect_manual_status: false,
+            respect_manual_status: true,
             open_oauth_in_account_browser: true,
             batch_delay_ms: 2000,
             auto_refresh_hours: 0,

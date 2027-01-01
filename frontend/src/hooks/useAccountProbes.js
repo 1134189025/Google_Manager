@@ -4,7 +4,7 @@ import { formatMembershipPlanLabel, hasMembershipData, hasOAuthEntitlement } fro
 
 const DEFAULT_SETTINGS = {
     autoSyncStatus: true,
-    respectManualStatus: false,
+    respectManualStatus: true,
     openOauthInAccountBrowser: true,
     batchDelayMs: 2000,
     autoRefreshHours: 0,

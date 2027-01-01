@@ -70,7 +70,7 @@ const AccountProbeSettingsDialog = ({
 
     const [form, setForm] = useState({
         autoSyncStatus: true,
-        respectManualStatus: false,
+        respectManualStatus: true,
         openOauthInAccountBrowser: true,
         batchDelayMs: 2000,
         autoRefreshHours: 0,
@@ -133,7 +133,7 @@ const AccountProbeSettingsDialog = ({
                 if (settingsRes?.success && settingsRes.data) {
                     setForm({
                         autoSyncStatus: settingsRes.data.autoSyncStatus !== false,
-                        respectManualStatus: Boolean(settingsRes.data.respectManualStatus),
+                        respectManualStatus: settingsRes.data.respectManualStatus !== false,
                         openOauthInAccountBrowser: settingsRes.data.openOauthInAccountBrowser !== false,
                         batchDelayMs: Number(settingsRes.data.batchDelayMs) || 2000,
                         autoRefreshHours: Number(settingsRes.data.autoRefreshHours) || 0,
