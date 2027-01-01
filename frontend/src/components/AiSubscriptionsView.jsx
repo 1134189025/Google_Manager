@@ -214,10 +214,13 @@ const AiSubscriptionsView = ({
     }, [refreshes, page]);
 
     // 同一行在刷新途中被修改后，以库中现状为准，不回放旧授权的结果。
-    const reloadAfterChange = (id) => {
+    const reloadAfterChange = (id, { deleted = false } = {}) => {
         if (!refreshes.isCurrent()) return;
         const task = refreshes.pending.get(id);
-        if (task) task.changed = true;
+        if (task) {
+            task.changed = true;
+            if (deleted) task.deleted = true;
+        }
         return refreshes.page?.load();
     };
 
@@ -319,7 +322,7 @@ const AiSubscriptionsView = ({
         // 删除已经落库，即使随后读列表失败，也不能保留可操作的旧卡片。
         refreshes.page?.update(rows => rows.filter(row => row.id !== sub.id));
         refreshes.page?.notify?.('已删除订阅');
-        await reloadAfterChange(sub.id);
+        await reloadAfterChange(sub.id, { deleted: true });
         if (refreshes.isCurrent()) onOverviewChanged?.();
     };
 
@@ -509,7 +512,14 @@ const AiSubscriptionsView = ({
             active.notify?.(err?.message || '刷新额度失败', 'error');
         } finally {
             pending.delete(sub.id);
-            if (refreshes.isCurrent()) refreshes.page?.syncPending();
+            if (refreshes.isCurrent()) {
+                refreshes.page?.syncPending();
+                // 编辑后的列表可能早于额度或错误落库。删除则无需再读，避免重复报错。
+                if (task.changed && !task.deleted) {
+                    refreshes.page?.load();
+                    if (sub.oauthProvider === 'gemini') onGoogleAccountSynced?.();
+                }
+            }
         }
     };
 
