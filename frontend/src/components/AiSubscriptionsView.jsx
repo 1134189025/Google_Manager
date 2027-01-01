@@ -199,10 +199,9 @@ const AiSubscriptionsView = ({
     // 切页只移交在途 ID。完成时只调用当前挂载页的回调，不保留旧页的订阅列表。
     useLayoutEffect(() => {
         page.notify = onNotify;
-        page.syncGoogle = onGoogleAccountSynced;
         page.load = loadSubs;
         page.update = setSubs;
-    }, [page, onNotify, onGoogleAccountSynced, loadSubs]);
+    }, [page, onNotify, loadSubs]);
 
     useLayoutEffect(() => {
         refreshes.page = page;
@@ -314,13 +313,14 @@ const AiSubscriptionsView = ({
             kind: 'warning',
             okLabel: '删除',
         });
-        if (!ok) return;
+        if (!ok || !refreshes.isCurrent() || refreshes.page !== page) return;
         const res = await api.deleteAiSubscription(sub.id);
-        if (res.success) {
-            onNotify?.('已删除订阅');
-            await reloadAfterChange(sub.id);
-            onOverviewChanged?.();
-        }
+        if (!res.success || !refreshes.isCurrent()) return;
+        // 删除已经落库，即使随后读列表失败，也不能保留可操作的旧卡片。
+        refreshes.page?.update(rows => rows.filter(row => row.id !== sub.id));
+        refreshes.page?.notify?.('已删除订阅');
+        await reloadAfterChange(sub.id);
+        if (refreshes.isCurrent()) onOverviewChanged?.();
     };
 
     const openGeminiConfigModal = (pendingSub = null) => {
@@ -474,16 +474,24 @@ const AiSubscriptionsView = ({
         page.syncPending();
         try {
             const res = await api.refreshAiSubscriptionQuota(sub.id);
-            const active = refreshes.page;
-            if (!refreshes.isCurrent() || !active) return;
+            if (!refreshes.isCurrent() || task.changed) return;
             if (!res.success || res.data?.id !== sub.id) throw new Error(res.message || '刷新额度失败');
-            // 未完成的列表读取可能早于额度写入。用新读取取代它，不让读库阻塞其他行或解锁。
-            if (task.changed || active.read || !active.loaded) active.load();
-            if (task.changed) return;
             const updated = res.data;
+            const sameBinding = row => row.id === sub.id && row.oauthConnected
+                && row.oauthProvider === sub.oauthProvider && row.oauthAccountId === sub.oauthAccountId
+                && row.googleAccountId === sub.googleAccountId;
+            if (!sameBinding(updated)) {
+                refreshes.page?.load();
+                return;
+            }
+            // 账号联动属于本代 App，切走订阅页也要更新；卡片和提示只交给当前页。
+            if (updated.oauthProvider === 'gemini') onGoogleAccountSynced?.();
+            const active = refreshes.page;
+            if (!active) return;
+            // 未完成的列表读取可能早于额度写入。用新读取取代它，不让读库阻塞其他行或解锁。
+            if (active.read || !active.loaded) active.load();
             active.update(rows => rows.map(row => {
-                if (row.id !== sub.id || !row.oauthConnected || row.oauthProvider !== sub.oauthProvider
-                    || row.oauthAccountId !== sub.oauthAccountId || row.googleAccountId !== sub.googleAccountId) return row;
+                if (!sameBinding(row)) return row;
                 return {
                     ...row,
                     plan: row.plan === sub.plan ? updated.plan : row.plan,
@@ -492,12 +500,11 @@ const AiSubscriptionsView = ({
                     usageError: updated.usageError,
                 };
             }));
-            if (sub.oauthProvider === 'gemini' || updated.oauthProvider === 'gemini') active.syncGoogle?.();
             if (updated.usageError) active.notify?.(updated.usageError, 'error');
             else active.notify?.(`已刷新「${sub.name}」额度`);
         } catch (err) {
             const active = refreshes.page;
-            if (!refreshes.isCurrent() || !active) return;
+            if (!refreshes.isCurrent() || task.changed || !active) return;
             if (!active.loaded && !active.read) active.load();
             active.notify?.(err?.message || '刷新额度失败', 'error');
         } finally {
