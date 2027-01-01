@@ -170,9 +170,10 @@ pub(crate) fn persist_antigravity_probe(
                 outcome.usage.is_err(),
                 "Google / 反重力",
                 |tx| {
-                    assets_db::save_account_antigravity_result_in_tx(
+                    assets_db::save_account_antigravity_result(
                         tx,
                         account_id,
+                        None,
                         &build_antigravity_patch_from_outcome(outcome, "cloud_code_oauth"),
                         outcome.usage.as_ref().err().map(String::as_str),
                     )?;
@@ -210,14 +211,16 @@ pub(crate) fn persist_antigravity_probe(
         }
         return Ok(Some(warning.to_string()));
     }
-    let result = persist_antigravity_probe_if_consistent(
-        &tx,
-        account_id,
-        expected_email,
-        origin.subscription_id,
-        updated_tokens,
-        outcome,
-    );
+    let result = database::with_savepoint(&tx, || {
+        persist_antigravity_probe_if_consistent(
+            &tx,
+            account_id,
+            expected_email,
+            origin.subscription_id,
+            updated_tokens,
+            outcome,
+        )
+    });
     // 即使账号已删除或改名导致联动失败，也应保留已验证归属的订阅轮换。
     tx.commit().map_err(|e| e.to_string())?;
     result
@@ -254,7 +257,9 @@ fn persist_own_probe(
             assets_db::AccountOAuthWrite::Stale => {
                 Ok(Some(format!("已有更新的 {label} 检测结果，已跳过写入本次结果")))
             }
-            assets_db::AccountOAuthWrite::Current => save_result(&tx).map(|_| None),
+            assets_db::AccountOAuthWrite::Current => {
+                database::with_savepoint(&tx, || save_result(&tx)).map(|_| None)
+            }
         }
     };
     // 检测结果写入失败时也应保留已验证归属的轮换。

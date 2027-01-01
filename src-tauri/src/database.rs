@@ -579,7 +579,25 @@ fn has_account_probes_table(conn: &Connection) -> bool {
         > 0
 }
 
-pub(crate) fn mark_manual_status_lock_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64) {
+/// 在外层事务内执行一组写入：失败时只撤销这一组，外层已有的写入仍可提交。
+pub(crate) fn with_savepoint<T>(
+    tx: &rusqlite::Transaction<'_>,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    tx.execute_batch("SAVEPOINT gm_step").map_err(|e| e.to_string())?;
+    let result = action();
+    let finish = if result.is_ok() {
+        "RELEASE gm_step"
+    } else {
+        "ROLLBACK TO gm_step; RELEASE gm_step"
+    };
+    let finished = tx.execute_batch(finish).map_err(|e| e.to_string());
+    let value = result?;
+    finished?;
+    Ok(value)
+}
+
+pub(crate) fn mark_manual_status_lock_in_tx(tx: &Connection, account_id: i64) {
     if !has_account_probes_table(tx) {
         return;
     }
@@ -623,21 +641,13 @@ pub fn set_or_cycle_status_internal(
     target_status: Option<&str>,
     mark_manual_lock: bool,
 ) -> Result<Account, String> {
+    // 检测结果联动写入时已在外层事务内，由外层提交。
     let tx = conn
-        .unchecked_transaction()
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()
         .map_err(|e| format!("开启事务失败: {}", e))?;
-    set_or_cycle_status_in_tx(&tx, id, target_status, mark_manual_lock)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    get_account_by_id(conn, id)
-}
-
-fn set_or_cycle_status_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    id: i64,
-    target_status: Option<&str>,
-    mark_manual_lock: bool,
-) -> Result<(), String> {
-    let current: String = tx
+    let current: String = conn
         .query_row(
             "SELECT status FROM accounts WHERE id = ?1 AND deleted_at IS NULL",
             [id],
@@ -651,21 +661,24 @@ fn set_or_cycle_status_in_tx(
     };
 
     if current != new_status {
-        tx.execute(
+        conn.execute(
             "INSERT INTO account_history (account_id, field_name, old_value, new_value) VALUES (?1, ?2, ?3, ?4)",
             params![id, "status", current, new_status],
         )
         .map_err(|e| e.to_string())?;
-        tx.execute(
+        conn.execute(
             "UPDATE accounts SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND deleted_at IS NULL",
             params![new_status, id],
         )
         .map_err(|e| e.to_string())?;
         if mark_manual_lock {
-            mark_manual_status_lock_in_tx(tx, id);
+            mark_manual_status_lock_in_tx(conn, id);
         }
     }
-    Ok(())
+    if let Some(tx) = tx {
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    get_account_by_id(conn, id)
 }
 
 /// 切换或直接设置账号 status（inactive / pro / ultra_lite / ultra），视为手动操作并记录手动锁
@@ -684,32 +697,6 @@ pub fn apply_detected_account_status(
     detected_status: &str,
     respect_manual_lock: bool,
 ) -> Result<bool, String> {
-    let Some(normalized) = pending_detected_status(conn, id, detected_status, respect_manual_lock)? else {
-        return Ok(false);
-    };
-    let _ = set_or_cycle_status_internal(conn, id, Some(normalized), false)?;
-    Ok(true)
-}
-
-pub(crate) fn apply_detected_account_status_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    id: i64,
-    detected_status: &str,
-    respect_manual_lock: bool,
-) -> Result<(), String> {
-    match pending_detected_status(tx, id, detected_status, respect_manual_lock)? {
-        Some(normalized) => set_or_cycle_status_in_tx(tx, id, Some(normalized), false),
-        None => Ok(()),
-    }
-}
-
-// 手动锁生效或等级未变时返回 None。
-fn pending_detected_status<'a>(
-    conn: &Connection,
-    id: i64,
-    detected_status: &'a str,
-    respect_manual_lock: bool,
-) -> Result<Option<&'a str>, String> {
     let normalized = normalize_account_status(detected_status)?;
     if respect_manual_lock && has_account_probes_table(conn) {
         let locked: i64 = conn
@@ -720,7 +707,7 @@ fn pending_detected_status<'a>(
             )
             .unwrap_or(0);
         if locked != 0 {
-            return Ok(None);
+            return Ok(false);
         }
     }
     let current: String = conn
@@ -730,7 +717,11 @@ fn pending_detected_status<'a>(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    Ok((current != normalized).then_some(normalized))
+    if current == normalized {
+        return Ok(false);
+    }
+    let _ = set_or_cycle_status_internal(conn, id, Some(normalized), false)?;
+    Ok(true)
 }
 
 /// 切换 status（向后兼容包装：按 inactive -> pro -> ultra_lite -> ultra 循环）

@@ -5012,48 +5012,6 @@ pub fn save_account_antigravity_result(
     if let Some(tokens) = updated_tokens {
         write_account_oauth_json(conn, account_id, "gemini_oauth_json", tokens)?;
     }
-    if let Some(detected) = write_account_antigravity_result(conn, account_id, patch, last_error)? {
-        let settings = get_account_probe_settings(conn)?;
-        if settings.auto_sync_status {
-            let _ = crate::database::apply_detected_account_status(
-                conn,
-                account_id,
-                &detected,
-                settings.respect_manual_status,
-            )?;
-        }
-    }
-    get_probe_snapshot(conn, account_id, false)
-}
-
-/// 与 save_account_antigravity_result 相同，但等级同步也在调用方的事务内完成。
-pub(crate) fn save_account_antigravity_result_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    account_id: i64,
-    patch: &AccountAntigravityPatch,
-    last_error: Option<&str>,
-) -> Result<(), String> {
-    if let Some(detected) = write_account_antigravity_result(tx, account_id, patch, last_error)? {
-        let settings = get_account_probe_settings(tx)?;
-        if settings.auto_sync_status {
-            crate::database::apply_detected_account_status_in_tx(
-                tx,
-                account_id,
-                &detected,
-                settings.respect_manual_status,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-// 返回可用于同步账号状态的等级。
-fn write_account_antigravity_result(
-    conn: &Connection,
-    account_id: i64,
-    patch: &AccountAntigravityPatch,
-    last_error: Option<&str>,
-) -> Result<Option<String>, String> {
     ensure_account_probe_row(conn, account_id)?;
     let status = patch.detected_status.as_deref().filter(|_| {
         !crate::account_probe::invalid_entitlement_auth(
@@ -5074,7 +5032,7 @@ fn write_account_antigravity_result(
                     previous.antigravity_reason_code.as_deref(),
                 )
             {
-                return Ok(None);
+                return Ok(previous);
             }
             previous.entitlement_source.map(|s| s.trim().to_ascii_lowercase())
         }
@@ -5119,7 +5077,19 @@ fn write_account_antigravity_result(
     if affected != 1 {
         return Err(format!("反重力检测结果写入失败：预期更新 1 行，实际更新 {affected} 行"));
     }
-    Ok(detected.map(str::to_string))
+    if let Some(detected) = detected {
+        let settings = get_account_probe_settings(conn)?;
+        if settings.auto_sync_status {
+            let _ = crate::database::apply_detected_account_status(
+                conn,
+                account_id,
+                detected,
+                settings.respect_manual_status,
+            )?;
+        }
+    }
+
+    get_probe_snapshot(conn, account_id, false)
 }
 
 fn stored_probe_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {

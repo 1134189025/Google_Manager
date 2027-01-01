@@ -597,13 +597,15 @@ pub async fn refresh_ai_subscription_quota(
             }
         };
         // 双向联动：将识别出的四档权益与反重力健康状态自动回写关联的谷歌账号
-        if let Err(e) = assets_db::sync_account_probe_from_ai_subscription(
-            &tx,
-            id,
-            &updated_tokens,
-            &patch,
-            err_opt,
-        ) {
+        if let Err(e) = database::with_savepoint(&tx, || {
+            assets_db::sync_account_probe_from_ai_subscription(
+                &tx,
+                id,
+                &updated_tokens,
+                &patch,
+                err_opt,
+            )
+        }) {
             log::warn!("AI 订阅刷新同步谷歌账号探针失败 (sub_id={}): {}", id, e);
         }
         tx.commit().map_err(|e| e.to_string())?;
