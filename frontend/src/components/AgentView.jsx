@@ -1023,6 +1023,9 @@ const AgentView = ({
         const stopSeq = ++stopSeqRef.current;
         stoppingRef.current = true;
         setStopping(true);
+        if (liveStreamRef.current) {
+            liveStreamRef.current = { ...liveStreamRef.current, stopRequested: true };
+        }
         try {
             if (typeof api?.cancelAgentStream === 'function') {
                 const res = await api.cancelAgentStream(liveStreamRef.current?.streamId || null);
@@ -1091,6 +1094,7 @@ const AgentView = ({
     const handleSend = async (customText = null) => {
         let text = String(customText ?? input).trim();
         if (!text) return;
+        const originalText = text;
         if (isAnyRefBusy()) {
             if (
                 proposalBusyRef.current ||
@@ -1196,6 +1200,11 @@ const AgentView = ({
             }
         };
 
+        const restoreUnsentInput = () => {
+            setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
+            setInput(prev => (prev.trim() ? prev : originalText));
+        };
+
         try {
             const res = await api.sendAgentMessage(text);
             if (sessionEpochRef.current !== epoch) return;
@@ -1221,18 +1230,16 @@ const AgentView = ({
                 }
                 await refreshContextAndMemory(epoch);
             } else {
-                // 请求前参数校验失败时撤回乐观气泡并恢复输入，防止消息丢失
-                setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
-                if (customText === null) setInput(text);
+                // 提问未落库（校验失败或压缩阶段被停止）时撤回乐观气泡并恢复输入，防止消息丢失
+                restoreUnsentInput();
                 await refreshContextAndMemory(epoch);
                 if (sessionEpochRef.current !== epoch) return;
-                onNotify?.(res?.message || '发送消息失败', 'error');
+                onNotify?.(res?.message || '发送消息失败', finalTrace?.stopRequested ? 'info' : 'error');
             }
         } catch (err) {
             if (sessionEpochRef.current !== epoch) return;
             finishLiveStreamIfCurrent();
-            setMessages(prev => prev.filter(m => m && m.id !== optimisticId));
-            if (customText === null) setInput(text);
+            restoreUnsentInput();
             onNotify?.(getErrorText(err) || '发送消息失败', 'error');
         } finally {
             if (sessionEpochRef.current === epoch) {

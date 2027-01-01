@@ -1243,9 +1243,9 @@ pub async fn send_agent_message(
         }
     }
 
-    // 若用户在自动压缩期间点击停止生成，不再写入用户消息或空助手回复，直接结束本轮
+    // 提问尚未落库，按失败返回，由界面撤回气泡并还原输入
     if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-        let conn = crate::commands::account_connection(&db, generation)?;
+        drop(crate::commands::account_operation(generation)?);
         let _ = app.emit(
             "agent-stream",
             serde_json::json!({
@@ -1254,7 +1254,7 @@ pub async fn send_agent_message(
                 "cancelled": true,
             }),
         );
-        return agent::query_agent_messages(&conn);
+        return Err("已停止生成，提问未发送".to_string());
     }
 
     let (compaction_summary, history) = {
