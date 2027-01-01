@@ -705,7 +705,7 @@ const EditModal = ({
                                     title={ROTATE_DISABLED_REASON}
                                 >
                                     <KeyRound size={13} />
-                                    <span>自动改密已停用</span>
+                                    <span>改密已停用</span>
                                 </button>
                             </div>
                         )}

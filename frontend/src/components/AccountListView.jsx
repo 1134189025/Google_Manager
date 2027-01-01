@@ -1858,7 +1858,7 @@ const AccountListView = ({
                                     title={ROTATE_DISABLED_REASON}
                                 >
                                     <FluentIcon name="key" size={16} />
-                                    <span>{ROTATE_DISABLED_REASON}</span>
+                                    <span>改密已停用</span>
                                 </GlassButton>
                             </>
                         )}
