@@ -4643,6 +4643,29 @@ fn read_baseline_row(
     .map_err(|e| e.to_string())
 }
 
+/// 与分类改名、删除同步标签的范围一致，只考虑正常列表，并保留含空格的正式名称。
+fn active_category_members(conn: &Connection, name: &str) -> Result<Vec<i64>, String> {
+    let name = name.to_lowercase();
+    let known_lower = assets_db::load_known_category_names_lower(conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id, group_name FROM accounts WHERE deleted_at IS NULL AND group_name IS NOT NULL")
+        .map_err(|e| e.to_string())?;
+    let accounts = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut members = Vec::new();
+    for account in accounts {
+        let (id, raw) = account.map_err(|e| e.to_string())?;
+        if assets_db::split_group_name_values(&raw, &known_lower)
+            .iter()
+            .any(|g| g.to_lowercase() == name)
+        {
+            members.push(id);
+        }
+    }
+    Ok(members)
+}
+
 /// 目标已不存在，或不在提案要求的正常列表 / 回收站中时返回 None。只取归属字段和提案要改的字段，无关字段变化不影响执行。
 fn capture_proposal_baseline(
     conn: &Connection,
@@ -4694,23 +4717,12 @@ fn capture_proposal_baseline(
             };
             rows.push(row);
             if kind == "delete_account_category" {
-                let name = assets_db::get_account_category_by_id(conn, category_id)?.name.to_lowercase();
-                let known_lower = assets_db::load_known_category_names_lower(conn)?;
-                let mut stmt = conn
-                    .prepare("SELECT id, group_name FROM accounts WHERE deleted_at IS NULL AND group_name IS NOT NULL")
-                    .map_err(|e| e.to_string())?;
-                let accounts = stmt
-                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                    .map_err(|e| e.to_string())?;
-                for account in accounts {
-                    let (id, raw) = account.map_err(|e| e.to_string())?;
-                    if assets_db::split_group_name_values(&raw, &known_lower)
-                        .iter()
-                        .any(|g| g.to_lowercase() == name)
-                    {
-                        member_ids.push(id);
-                    }
+                let name = assets_db::get_account_category_by_id(conn, category_id)?.name;
+                // 旧版可能已把删除依据刷新成改名后的对象，仍须核对卡片原名。
+                if payload.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+                    return Ok(None);
                 }
+                member_ids = active_category_members(conn, &name)?;
             }
         }
         "move_accounts_group" => {
@@ -4789,6 +4801,24 @@ fn capture_proposal_baseline(
         other => return Err(format!("未知提案类型：{}", other)),
     }
 
+    // 目标名绑定正式分类 ID；不存在也是依据，不能把外部新建当成同批建组。
+    // 仅在本地摘要追加稳定排序的行，旧版缺少目标依据的卡片自然失效。
+    if let Some((_, _, targets)) = proposal_group_change(kind, payload) {
+        if !targets.is_empty() {
+            let mut names: Vec<_> = targets.into_iter().collect();
+            names.sort_unstable();
+            let mut categories = HashMap::new();
+            for category in assets_db::query_account_categories(conn)? {
+                let key = category.name.to_lowercase();
+                if names.binary_search(&key).is_ok() && categories.insert(key, category.id).is_some() {
+                    return Ok(None); // 大小写折叠后不唯一，无法确认对象
+                }
+            }
+            for name in names {
+                rows.push(vec![json!("category"), json!(name), json!(categories.get(&name))]);
+            }
+        }
+    }
     let raw = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
     let digest = Sha256::digest(&raw).iter().map(|byte| format!("{:02x}", byte)).collect();
     Ok(Some(AgentProposalBaseline { digest, member_ids }))
@@ -4818,6 +4848,7 @@ fn can_rebase(executed_kind: &str, other_kind: &str) -> bool {
         )
     };
     (is_asset_kind(executed_kind) && is_asset_kind(other_kind))
+        || (executed_kind == "create_account_category" && matches!(other_kind, "move_accounts_group" | "update_asset"))
         || (executed_kind == "update_reminder"
             && matches!(
                 other_kind,
@@ -4846,9 +4877,8 @@ fn proposal_field_changes(proposal: &AgentProposal) -> Option<(String, &Map<Stri
 }
 
 /// 提案对账号分组的改动：账号、模式、小写分组名。
-fn proposal_group_change(proposal: &AgentProposal) -> Option<(HashSet<i64>, &str, HashSet<String>)> {
-    let payload = &proposal.payload;
-    match proposal.kind.as_str() {
+fn proposal_group_change<'a>(kind: &str, payload: &'a Value) -> Option<(HashSet<i64>, &'a str, HashSet<String>)> {
+    match kind {
         "move_accounts_group" => Some((
             payload.get("account_ids")?.as_array()?.iter().filter_map(|v| v.as_i64()).collect(),
             payload.get("mode")?.as_str()?,
@@ -4876,13 +4906,21 @@ fn proposal_group_change(proposal: &AgentProposal) -> Option<(HashSet<i64>, &str
 }
 
 /// 后执行的 other 是否会撤销或否定 executed 的结果。判断区分先后：先整体设置再追加其他分组不算矛盾。
-/// pending_creates 为同批待新建的分组名，旧分组删除或改名后仍可由其重新建立。
 fn proposals_conflict(
     executed: &AgentProposal,
     category_before: Option<&str>,
-    pending_creates: &HashSet<String>,
     other: &AgentProposal,
 ) -> bool {
+    // 改名（包括仅改大小写）与删除同一分类互斥，不以改名后的文字替换删除授权。
+    if matches!(
+        (executed.kind.as_str(), other.kind.as_str()),
+        ("update_account_category", "delete_account_category") | ("delete_account_category", "update_account_category")
+    ) && executed.payload.get("category_id") == other.payload.get("category_id")
+        && executed.payload.get("name").is_some()
+        && other.payload.get("name").is_some()
+    {
+        return true;
+    }
     if let (Some((done_target, done)), Some((target, next))) =
         (proposal_field_changes(executed), proposal_field_changes(other))
     {
@@ -4896,7 +4934,7 @@ fn proposals_conflict(
         }
     }
 
-    let done_change = proposal_group_change(executed);
+    let done_change = proposal_group_change(&executed.kind, &executed.payload);
     if other.kind == "delete_account_category" {
         let Some(name) = other.payload.get("name").and_then(|v| v.as_str()) else {
             return false;
@@ -4905,7 +4943,7 @@ fn proposals_conflict(
             .is_some_and(|(_, mode, groups)| mode != "remove" && groups.contains(&name.to_lowercase()));
     }
 
-    let Some((ids, mode, groups)) = proposal_group_change(other) else {
+    let Some((ids, mode, groups)) = proposal_group_change(&other.kind, &other.payload) else {
         return false;
     };
     if let Some((done_ids, done_mode, done_groups)) = done_change {
@@ -4928,21 +4966,8 @@ fn proposals_conflict(
         .get("name")
         .and_then(|v| v.as_str())
         .is_some_and(|name| name.to_lowercase() != before);
-    match executed.kind.as_str() {
-        "update_account_category" if !renamed => false,
-        // 删除后再移除同名标签只是重复；改名后旧名已不存在，移除旧名会落空。
-        kind if mode == "remove" => kind == "update_account_category",
-        _ => {
-            !pending_creates.contains(before)
-                && !other
-                    .payload
-                    .get("auto_create_categories")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|names| {
-                        names.iter().filter_map(|v| v.as_str()).any(|g| g.to_lowercase() == before)
-                    })
-        }
-    }
+    // 旧名失去原身份；即使稍后同名重建，也不再是这张卡片的目标。
+    executed.kind == "delete_account_category" || renamed
 }
 
 fn commit_proposal_status(
@@ -4991,20 +5016,31 @@ pub fn apply_agent_proposal(
         Some(id) => Some(assets_db::get_account_category_by_id(&tx, id)?.name.to_lowercase()),
         None => None,
     };
-    let pending_creates: HashSet<String> = msg
-        .proposals
-        .iter()
-        .filter(|p| p.kind == "create_account_category" && p.status == "pending")
-        .filter_map(|p| p.payload.get("name").and_then(|v| v.as_str()))
-        .map(|name| name.trim().to_lowercase())
-        .collect();
+    // 改名把当前全部成员带到新名（含同批此前加入、历次改名带来的成员）。
+    // 移除卡不能因此扩大范围；反序时也不能借改名恢复已确认移除的标签。
+    let rename = match (category_before.as_deref(), payload.get("name").and_then(Value::as_str)) {
+        (Some(before), Some(after)) if proposal_kind == "update_account_category" && before != after.to_lowercase() => {
+            Some((after.to_lowercase(), active_category_members(&tx, before)?))
+        }
+        _ => None,
+    };
+    let undoes_removal = |other: &AgentProposal| {
+        let Some((after, members)) = &rename else { return false };
+        let Some((ids, "remove", groups)) = proposal_group_change(&other.kind, &other.payload) else {
+            return false;
+        };
+        groups.contains(after) && members.iter().any(|id| ids.contains(id))
+    };
+    if msg.proposals.iter().any(|p| p.status == "applied" && undoes_removal(p)) {
+        return commit_proposal_status(conn, tx, msg, idx, "stale");
+    }
     let mut conflicting = Vec::new();
     let mut rebase = Vec::new();
     for (i, other) in msg.proposals.iter().enumerate() {
         if i == idx || other.status != "pending" {
             continue;
         }
-        if proposals_conflict(&msg.proposals[idx], category_before.as_deref(), &pending_creates, other) {
+        if undoes_removal(other) || proposals_conflict(&msg.proposals[idx], category_before.as_deref(), other) {
             conflicting.push(i);
         } else if can_rebase(&proposal_kind, &other.kind) && !is_proposal_stale(&tx, other).unwrap_or(true) {
             rebase.push(i);
