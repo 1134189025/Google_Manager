@@ -125,7 +125,9 @@ const AiSubscriptionsView = ({
 }) => {
     const [subs, setSubs] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [refreshingId, setRefreshingId] = useState(null);
+    // ref 在 React 提交渲染前同步防重，界面只读取集合快照。
+    const refreshingIdsRef = useRef(new Set());
+    const [refreshingIds, setRefreshingIds] = useState(() => new Set());
 
     // Antigravity CLI 独立额度
     const [agyQuota, setAgyQuota] = useState(null);
@@ -410,7 +412,10 @@ const AiSubscriptionsView = ({
     };
 
     const handleRefreshQuota = async (sub) => {
-        setRefreshingId(sub.id);
+        const pending = refreshingIdsRef.current;
+        if (pending.has(sub.id)) return;
+        pending.add(sub.id);
+        setRefreshingIds(new Set(pending));
         try {
             const res = await api.refreshAiSubscriptionQuota(sub.id);
             if (res.success && res.data) {
@@ -427,7 +432,8 @@ const AiSubscriptionsView = ({
                 onNotify?.(res.message || '刷新额度失败', 'error');
             }
         } finally {
-            setRefreshingId(null);
+            pending.delete(sub.id);
+            setRefreshingIds(new Set(pending));
         }
     };
 
@@ -591,6 +597,7 @@ const AiSubscriptionsView = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {subs.map(sub => {
                             const usage = sub.usage;
+                            const isRefreshing = refreshingIds.has(sub.id);
                             return (
                                 <div key={sub.id} className="gm-card p-4 space-y-3">
                                     <div className="flex items-start justify-between gap-2">
@@ -672,10 +679,10 @@ const AiSubscriptionsView = ({
                                                     <button
                                                         type="button"
                                                         onClick={() => handleRefreshQuota(sub)}
-                                                        disabled={refreshingId === sub.id}
+                                                        disabled={isRefreshing}
                                                         className="gm-btn gm-btn-secondary gm-btn-sm"
                                                     >
-                                                        <RefreshCw size={12} className={refreshingId === sub.id ? 'animate-spin' : ''} />
+                                                        <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} />
                                                         <span>刷新额度</span>
                                                     </button>
                                                     <button
