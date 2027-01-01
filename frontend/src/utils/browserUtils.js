@@ -3,6 +3,7 @@
  */
 
 const MAX_ERROR_PREVIEW_LEN = 120;
+const MAX_SKIP_REASON_PREVIEW = 3;
 
 /** 仅接受有限正数并向下取整，负数 / NaN / Infinity 一律规整为 0 */
 export const toNonNegativeInt = (value) => {
@@ -28,15 +29,32 @@ export const formatBytes = (bytes) => {
     return `${scaled.toFixed(digits)} ${units[exponent]}`;
 };
 
+/** 被跳过配置的原因列表 */
+export const getSkipReasons = (result) => (Array.isArray(result?.skipReasons)
+    ? result.skipReasons.map(item => truncateErrorMessage(item)).filter(Boolean)
+    : []);
+
+/** 因被其他操作占用而跳过的提示片段，没有时返回空数组 */
+export const describeSkippedProfiles = (result) => {
+    const busy = toNonNegativeInt(result?.skippedBusy);
+    if (busy === 0) return [];
+    const reasons = getSkipReasons(result);
+    const detail = reasons.slice(0, MAX_SKIP_REASON_PREVIEW).join('、');
+    const more = reasons.length > MAX_SKIP_REASON_PREVIEW ? '等' : '';
+    return [`跳过被占用 ${busy} 个${detail ? `（${detail}${more}）` : ''}`];
+};
+
 /** 清理缓存结果的提示文案 */
 export const describeClearCacheResult = (result) => {
     const cleared = toNonNegativeInt(result?.cleared);
     const skipped = toNonNegativeInt(result?.skippedRunning);
-    if (cleared === 0 && skipped === 0) return '没有可清理的浏览器配置';
+    const skippedParts = describeSkippedProfiles(result);
+    if (cleared === 0 && skipped === 0 && skippedParts.length === 0) return '没有可清理的浏览器配置';
 
     const parts = [];
     if (cleared > 0) parts.push(`已清理 ${cleared} 个配置，释放 ${formatBytes(result?.freedBytes)}`);
     if (skipped > 0) parts.push(`跳过运行中 ${skipped} 个`);
+    parts.push(...skippedParts);
     return parts.join('，');
 };
 
@@ -44,6 +62,7 @@ export const describeClearCacheResult = (result) => {
 export const hasResetProfilesIssue = (result) =>
     toNonNegativeInt(result?.failed) > 0
     || toNonNegativeInt(result?.skippedRunning) > 0
+    || toNonNegativeInt(result?.skippedBusy) > 0
     || (Array.isArray(result?.errors) && result.errors.some(item => String(item ?? '').trim() !== ''));
 
 /** 完全重置配置目录（或清理孤立配置）结果的提示文案 */
@@ -60,7 +79,9 @@ export const describeResetProfilesResult = (
         ? result.errors.map(item => truncateErrorMessage(item)).filter(Boolean)
         : [];
 
-    if (reset === 0 && closedRunning === 0 && skippedRunning === 0 && failed === 0 && errors.length === 0) {
+    const skippedParts = describeSkippedProfiles(result);
+    if (reset === 0 && closedRunning === 0 && skippedRunning === 0 && failed === 0
+        && errors.length === 0 && skippedParts.length === 0) {
         return mode === 'orphan' ? '没有可清理的孤立浏览器配置' : '没有可重置的浏览器配置';
     }
 
@@ -76,6 +97,7 @@ export const describeResetProfilesResult = (
     if (skippedRunning > 0) {
         parts.push(`跳过运行中 ${skippedRunning} 个`);
     }
+    parts.push(...skippedParts);
     if (failed > 0) {
         parts.push(`失败 ${failed} 个`);
     }

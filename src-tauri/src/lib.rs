@@ -19,6 +19,7 @@ mod google_auto_login;
 mod google_protocol;
 mod home_account_summary;
 mod membership_probe;
+mod profile_occupancy;
 mod security_rotate_password;
 mod security_rotate_totp;
 mod single_instance;

@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::profile_occupancy::ProfileUse;
+
 /// 设置键：浏览器程序路径（未设置时自动检测）
 pub const SETTING_BROWSER_PATH: &str = "browser.path";
 /// 设置键：配置根目录（首次保存设置后写入）
@@ -159,6 +161,37 @@ pub struct ResetProfilesResult {
     pub freed_bytes: u64,
     /// 失败项的简要原因（最多保留若干条供前端提示）
     pub errors: Vec<String>,
+}
+
+impl ResetProfilesResult {
+    pub fn merge(&mut self, other: Self) {
+        self.reset += other.reset;
+        self.closed_running += other.closed_running;
+        self.skipped_running += other.skipped_running;
+        self.not_found += other.not_found;
+        self.failed += other.failed;
+        self.freed_bytes += other.freed_bytes;
+        for message in other.errors {
+            push_reset_error(&mut self.errors, message);
+        }
+    }
+}
+
+/// 批量操作结果，附带因被占用而跳过的配置
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WithSkips<T> {
+    #[serde(flatten)]
+    pub result: T,
+    pub skipped_busy: usize,
+    /// 跳过原因（最多保留若干条供前端提示）
+    pub skip_reasons: Vec<String>,
+}
+
+impl<T> WithSkips<T> {
+    pub fn skip_busy(&mut self, label: &str, holder: ProfileUse) {
+        self.skipped_busy += 1;
+        push_reset_error(&mut self.skip_reasons, format!("{} {}", label, holder.describe()));
+    }
 }
 
 /// 关闭运行中独立浏览器实例的结果

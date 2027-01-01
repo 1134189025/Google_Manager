@@ -1,9 +1,11 @@
-use crate::browser;
+use crate::browser::{self, WithSkips};
 use crate::database::{
     self, build_export_accounts_output, Account, AccountHistory, AccountInput, BackupInfo,
     Database, ExportConfig,
 };
+use crate::profile_occupancy::{self, ProfileLease, ProfileUse};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tauri::State;
 
 // 单进程只管理一个库。代际不随备份回滚；读写门闩只尝试获取，不排队等待恢复。
@@ -103,6 +105,18 @@ pub fn update_account(
     };
     // 邮箱变化时同步重命名浏览器配置目录；数据库更新失败则改回原名
     let root = browser::profiles_root(&read_browser_settings(&conn)?);
+    let old_key = browser::profile_key(&old.email);
+    let new_key = browser::profile_key(&account.email);
+    let _leases = if old_key == new_key {
+        None
+    } else {
+        let acquire = |key: &str| {
+            profile_occupancy::try_acquire(key, ProfileUse::Rename).map_err(|holder| {
+                format!("该邮箱对应的浏览器{}，请等待完成后再修改邮箱", holder.describe())
+            })
+        };
+        Some((acquire(&old_key)?, acquire(&new_key)?))
+    };
     let renamed =
         browser::rename_for_email_change(&root, &old.email, &account.email, browser::is_running)?;
     database::update_account(&conn, id, &account).inspect_err(|_| {
@@ -469,6 +483,44 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|e| format!("后台任务失败: {}", e))
 }
 
+async fn acquire_open_lease(
+    profile_key: String,
+) -> Result<Result<ProfileLease, ProfileUse>, String> {
+    run_blocking(move || profile_occupancy::acquire_for_open(&profile_key)).await
+}
+
+fn dir_profile_key(dir: &Path) -> &str {
+    dir.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+}
+
+/// 账号对应的配置目录与提示用名称，按目录去重（回收站与在用账号可能是同一邮箱）
+fn account_profile_targets(root: &Path, emails: &[String]) -> Vec<(PathBuf, String)> {
+    let mut seen = HashSet::new();
+    emails
+        .iter()
+        .map(|email| (browser::profile_dir(root, email), email.trim().to_string()))
+        .filter(|(dir, _)| seen.insert(dir.clone()))
+        .collect()
+}
+
+/// 配置根目录扫描结果与提示用名称：能对应到账号的用邮箱，其余用目录名
+fn labeled_profile_targets(dirs: Vec<PathBuf>, emails: &[String]) -> Vec<(PathBuf, String)> {
+    let by_key: HashMap<String, &str> = emails
+        .iter()
+        .map(|email| (browser::profile_key(email), email.trim()))
+        .collect();
+    dirs.into_iter()
+        .map(|dir| {
+            let key = dir_profile_key(&dir);
+            let label = by_key
+                .get(key)
+                .map(|email| email.to_string())
+                .unwrap_or_else(|| format!("配置 {}", key));
+            (dir, label)
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn open_account_browser(
     db: State<'_, Database>,
@@ -482,28 +534,28 @@ pub async fn open_account_browser(
         (account.email, read_browser_settings(&conn)?)
     };
     let profile_key = browser::profile_key(&email);
-    if browser_coord.is_profile_probing(&profile_key) {
-        return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
-    }
-    if browser_coord.is_profile_automated(&profile_key) {
-        if let Some(pid) = browser_coord.get_active_pid(&profile_key) {
-            let focused = run_blocking(move || browser::focus_browser_window(pid)).await?;
-            if focused {
-                return Ok(browser::OpenBrowserResult {
-                    action: "focused".to_string(),
-                    first_launch: false,
-                });
+    let lease = match acquire_open_lease(profile_key.clone()).await? {
+        Ok(lease) => lease,
+        Err(ProfileUse::Automation) => {
+            if let Some(pid) = browser_coord.get_active_pid(&profile_key) {
+                let focused = run_blocking(move || browser::focus_browser_window(pid)).await?;
+                if focused {
+                    return Ok(browser::OpenBrowserResult {
+                        action: "focused".to_string(),
+                        first_launch: false,
+                    });
+                }
             }
+            return Err("该账号正在执行浏览器自动化任务，请在「自动化任务中心」操作".to_string());
         }
-        return Err("该账号正在执行浏览器自动化任务，请在「自动化任务中心」操作".to_string());
-    }
+        Err(holder) => return Err(holder.busy_message()),
+    };
     run_blocking(move || {
         let browser_path = browser::effective_browser(&settings);
-        browser::open_profile(
-            browser_path.as_deref(),
-            &browser::profiles_root(&settings),
-            &email,
-        )
+        let root = browser::profiles_root(&settings);
+        profile_occupancy::open_with_lease(lease, &browser::profile_dir(&root, &email), || {
+            browser::open_profile(browser_path.as_deref(), &root, &email)
+        })
     })
     .await?
 }
@@ -511,7 +563,6 @@ pub async fn open_account_browser(
 #[tauri::command]
 pub async fn open_account_browser_url(
     db: State<'_, Database>,
-    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_id: i64,
     url: String,
     generation: u64,
@@ -522,21 +573,20 @@ pub async fn open_account_browser_url(
         let account = database::get_account_by_id(&conn, account_id)?;
         (account.email, read_browser_settings(&conn)?)
     };
-    let profile_key = browser::profile_key(&email);
-    if browser_coord.is_profile_probing(&profile_key) {
-        return Err("该账号正在进行后台无头浏览器检测，请稍候 2 秒后再打开".to_string());
-    }
-    if browser_coord.is_profile_automated(&profile_key) {
-        return Err("该账号正在执行浏览器自动化任务，请待任务完成后或前往「自动化任务中心」操作".to_string());
-    }
+    let lease = acquire_open_lease(browser::profile_key(&email))
+        .await?
+        .map_err(|holder| match holder {
+            ProfileUse::Automation => {
+                "该账号正在执行浏览器自动化任务，请待任务完成后或前往「自动化任务中心」操作".to_string()
+            }
+            other => other.busy_message(),
+        })?;
     run_blocking(move || {
         let browser_path = browser::effective_browser(&settings);
-        browser::open_profile_with_url(
-            browser_path.as_deref(),
-            &browser::profiles_root(&settings),
-            &email,
-            &valid_url,
-        )
+        let root = browser::profiles_root(&settings);
+        profile_occupancy::open_with_lease(lease, &browser::profile_dir(&root, &email), || {
+            browser::open_profile_with_url(browser_path.as_deref(), &root, &email, &valid_url)
+        })
     })
     .await?
 }
@@ -563,42 +613,48 @@ pub fn get_browser_statuses(
 #[tauri::command]
 pub async fn clear_browser_cache(
     db: State<'_, Database>,
-    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
     generation: u64,
-) -> Result<browser::ClearCacheResult, String> {
+) -> Result<WithSkips<browser::ClearCacheResult>, String> {
     let _operation = account_operation(generation)?;
+    let all = account_ids.is_none();
     let (root, emails) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let root = browser::profiles_root(&read_browser_settings(&conn)?);
         let emails = match account_ids {
-            Some(ids) => Some(
-                database::query_accounts_by_ids(&conn, &ids)?
-                    .into_iter()
-                    .map(|account| account.email)
-                    .collect::<Vec<_>>(),
-            ),
-            None => None,
+            Some(ids) => database::query_accounts_by_ids(&conn, &ids)?
+                .into_iter()
+                .map(|account| account.email)
+                .collect::<Vec<_>>(),
+            None => database::list_all_account_emails(&conn)?,
         };
         (root, emails)
     };
-    let mut busy_keys = browser_coord.active_profile_keys();
-    busy_keys.extend(browser_coord.automated_profile_keys());
     run_blocking(move || {
-        let dirs = match emails {
-            Some(emails) => emails
-                .iter()
-                .map(|email| browser::profile_dir(&root, email))
-                .collect(),
-            None => browser::list_profile_dirs(&root),
+        let targets = if all {
+            labeled_profile_targets(browser::list_profile_dirs(&root), &emails)
+        } else {
+            account_profile_targets(&root, &emails)
         };
-        browser::clear_profiles_cache(&dirs, |dir| {
-            let key_busy = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|k| busy_keys.contains(k));
-            key_busy || browser::is_running(dir)
-        })
+        let mut report = WithSkips::<browser::ClearCacheResult>::default();
+        for (dir, label) in targets {
+            let _lease = match profile_occupancy::try_acquire(
+                dir_profile_key(&dir),
+                ProfileUse::ClearCache,
+            ) {
+                Ok(lease) => lease,
+                Err(holder) => {
+                    report.skip_busy(&label, holder);
+                    continue;
+                }
+            };
+            let single =
+                browser::clear_profiles_cache(std::slice::from_ref(&dir), browser::is_running);
+            report.result.cleared += single.cleared;
+            report.result.skipped_running += single.skipped_running;
+            report.result.freed_bytes += single.freed_bytes;
+        }
+        report
     })
     .await
 }
@@ -609,7 +665,7 @@ pub async fn delete_browser_profiles(
     db: State<'_, Database>,
     emails: Vec<String>,
     generation: u64,
-) -> Result<browser::DeleteProfilesResult, String> {
+) -> Result<WithSkips<browser::DeleteProfilesResult>, String> {
     let _operation = account_operation(generation)?;
     let (root, in_use_keys) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -621,12 +677,28 @@ pub async fn delete_browser_profiles(
         (root, in_use_keys)
     };
     run_blocking(move || {
-        browser::delete_profiles(
-            &root,
-            &emails,
-            |email| in_use_keys.contains(&browser::profile_key(email)),
-            browser::is_running,
-        )
+        let mut report = WithSkips::<browser::DeleteProfilesResult>::default();
+        for (dir, email) in account_profile_targets(&root, &emails) {
+            let _lease = match profile_occupancy::try_acquire(
+                dir_profile_key(&dir),
+                ProfileUse::Delete,
+            ) {
+                Ok(lease) => lease,
+                Err(holder) => {
+                    report.skip_busy(&email, holder);
+                    continue;
+                }
+            };
+            let single = browser::delete_profiles(
+                &root,
+                std::slice::from_ref(&email),
+                |email| in_use_keys.contains(&browser::profile_key(email)),
+                browser::is_running,
+            );
+            report.result.deleted += single.deleted;
+            report.result.skipped += single.skipped;
+        }
+        report
     })
     .await
 }
@@ -679,67 +751,65 @@ pub async fn get_browser_usage(db: State<'_, Database>) -> Result<browser::Brows
 #[tauri::command]
 pub async fn reset_browser_profiles(
     db: State<'_, Database>,
-    browser_coord: State<'_, crate::browser_probe::BrowserProbeCoordinator>,
     account_ids: Option<Vec<i64>>,
     close_running: Option<bool>,
     generation: u64,
-) -> Result<browser::ResetProfilesResult, String> {
+) -> Result<WithSkips<browser::ResetProfilesResult>, String> {
     let _operation = account_operation(generation)?;
     if matches!(&account_ids, Some(ids) if ids.is_empty()) {
-        return Ok(browser::ResetProfilesResult::default());
+        return Ok(WithSkips::default());
     }
 
+    let all = account_ids.is_none();
     let (root, emails) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let root = browser::profiles_root(&read_browser_settings(&conn)?);
         let emails = match account_ids {
-            Some(ids) => Some(
-                database::query_accounts_by_ids(&conn, &ids)?
-                    .into_iter()
-                    .map(|account| account.email)
-                    .collect::<Vec<_>>(),
-            ),
-            None => None,
+            Some(ids) => database::query_accounts_by_ids(&conn, &ids)?
+                .into_iter()
+                .map(|account| account.email)
+                .collect::<Vec<_>>(),
+            None => database::list_all_account_emails(&conn)?,
         };
         (root, emails)
     };
 
-    let automated_keys = browser_coord.automated_profile_keys();
-    if !automated_keys.is_empty() {
-        let conflict = match &emails {
-            Some(list) => list
-                .iter()
-                .any(|em| automated_keys.contains(&browser::profile_key(em))),
-            None => true,
-        };
-        if conflict {
-            return Err("目标账号正在执行浏览器自动化任务，请等待任务完成后再重置".to_string());
-        }
-    }
-
-    let probing_keys = browser_coord.active_profile_keys();
-    if !probing_keys.is_empty() {
-        let conflict = match &emails {
-            Some(list) => list
-                .iter()
-                .any(|em| probing_keys.contains(&browser::profile_key(em))),
-            None => true,
-        };
-        if conflict {
-            return Err("目标账号正在进行后台无头浏览器检测，请等待检测完成后再重置".to_string());
+    if all {
+        if let Some(holder) = profile_occupancy::any_active() {
+            return Err(format!(
+                "有账号{}，请等待完成后再重置全部浏览器",
+                holder.describe()
+            ));
         }
     }
 
     let should_close = close_running.unwrap_or(true);
     run_blocking(move || {
-        let dirs = match emails {
-            Some(emails) => emails
-                .iter()
-                .map(|email| browser::profile_dir(&root, email))
-                .collect(),
-            None => browser::list_resettable_profile_dirs(&root),
+        let targets = if all {
+            labeled_profile_targets(browser::list_resettable_profile_dirs(&root), &emails)
+        } else {
+            account_profile_targets(&root, &emails)
         };
-        browser::reset_profiles(&root, &dirs, should_close)
+        browser::cleanup_stale_staging_dirs(&root);
+        let mut report = WithSkips::<browser::ResetProfilesResult>::default();
+        for (dir, label) in targets {
+            let _lease = match profile_occupancy::try_acquire(
+                dir_profile_key(&dir),
+                ProfileUse::Reset,
+            ) {
+                Ok(lease) => lease,
+                Err(holder) => {
+                    report.skip_busy(&label, holder);
+                    continue;
+                }
+            };
+            report.result.merge(browser::reset_profiles(
+                &root,
+                std::slice::from_ref(&dir),
+                should_close,
+            ));
+        }
+        report
     })
     .await
 }
@@ -749,7 +819,7 @@ pub async fn reset_browser_profiles(
 pub async fn clean_orphan_browser_profiles(
     db: State<'_, Database>,
     close_running: Option<bool>,
-) -> Result<browser::ResetProfilesResult, String> {
+) -> Result<WithSkips<browser::ResetProfilesResult>, String> {
     // 先在 DB 锁外拍一次磁盘快照（含 macOS 仅剩缓存镜像的目录），再加短 DB 锁核对根目录与全量邮箱并过滤，
     // 消除先查库后扫盘窗口期内新建/改名账号目录被误判为孤立的 TOCTOU 风险
     let root = {
@@ -769,12 +839,12 @@ pub async fn clean_orphan_browser_profiles(
     };
 
     if root_now != root {
-        return Ok(browser::ResetProfilesResult::default());
+        return Ok(WithSkips::default());
     }
 
     let orphans = browser::filter_orphan_profile_dirs(disk_dirs, &emails);
     let should_close = close_running.unwrap_or(true);
-    let mut total = browser::ResetProfilesResult::default();
+    let mut total = WithSkips::<browser::ResetProfilesResult>::default();
 
     if orphans.is_empty() {
         let cleanup_root = root.clone();
@@ -784,6 +854,16 @@ pub async fn clean_orphan_browser_profiles(
 
     // 逐个候选孤立目录在关闭与删除前短锁复核数据库与根目录，把多目录关闭期间的反向 TOCTOU 窗口收窄到单目录临界点
     for dir in orphans {
+        let lease = match profile_occupancy::try_acquire(
+            dir_profile_key(&dir),
+            ProfileUse::CleanOrphan,
+        ) {
+            Ok(lease) => lease,
+            Err(holder) => {
+                total.skip_busy(&format!("配置 {}", dir_profile_key(&dir)), holder);
+                continue;
+            }
+        };
         let (root_unchanged, still_orphan) = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             let current_root = browser::profiles_root(&read_browser_settings(&conn)?);
@@ -812,20 +892,12 @@ pub async fn clean_orphan_browser_profiles(
         }
 
         let target_root = root.clone();
-        let single =
-            run_blocking(move || browser::reset_profiles(&target_root, &[dir], should_close))
-                .await?;
-        total.reset += single.reset;
-        total.closed_running += single.closed_running;
-        total.skipped_running += single.skipped_running;
-        total.not_found += single.not_found;
-        total.failed += single.failed;
-        total.freed_bytes += single.freed_bytes;
-        for err in single.errors {
-            if total.errors.len() < 10 {
-                total.errors.push(err);
-            }
-        }
+        let single = run_blocking(move || {
+            let _lease = lease;
+            browser::reset_profiles(&target_root, &[dir], should_close)
+        })
+        .await?;
+        total.result.merge(single);
     }
 
     Ok(total)
