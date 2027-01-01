@@ -231,7 +231,7 @@ pub struct AgentProposal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProposalBaseline {
     pub digest: String,
-    /// 仅删除分组使用：提案生成时属于该分组的账号。
+    /// 改名或删除分组时允许同步的活动账号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_ids: Vec<i64>,
 }
@@ -1867,13 +1867,7 @@ pub fn build_manage_account_category_proposal(
                     before: json!(existing.name),
                     after: json!(new_name),
                 });
-                let affected_count = count_active_accounts_in_category(conn, &existing.name, &known_lower)?;
-                diffs.push(AgentProposalDiffRow {
-                    field: "affected_accounts".to_string(),
-                    label: "同步更新账号数".to_string(),
-                    before: json!(format!("{} 个（{}）", affected_count, existing.name)),
-                    after: json!(format!("{} 个（{}）", affected_count, new_name)),
-                });
+                // 人数由下方采集的同一份成员依据生成，不再单独扫描。
             }
             if new_color != existing.color {
                 payload.insert(
@@ -1908,7 +1902,7 @@ pub fn build_manage_account_category_proposal(
                 .unwrap_or("AI 助手建议更新账号分组")
                 .to_string();
 
-            AgentProposal {
+            let mut proposal = AgentProposal {
                 id: uuid::Uuid::new_v4().to_string(),
                 kind: "update_account_category".to_string(),
                 target_label: format!("更新账号分组：{}", existing.name),
@@ -1918,7 +1912,12 @@ pub fn build_manage_account_category_proposal(
                 payload: Value::Object(payload),
                 diffs,
             }
-            .with_baseline(conn)
+            .with_baseline(conn)?;
+            if new_name != existing.name {
+                let count = proposal.baseline.as_ref().map_or(0, |b| b.member_ids.len());
+                proposal.diffs.insert(1, rename_scope_diff(&existing.name, &new_name, count));
+            }
+            Ok(proposal)
         }
         "delete" => {
             let category_id = match args.get("category_id") {
@@ -4643,6 +4642,15 @@ fn read_baseline_row(
     .map_err(|e| e.to_string())
 }
 
+fn rename_scope_diff(before: &str, after: &str, count: usize) -> AgentProposalDiffRow {
+    AgentProposalDiffRow {
+        field: "affected_accounts".to_string(),
+        label: "同步更新账号数".to_string(),
+        before: json!(format!("{} 个（{}）", count, before)),
+        after: json!(format!("{} 个（{}）", count, after)),
+    }
+}
+
 /// 与分类改名、删除同步标签的范围一致，只考虑正常列表，并保留含空格的正式名称。
 fn active_category_members(conn: &Connection, name: &str) -> Result<Vec<i64>, String> {
     let name = name.to_lowercase();
@@ -4715,15 +4723,23 @@ fn capture_proposal_baseline(
             let Some(row) = read_baseline_row(conn, "account_categories", &columns, category_id, false)? else {
                 return Ok(None);
             };
-            rows.push(row);
+            let Some(name) = row.first().and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let target = payload.get("name").and_then(Value::as_str);
             if kind == "delete_account_category" {
-                let name = assets_db::get_account_category_by_id(conn, category_id)?.name;
                 // 旧版可能已把删除依据刷新成改名后的对象，仍须核对卡片原名。
-                if payload.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+                if target != Some(name) {
                     return Ok(None);
                 }
-                member_ids = active_category_members(conn, &name)?;
+                member_ids = active_category_members(conn, name)?;
+            } else if target.is_some() {
+                // 改名绑定完整成员集合，包括只改大小写。空集合也入摘要，区别于无依据的旧卡。
+                member_ids = active_category_members(conn, name)?;
+                member_ids.sort_unstable();
+                rows.push(vec![json!("rename_members"), json!(member_ids)]);
             }
+            rows.push(row);
         }
         "move_accounts_group" => {
             let account_ids = payload
@@ -4833,9 +4849,15 @@ fn is_proposal_stale(conn: &Connection, proposal: &AgentProposal) -> Result<bool
     let (Some(saved), Some(current)) = (&proposal.baseline, current) else {
         return Ok(true);
     };
-    // 删除分组只会移除标签：成员减少不影响结果，新加入的账号则未经用户确认。
-    Ok(current.digest != saved.digest
-        || current.member_ids.iter().any(|id| !saved.member_ids.contains(id)))
+    if current.digest != saved.digest {
+        return Ok(true);
+    }
+    // 删除只允许范围收缩；改名需集合完全一致，后续冲突判断可直接复用已核对的成员。
+    if proposal.kind == "delete_account_category" {
+        let allowed: HashSet<_> = saved.member_ids.iter().copied().collect();
+        return Ok(current.member_ids.iter().any(|id| !allowed.contains(id)));
+    }
+    Ok(current.member_ids != saved.member_ids)
 }
 
 /// 本条执行后，其余未失效且不矛盾的提案能否按新数据重新记录依据。
@@ -5020,7 +5042,7 @@ pub fn apply_agent_proposal(
     // 移除卡不能因此扩大范围；反序时也不能借改名恢复已确认移除的标签。
     let rename = match (category_before.as_deref(), payload.get("name").and_then(Value::as_str)) {
         (Some(before), Some(after)) if proposal_kind == "update_account_category" && before != after.to_lowercase() => {
-            Some((after.to_lowercase(), active_category_members(&tx, before)?))
+            msg.proposals[idx].baseline.as_ref().map(|b| (after.to_lowercase(), &b.member_ids))
         }
         _ => None,
     };
@@ -5034,6 +5056,7 @@ pub fn apply_agent_proposal(
     if msg.proposals.iter().any(|p| p.status == "applied" && undoes_removal(p)) {
         return commit_proposal_status(conn, tx, msg, idx, "stale");
     }
+    let group_change = proposal_group_change(&proposal_kind, &payload);
     let mut conflicting = Vec::new();
     let mut rebase = Vec::new();
     for (i, other) in msg.proposals.iter().enumerate() {
@@ -5042,8 +5065,16 @@ pub fn apply_agent_proposal(
         }
         if undoes_removal(other) || proposals_conflict(&msg.proposals[idx], category_before.as_deref(), other) {
             conflicting.push(i);
-        } else if can_rebase(&proposal_kind, &other.kind) && !is_proposal_stale(&tx, other).unwrap_or(true) {
-            rebase.push(i);
+        } else if can_rebase(&proposal_kind, &other.kind) {
+            // 备注等无关写入不刷新改名范围，也不为它们扫描全表。
+            if other.kind == "update_account_category" && other.payload.get("name").is_some()
+                && group_change.is_none() && payload.get("category_id") != other.payload.get("category_id")
+            {
+                continue;
+            }
+            if !is_proposal_stale(&tx, other).unwrap_or(true) {
+                rebase.push(i);
+            }
         }
     }
 
@@ -5371,7 +5402,40 @@ pub fn apply_agent_proposal(
         };
         // 删除分组的账号范围只减不增，本条新移入的账号不能被顺带移除标签。
         if let Some(saved) = &other.baseline {
-            current.member_ids.retain(|id| saved.member_ids.contains(id));
+            if other.kind == "delete_account_category" {
+                let allowed: HashSet<_> = saved.member_ids.iter().copied().collect();
+                current.member_ids.retain(|id| allowed.contains(id));
+            } else if other.kind == "update_account_category" && current.member_ids != saved.member_ids {
+                // 写入前已核对完整集合。只接纳本次明确调整的账号，防止建组改变空格拆分等副作用扩权。
+                let before: HashSet<_> = saved.member_ids.iter().copied().collect();
+                let after: HashSet<_> = current.member_ids.iter().copied().collect();
+                let (Some(category_id), Some(name)) = (
+                    other.payload.get("category_id").and_then(Value::as_i64),
+                    other.payload.get("name").and_then(Value::as_str),
+                ) else {
+                    other.status = "stale".to_string();
+                    continue;
+                };
+                let category = assets_db::get_account_category_by_id(&tx, category_id)?;
+                let authorized = group_change.as_ref().is_some_and(|(ids, mode, groups)| {
+                    let included = groups.contains(&category.name.to_lowercase());
+                    before.symmetric_difference(&after).all(|id| {
+                        ids.contains(id) && match *mode {
+                            "add" => included && after.contains(id),
+                            "remove" => included && before.contains(id),
+                            "replace" => included == after.contains(id),
+                            _ => false,
+                        }
+                    })
+                });
+                if !authorized {
+                    other.status = "stale".to_string();
+                    continue;
+                }
+                if let Some(diff) = other.diffs.iter_mut().find(|d| d.field == "affected_accounts") {
+                    *diff = rename_scope_diff(&category.name, name, after.len());
+                }
+            }
         }
         other.baseline = Some(current);
     }
