@@ -510,6 +510,7 @@ const AgentView = ({
     onOverviewChanged,
     settingsVersion = 0,
     reloadVersion = 0,
+    isActiveView = true,
 }) => {
     const [settings, setSettings] = useState(null);
     const [messages, setMessages] = useState([]);
@@ -552,6 +553,10 @@ const AgentView = ({
     const onNotifyRef = useRef(onNotify);
     const prevSettingsVersionRef = useRef(settingsVersion);
     const scrollBottomRef = useRef(null);
+    const activeViewRef = useRef(isActiveView);
+    const prevActiveViewRef = useRef(isActiveView);
+    const messagesRef = useRef(messages);
+    messagesRef.current = messages;
 
     const retireStreamId = useCallback((id) => {
         const normalized = typeof id === 'string' ? id.trim() : '';
@@ -705,6 +710,33 @@ const AgentView = ({
         }
     }, [settingsVersion, refreshSettingsSilently]);
 
+    const refreshMessagesSilently = useCallback(async () => {
+        const epoch = sessionEpochRef.current;
+        const before = messagesRef.current;
+        try {
+            const res = await api.getAgentMessages();
+            if (sessionEpochRef.current !== epoch || !res?.success || !Array.isArray(res.data)) return;
+            // 读取期间若已发送消息或处理提案，迟到的快照不能覆盖新列表。
+            setMessages(prev => (prev === before ? res.data : prev));
+        } catch {
+            // 静默跳过，保留当前消息
+        }
+    }, []);
+
+    // 持久挂载后切回不再触发首次加载，需自行补刷；生成中的列表含未落库内容，不能重读。
+    useEffect(() => {
+        activeViewRef.current = isActiveView;
+        const entered = isActiveView && !prevActiveViewRef.current;
+        prevActiveViewRef.current = isActiveView;
+        if (!isActiveView) {
+            setMemoryDialogOpen(false);
+            return;
+        }
+        if (!entered || loadingRef.current) return;
+        refreshSettingsSilently();
+        if (!sendingRef.current) refreshMessagesSilently();
+    }, [isActiveView, refreshSettingsSilently, refreshMessagesSilently]);
+
     // 监听 Tauri 后端发出的实时流式事件
     useEffect(() => {
         if (!isTauriRuntime()) return undefined;
@@ -839,16 +871,18 @@ const AgentView = ({
             setElapsedMs(0);
             return undefined;
         }
+        if (!isActiveView) return undefined;
         const timer = setInterval(() => {
             setElapsedMs(Date.now() - liveStream.startedAt);
         }, 120);
         return () => clearInterval(timer);
-    }, [sending, liveStream?.startedAt]);
+    }, [sending, liveStream?.startedAt, isActiveView]);
 
     // 消息增加或流式更新时自动滚到底部
     useEffect(() => {
+        if (!isActiveView) return;
         scrollBottomRef.current?.scrollIntoView?.({ behavior: 'smooth' });
-    }, [messages.length, liveStream?.content, liveStream?.reasoning, liveStream?.tools?.length]);
+    }, [isActiveView, messages.length, liveStream?.content, liveStream?.reasoning, liveStream?.tools?.length]);
 
     const isConfigured = Boolean(settings?.baseUrl && settings?.model);
     const isAnyProposalBusy = Boolean(actingProposalKey);
@@ -1028,6 +1062,7 @@ const AgentView = ({
             if (
                 sessionEpochRef.current !== epoch ||
                 unmountedRef.current ||
+                !activeViewRef.current ||
                 proposalBusyRef.current ||
                 clearingRef.current ||
                 sendingRef.current ||
@@ -1999,7 +2034,7 @@ const AgentView = ({
 
             <AgentMemoryDialog
                 key={memoryDialogEpoch}
-                isOpen={memoryDialogOpen}
+                isOpen={memoryDialogOpen && isActiveView}
                 snapshot={memorySnapshot}
                 sessionEpoch={memoryDialogEpoch}
                 isSessionValid={() =>

@@ -106,11 +106,15 @@ impl AgentStreamManager {
         }
     }
 
-    pub fn register(&self, stream_id: &str) -> Arc<AtomicBool> {
+    /// 同一时间只允许一轮生成，检查与登记必须在同一次加锁内完成。
+    pub fn register(&self, stream_id: &str) -> Result<Arc<AtomicBool>, String> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            return Err("上一轮回答仍在生成，请等待完成或先停止".to_string());
+        }
         guard.insert(stream_id.to_string(), flag.clone());
-        flag
+        Ok(flag)
     }
 
     pub fn remove(&self, stream_id: &str) {
@@ -5845,7 +5849,21 @@ async fn call_chat_completions_streaming(
         req = req.bearer_auth(&cfg.api_key);
     }
 
-    let mut resp = send_agent_request(req).await?;
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+    let mut tool_acc: BTreeMap<usize, StreamToolCallAcc> = BTreeMap::new();
+
+    let mut resp = match await_with_cancel(send_agent_request(req), Some(cancel_flag)).await {
+        Err(_) if cancel_flag.load(Ordering::SeqCst) => {
+            return Ok(StreamedTurnOutcome {
+                content: content_acc,
+                reasoning: reasoning_acc,
+                tool_calls: Vec::new(),
+                cancelled: true,
+            });
+        }
+        result => result?,
+    };
 
     let content_type = resp
         .headers()
@@ -5853,10 +5871,6 @@ async fn call_chat_completions_streaming(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-
-    let mut content_acc = String::new();
-    let mut reasoning_acc = String::new();
-    let mut tool_acc: BTreeMap<usize, StreamToolCallAcc> = BTreeMap::new();
 
     // 兼容服务端忽略 stream:true 返回 application/json 的场景
     if content_type.contains("application/json") {
@@ -5883,10 +5897,16 @@ async fn call_chat_completions_streaming(
                     cancelled: true,
                 });
             }
-            let next_chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
-                .await
-                .map_err(|_| "模型流式响应超时".to_string())?
-                .map_err(|_| "读取流式响应失败".to_string())?;
+            let read_chunk = async {
+                tokio::time::timeout(Duration::from_secs(90), resp.chunk())
+                    .await
+                    .map_err(|_| "模型流式响应超时".to_string())?
+                    .map_err(|_| "读取流式响应失败".to_string())
+            };
+            let next_chunk = match await_with_cancel(read_chunk, Some(cancel_flag)).await {
+                Err(_) if cancel_flag.load(Ordering::SeqCst) => continue,
+                result => result?,
+            };
             if let Some(bytes) = &next_chunk {
                 // CR 立即结束当前行；只跳过紧跟它的 LF，即使两者跨网络块。
                 for &byte in bytes.iter() {

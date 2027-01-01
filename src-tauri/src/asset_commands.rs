@@ -1198,7 +1198,8 @@ pub async fn send_agent_message(
     };
 
     let stream_id = uuid::Uuid::new_v4().to_string();
-    let cancel_flag = streams.register(&stream_id);
+    let cancel_flag = streams.register(&stream_id)?;
+    // 持有到命令返回：失败说明也要先落库，才能放行下一轮。
     let _stream_guard = StreamRegistrationGuard::new(&streams, stream_id.clone());
 
     // Pi-Agent 自动上下文压缩检查：estimated_tokens + 本次提问 > context_window - reserve_tokens
@@ -1283,7 +1284,6 @@ pub async fn send_agent_message(
         &cancel_flag,
     )
     .await;
-    drop(_stream_guard);
 
     let conn = crate::commands::account_connection(&db, generation)?;
     if let Err(err) = turn_res {
