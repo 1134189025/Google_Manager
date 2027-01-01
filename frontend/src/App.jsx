@@ -1573,8 +1573,8 @@ const AppShell = () => {
                                 onNotify={showNotification}
                                 onOverviewChanged={refreshOverview}
                                 onGoogleAccountSynced={() => {
-                                    loadAccounts();
-                                    setProbeVersion(v => v + 1);
+                                    refreshAccountsSilently();
+                                    bumpProbeVersion();
                                 }}
                             />
                         ) : view === 'servers' ? (
